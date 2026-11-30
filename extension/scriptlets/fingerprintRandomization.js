@@ -41,9 +41,17 @@
     const _Set = Set;
     const _defineProperty = Object.defineProperty;
     const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const _hasOwnProperty = Object.prototype.hasOwnProperty;
     const _fnToString = Function.prototype.toString;
     const _Uint8Array = Uint8Array;
+    const _isArray = Array.isArray;
+    const _promiseThen = self.Promise && self.Promise.prototype && self.Promise.prototype.then;
     const _crypto = self.crypto;
+    const _document = self.document;
+    const _Document = self.Document;
+    const nativeCreateElement =
+      (_Document && _Document.prototype && _Document.prototype.createElement) ||
+      (_document && _document.createElement);
 
     const Canvas = self.HTMLCanvasElement;
     const OffCanvas = self.OffscreenCanvas;
@@ -176,35 +184,138 @@
       } catch (e) {}
     }
 
-    // ─── Vector 1: Canvas 2D farbling ─────
+    // ─── Vector 1: Canvas 2D & WebGL export farbling ─────
     try {
-      // Deterministic per (seed × pixel index): two reads of the same buffer
-      // get the same noise, so a fingerprinter can't average it out within
-      // a session.
-      function farblePixels(data) {
-        if (!data || data.length < 4) return;
-        // XOR low bit on a sparse subset of pixels — visually identical,
-        // hash-disrupting. Distribution: ~1 pixel in 16.
-        const len = data.length >>> 2;
-        let s = seed;
-        for (let i = 0; i < len; i++) {
-          s = (s + 0x9E3779B1) >>> 0;
-          s = Math.imul(s ^ (s >>> 16), 0x85EBCA6B) >>> 0;
-          if ((s & 15) !== 0) continue;
-          const off = i << 2;
-          data[off]     ^= ((s >>> 4) & 1);
-          data[off + 1] ^= ((s >>> 5) & 1);
-          data[off + 2] ^= ((s >>> 6) & 1);
+      // Deterministic per (seed × (x, y)): repeated reads of the same pixels
+      // (including overlapping getImageData sub-rects and toDataURL/toBlob)
+      // produce identical noise within a document, so a fingerprinter cannot
+      // average it out or spot sub-rect vs. full-canvas discrepancies.
+      function hashCoord(x, y) {
+        let h = (seed ^ Math.imul(x | 0, 0x9E3779B1)) >>> 0;
+        h = (h ^ Math.imul(y | 0, 0x85EBCA6B)) >>> 0;
+        h = Math.imul(h ^ (h >>> 16), 0x85EBCA6B) >>> 0;
+        h = Math.imul(h ^ (h >>> 13), 0xC2B2AE35) >>> 0;
+        return (h ^ (h >>> 16)) >>> 0;
+      }
+
+      function pixelsDiffer(data, a, b) {
+        return data[a] !== data[b] ||
+          data[a + 1] !== data[b + 1] ||
+          data[a + 2] !== data[b + 2] ||
+          data[a + 3] !== data[b + 3];
+      }
+
+      // Two-pass read-then-flip so neighbor checks see unmodified source pixels
+      // and flat/transparent canvases (solid-fill canary tests) stay untouched.
+      // Distribution: ~1 in 16 non-transparent edge/textured pixels.
+      function collectFarbleFlips(data, width, height, offsetX, offsetY) {
+        if (!data || data.length < 4) return null;
+        let w = width | 0;
+        let h = height | 0;
+        if (w <= 0 || h <= 0 || (w * h * 4) !== data.length) {
+          w = data.length >>> 2;
+          h = 1;
+        }
+        const ox = offsetX | 0;
+        const oy = offsetY | 0;
+        const rowBytes = w << 2;
+        const flips = [];
+
+        for (let y = 0; y < h; y++) {
+          const rowOff = y * rowBytes;
+          const gy = oy + y;
+          for (let x = 0; x < w; x++) {
+            const off = rowOff + (x << 2);
+            // Skip fully transparent pixels (preserves blank canvases, avoids
+            // premultiplied-alpha roundtrip loss and PNG deflate bloat).
+            if (data[off + 3] === 0) continue;
+
+            const hv = hashCoord(ox + x, gy);
+            if ((hv & 15) !== 0) continue;
+
+            // Only perturb pixels on color/alpha transitions so solid-color
+            // and 1×1 canary canvases return exact unmodified pixels.
+            const isEdge =
+              (x > 0 && pixelsDiffer(data, off, off - 4)) ||
+              (x + 1 < w && pixelsDiffer(data, off, off + 4)) ||
+              (y > 0 && pixelsDiffer(data, off, off - rowBytes)) ||
+              (y + 1 < h && pixelsDiffer(data, off, off + rowBytes));
+            if (!isEdge) continue;
+
+            // 1..7 ensures at least one RGB LSB flips; alpha is never touched.
+            flips.push(off, ((hv >>> 4) % 7) + 1);
+          }
+        }
+        return flips.length > 0 ? flips : null;
+      }
+
+      // Involution: applying the same flips twice restores the buffer exactly.
+      function applyFarbleFlips(data, flips) {
+        for (let i = 0; i < flips.length; i += 2) {
+          const off = flips[i];
+          const mask = flips[i + 1];
+          if (mask & 1) data[off]     ^= 1;
+          if (mask & 2) data[off + 1] ^= 1;
+          if (mask & 4) data[off + 2] ^= 1;
         }
       }
 
       const nativeToDataURL = Canvas && Canvas.prototype.toDataURL;
       const nativeToBlob = Canvas && Canvas.prototype.toBlob;
+      const nativeCanvasGetContext = Canvas && Canvas.prototype.getContext;
       const nativeOffToBlob = OffCanvas && OffCanvas.prototype.convertToBlob;
+      const nativeOffGetContext = OffCanvas && OffCanvas.prototype.getContext;
       const nativeGetImageData = Ctx2D && Ctx2D.prototype.getImageData;
       const nativePutImageData = Ctx2D && Ctx2D.prototype.putImageData;
+      const nativeDrawImage = Ctx2D && Ctx2D.prototype.drawImage;
       const nativeOffGetImageData = OffCtx2D && OffCtx2D.prototype.getImageData;
       const nativeOffPutImageData = OffCtx2D && OffCtx2D.prototype.putImageData;
+      const nativeOffDrawImage = OffCtx2D && OffCtx2D.prototype.drawImage;
+
+      // Non-2D canvases (e.g. WebGL1/WebGL2) return null from getContext('2d').
+      // Copy their rendered bitmap into a detached 2D staging canvas, farble
+      // edge pixels there, and encode from the staging canvas so the live
+      // WebGL framebuffer is never mutated.
+      function encodeNon2DWithFarble(canvas, isOffCanvas, w, h, encode, encodeArgs) {
+        let staging, stagingCtx, draw, get, put;
+        try {
+          if (isOffCanvas) {
+            if (!OffCanvas || !nativeOffGetContext || !nativeOffDrawImage || !nativeOffGetImageData || !nativeOffPutImageData) {
+              return _Reflect.apply(encode, canvas, encodeArgs);
+            }
+            staging = new OffCanvas(w, h);
+            stagingCtx = nativeOffGetContext.call(staging, '2d');
+            draw = nativeOffDrawImage;
+            get = nativeOffGetImageData;
+            put = nativeOffPutImageData;
+          } else {
+            const doc = _document || self.document;
+            if (!doc || !nativeCreateElement || !nativeCanvasGetContext || !nativeDrawImage || !nativeGetImageData || !nativePutImageData) {
+              return _Reflect.apply(encode, canvas, encodeArgs);
+            }
+            staging = nativeCreateElement.call(doc, 'canvas');
+            staging.width = w;
+            staging.height = h;
+            stagingCtx = nativeCanvasGetContext.call(staging, '2d');
+            draw = nativeDrawImage;
+            get = nativeGetImageData;
+            put = nativePutImageData;
+          }
+          if (!stagingCtx) return _Reflect.apply(encode, canvas, encodeArgs);
+          draw.call(stagingCtx, canvas, 0, 0);
+          const img = get.call(stagingCtx, 0, 0, w, h);
+          if (!img || !img.data) return _Reflect.apply(encode, canvas, encodeArgs);
+          const flips = collectFarbleFlips(img.data, img.width | 0, img.height | 0, 0, 0);
+          if (!flips) return _Reflect.apply(encode, canvas, encodeArgs);
+          applyFarbleFlips(img.data, flips);
+          put.call(stagingCtx, img, 0, 0);
+        } catch (e) {
+          // Tainted canvas (SecurityError), lost WebGL context, etc. — let
+          // native encode run and surface its authentic behavior/error.
+          return _Reflect.apply(encode, canvas, encodeArgs);
+        }
+        return _Reflect.apply(encode, staging, encodeArgs);
+      }
 
       // Snapshot → farble → run encoder → restore. Avoids cumulative drift
       // and visible mutation if the page reads the canvas back.
@@ -212,28 +323,41 @@
       // synchronously at the call site, so restoring after the sync return
       // is safe — the encoder works against the snapshot it already took.
       function encodeWithFarble(canvas, encode, encodeArgs) {
+        if (!canvas || typeof canvas !== 'object') {
+          return _Reflect.apply(encode, canvas, encodeArgs);
+        }
         const w = canvas.width | 0, h = canvas.height | 0;
-        if (w === 0 || h === 0) return _Reflect.apply(encode, canvas, encodeArgs);
+        if (w <= 0 || h <= 0) return _Reflect.apply(encode, canvas, encodeArgs);
+        const isOffCanvas = !!(OffCanvas && canvas instanceof OffCanvas);
+        const getCtx = isOffCanvas ? nativeOffGetContext : nativeCanvasGetContext;
         let ctx;
-        try { ctx = canvas.getContext('2d'); } catch (e) { ctx = null; }
-        if (!ctx) return _Reflect.apply(encode, canvas, encodeArgs);
-        const isOff = (OffCtx2D && ctx instanceof OffCtx2D);
+        try {
+          ctx = getCtx ? getCtx.call(canvas, '2d') : canvas.getContext('2d');
+        } catch (e) {
+          return _Reflect.apply(encode, canvas, encodeArgs);
+        }
+        if (!ctx) {
+          return encodeNon2DWithFarble(canvas, isOffCanvas, w, h, encode, encodeArgs);
+        }
+        const isOff = !!(OffCtx2D && ctx instanceof OffCtx2D);
         const get = isOff ? nativeOffGetImageData : nativeGetImageData;
         const put = isOff ? nativeOffPutImageData : nativePutImageData;
         if (!get || !put) return _Reflect.apply(encode, canvas, encodeArgs);
 
         let img;
         try { img = get.call(ctx, 0, 0, w, h); } catch (e) { return _Reflect.apply(encode, canvas, encodeArgs); }
+        if (!img || !img.data) return _Reflect.apply(encode, canvas, encodeArgs);
 
-        // Save originals so we can restore.
-        const original = new Uint8ClampedArray(img.data);
-        farblePixels(img.data);
+        const flips = collectFarbleFlips(img.data, img.width | 0, img.height | 0, 0, 0);
+        if (!flips) return _Reflect.apply(encode, canvas, encodeArgs);
+
+        applyFarbleFlips(img.data, flips);
         try { put.call(ctx, img, 0, 0); } catch (e) {}
         try {
           return _Reflect.apply(encode, canvas, encodeArgs);
         } finally {
           try {
-            img.data.set(original);
+            applyFarbleFlips(img.data, flips);
             put.call(ctx, img, 0, 0);
           } catch (e) {}
         }
@@ -266,7 +390,24 @@
       function makeGetImageDataWrapper(orig) {
         return wrap(orig, function (t, thisArg, args) {
           const result = _Reflect.apply(t, thisArg, args);
-          try { if (result && result.data) farblePixels(result.data); } catch (e) {}
+          try {
+            if (result && result.data) {
+              let sx = Number(args[0]) | 0;
+              let sy = Number(args[1]) | 0;
+              const sw = Number(args[2]) | 0;
+              const sh = Number(args[3]) | 0;
+              if (sw < 0) sx += sw;
+              if (sh < 0) sy += sh;
+              const flips = collectFarbleFlips(
+                result.data,
+                result.width | 0,
+                result.height | 0,
+                sx,
+                sy
+              );
+              if (flips) applyFarbleFlips(result.data, flips);
+            }
+          } catch (e) {}
           return result;
         });
       }
@@ -443,23 +584,61 @@
         return wrap(origGet, function () { return normalizedLanguages; });
       });
 
-      // userAgentData.getHighEntropyValues: drop high-entropy fields.
+      // userAgentData.getHighEntropyValues: neutralize genuinely high-entropy
+      // hints in place so requested keys remain present and spec-compliant,
+      // while preserving coarse hints (architecture, bitness) already exposed
+      // by the frozen HTTP User-Agent header.
       const uad = self.navigator && self.navigator.userAgentData;
       if (uad && typeof uad.getHighEntropyValues === 'function') {
         const proto = _Object.getPrototypeOf(uad);
         const desc = _getOwnPropertyDescriptor(proto, 'getHighEntropyValues');
         if (desc && typeof desc.value === 'function') {
           const orig = desc.value;
-          const HIGH_ENTROPY = ['model', 'platformVersion', 'architecture', 'bitness', 'fullVersionList', 'wow64', 'formFactor'];
-          const wrapped = wrap(orig, function (t, thisArg, args) {
-            return _Reflect.apply(t, thisArg, args).then(function (res) {
-              if (res && typeof res === 'object') {
-                for (let i = 0; i < HIGH_ENTROPY.length; i++) {
-                  if (HIGH_ENTROPY[i] in res) delete res[HIGH_ENTROPY[i]];
-                }
+          function reduceVersion(ver) {
+            if (typeof ver !== 'string' || !ver) return '';
+            const dot = ver.indexOf('.');
+            const major = dot === -1 ? ver : ver.slice(0, dot);
+            if (!/^\d+$/.test(major)) return '';
+            return major + '.0.0.0';
+          }
+          function sanitizeHighEntropy(res) {
+            try {
+              if (!res || typeof res !== 'object') return res;
+              if (_hasOwnProperty.call(res, 'model')) res.model = '';
+              if (_hasOwnProperty.call(res, 'platformVersion')) res.platformVersion = '';
+              if (_hasOwnProperty.call(res, 'wow64')) res.wow64 = false;
+              if (_hasOwnProperty.call(res, 'formFactors')) res.formFactors = [];
+              if (_hasOwnProperty.call(res, 'formFactor')) {
+                res.formFactor = _isArray(res.formFactor) ? [] : '';
               }
-              return res;
-            });
+              if (_hasOwnProperty.call(res, 'uaFullVersion')) {
+                res.uaFullVersion = reduceVersion(res.uaFullVersion);
+              }
+              if (_hasOwnProperty.call(res, 'fullVersionList') && _isArray(res.fullVersionList)) {
+                const list = res.fullVersionList;
+                const reduced = new Array(list.length);
+                for (let i = 0; i < list.length; i++) {
+                  const entry = list[i];
+                  if (entry && typeof entry === 'object') {
+                    reduced[i] = {
+                      brand: entry.brand,
+                      version: reduceVersion(entry.version)
+                    };
+                  } else {
+                    reduced[i] = entry;
+                  }
+                }
+                res.fullVersionList = reduced;
+              }
+            } catch (e) {}
+            return res;
+          }
+          const wrapped = wrap(orig, function (t, thisArg, args) {
+            const ret = _Reflect.apply(t, thisArg, args);
+            if (!ret || typeof ret.then !== 'function') return ret;
+            return _promiseThen
+              ? _promiseThen.call(ret, sanitizeHighEntropy)
+              : ret.then(sanitizeHighEntropy);
           });
           try {
             _defineProperty(proto, 'getHighEntropyValues', {
