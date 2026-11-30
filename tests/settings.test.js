@@ -4529,6 +4529,199 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
   });
 
+  await t.test('popup GLOBAL rollback preserves offline state and online IP instead of flipping offline proxies green', async () => {
+    async function runPopupCase({ initialConfig, testResult, responses }) {
+      const dom = new JSDOM('<div id="proxyRouterContainer"></div><button id="addProxyServerBtn"></button>');
+      const proxyConfigs = [{
+        id: 1,
+        name: 'TestProxy',
+        host: '1.2.3.4',
+        port: 8080,
+        type: 'PROXY',
+        accepted: true,
+        enabled: true,
+        domains: [{ host: 'example.com', enabled: true }],
+        hasCredentials: false
+      }];
+      const config = { ...initialConfig };
+      const sandbox = {
+        window: dom.window,
+        document: dom.window.document,
+        console,
+        confirm: () => true,
+        setTimeout,
+        clearTimeout,
+        MSG: {
+          CONFIG_GET: 'CONFIG_GET',
+          CONFIG_SET: 'CONFIG_SET',
+          PROXY_CONFIG_GET: 'PROXY_CONFIG_GET',
+          PROXY_CONFIG_SET: 'PROXY_CONFIG_SET',
+          PROXY_TEST: 'PROXY_TEST'
+        },
+        ChromaApp: {
+          scrollBehavior: () => 'smooth',
+          sendMutation: message => sandbox.notifyBackground(message),
+          $: id => dom.window.document.getElementById(id),
+          isSettingsPage: () => false,
+          openProxySettings: () => {}
+        },
+        notifyBackground: async msg => {
+          if (msg.type === 'CONFIG_GET') return { ...config };
+          if (msg.type === 'PROXY_CONFIG_GET') return proxyConfigs.map(p => ({ ...p }));
+          if (msg.type === 'PROXY_TEST') return testResult;
+          if (responses[msg.type]) return responses[msg.type];
+          return { ok: true };
+        }
+      };
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext([domUtilsJs, proxyUiJs].join('\n'), sandbox);
+      await sandbox.ChromaProxyUI.loadProxyRouterUI();
+      await settleDomAsyncWork();
+
+      const card = dom.window.document.querySelector('.proxy-card');
+      card.querySelector('.proxy-global-btn').click();
+      await settleDomAsyncWork();
+      return {
+        text: card.querySelector('.proxy-status-text').textContent,
+        dot: card.querySelector('.proxy-status-dot')
+      };
+    }
+
+    const offlineSaveFail = await runPopupCase({
+      initialConfig: { globalProxyEnabled: false, globalProxyId: null },
+      testResult: { ok: false, error: 'Timeout' },
+      responses: { PROXY_CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(offlineSaveFail.text, 'Offline (Timeout)');
+    assert.strictEqual(offlineSaveFail.dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(offlineSaveFail.dot.classList.contains('proxy-status-dot--online'), false);
+
+    const offlineCfgFail = await runPopupCase({
+      initialConfig: { globalProxyEnabled: false, globalProxyId: null },
+      testResult: { ok: false, error: 'Timeout' },
+      responses: { PROXY_CONFIG_SET: { ok: true }, CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(offlineCfgFail.text, 'Offline (Timeout)');
+    assert.strictEqual(offlineCfgFail.dot.classList.contains('proxy-status-dot--offline'), true);
+
+    const offlineDisableGlobalFail = await runPopupCase({
+      initialConfig: { globalProxyEnabled: true, globalProxyId: 1 },
+      testResult: { ok: false, error: 'Timeout' },
+      responses: { CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(offlineDisableGlobalFail.text, 'Offline (Timeout)');
+    assert.strictEqual(offlineDisableGlobalFail.dot.classList.contains('proxy-status-dot--offline'), true);
+
+    const onlineIpPreserved = await runPopupCase({
+      initialConfig: { globalProxyEnabled: false, globalProxyId: null },
+      testResult: { ok: true, ip: '203.0.113.10' },
+      responses: { PROXY_CONFIG_SET: { ok: true }, CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(onlineIpPreserved.text, 'ROUTING 1 DOMAIN (203.0.113.10)');
+    assert.strictEqual(onlineIpPreserved.dot.classList.contains('proxy-status-dot--online'), true);
+  });
+
+  await t.test('settings proxy enable/disable rollback preserves offline state and enabling disabled proxies re-tests instead of claiming online', async () => {
+    const dom = new JSDOM('<div id="proxyRouterContainer"></div><button id="addProxyServerBtn"></button><div id="proxyFeedback"></div>');
+    const proxyConfigs = [{
+      id: 1,
+      name: 'DeadProxy',
+      host: '1.2.3.4',
+      port: 8080,
+      type: 'PROXY',
+      accepted: true,
+      enabled: true,
+      domains: [{ host: 'example.com', enabled: true }],
+      hasCredentials: false
+    }];
+    const config = { globalProxyEnabled: false, globalProxyId: null, chromeServiceProxyBypass: true, webRtcLeakProtection: 'auto' };
+    let failSave = true;
+    let testCalls = 0;
+    const sandbox = {
+      window: dom.window,
+      document: dom.window.document,
+      console,
+      confirm: () => true,
+      setTimeout,
+      clearTimeout,
+      MSG: {
+        CONFIG_GET: 'CONFIG_GET',
+        CONFIG_SET: 'CONFIG_SET',
+        PROXY_CONFIG_GET: 'PROXY_CONFIG_GET',
+        PROXY_CONFIG_SET: 'PROXY_CONFIG_SET',
+        PROXY_TEST: 'PROXY_TEST'
+      },
+      ChromaApp: {
+        scrollBehavior: () => 'smooth',
+        sendMutation: message => sandbox.notifyBackground(message),
+        $: id => dom.window.document.getElementById(id),
+        isSettingsPage: () => true,
+        openProxySettings: () => {}
+      },
+      notifyBackground: async msg => {
+        if (msg.type === 'CONFIG_GET') return { ...config };
+        if (msg.type === 'PROXY_CONFIG_GET') return proxyConfigs.map(p => ({ ...p }));
+        if (msg.type === 'PROXY_TEST') {
+          testCalls++;
+          return { ok: false, error: 'Timeout' };
+        }
+        if (msg.type === 'PROXY_CONFIG_SET') return failSave ? { ok: false, error: 'Save failed' } : { ok: true };
+        return { ok: true };
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext([domUtilsJs, proxyUiJs].join('\n'), sandbox);
+    await sandbox.ChromaProxyUI.loadProxyRouterUI();
+    await settleDomAsyncWork();
+
+    const card = dom.window.document.querySelector('.proxy-card');
+    const txt = card.querySelector('.proxy-status-text');
+    const dot = card.querySelector('.proxy-status-dot');
+    const toggle = card.querySelector('.proxy-enabled-toggle');
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+
+    // Failed disable must roll back to Offline (Timeout) + offline dot, not green online
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    assert.strictEqual(toggle.checked, true);
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+
+    // Successful disable -> DISABLED, then re-enable triggers a fresh PROXY_TEST and shows Offline (Timeout)
+    failSave = false;
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    assert.strictEqual(txt.textContent, 'DISABLED');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--muted'), true);
+
+    const testsBeforeReenable = testCalls;
+    toggle.checked = true;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    assert.strictEqual(testCalls, testsBeforeReenable + 1);
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+
+    // Disable again, then click Global fallback -> triggers PROXY_TEST and shows Offline (Timeout), not green online
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    const testsBeforeGlobal = testCalls;
+    card.querySelector('.proxy-global-btn').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(testCalls, testsBeforeGlobal + 1);
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+  });
+
   await t.test('blocked request badge toggle renders in Appearance and persists independently of master state', async () => {
     const harness = createSettingsHarness({
       config: { enabled: false }

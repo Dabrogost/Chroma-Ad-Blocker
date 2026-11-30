@@ -552,6 +552,18 @@ test('abort-on-property-write', async (t) => {
       vm.runInContext('window.adblock_detected = true', sandbox);
     }, /ReferenceError/);
   });
+
+  await t.test('traverses function constructors and prototypes', () => {
+    function CustomCtor() {}
+    const sandbox = runScriptlet('abortOnPropertyWrite', ['CustomCtor.prototype.adFlag'], { CustomCtor });
+    assert.throws(() => {
+      vm.runInContext('CustomCtor.prototype.adFlag = true', sandbox);
+    }, /ReferenceError/);
+    vm.runInContext("abortOnPropertyWrite(['CustomCtor.staticFlag'])", sandbox);
+    assert.throws(() => {
+      vm.runInContext('CustomCtor.staticFlag = 1', sandbox);
+    }, /ReferenceError/);
+  });
 });
 
 // ─── ABORT-CURRENT-SCRIPT ─────
@@ -802,6 +814,17 @@ test('set-constant', async (t) => {
     const sandbox = runScriptlet('setConstant', ['myFunc', 'noopFunc']);
     const type = vm.runInContext('typeof window.myFunc', sandbox);
     assert.strictEqual(type, 'function');
+  });
+
+  await t.test('traverses function constructors and prototypes', () => {
+    function Notification() {}
+    Notification.permission = 'default';
+    function Element() {}
+    Element.prototype.scrollIntoView = function orig() { return 'ran'; };
+    const sandbox = runScriptlet('setConstant', ['Notification.permission', 'denied'], { Notification, Element });
+    vm.runInContext("setConstant(['Element.prototype.scrollIntoView', 'noopFunc'])", sandbox);
+    assert.strictEqual(vm.runInContext('Notification.permission', sandbox), 'denied');
+    assert.strictEqual(vm.runInContext('Element.prototype.scrollIntoView()', sandbox), undefined);
   });
 });
 
@@ -1154,6 +1177,61 @@ test('scriptlet native wrapper camouflage', async (t) => {
   await t.test('preserves JSON.parse wrapper name', () => {
     const sandbox = runScriptlet('jsonPrune', ['adSlots']);
     assert.strictEqual(vm.runInContext('JSON.parse.name', sandbox), 'parse');
+  });
+
+  await t.test('m3u-prune prunes playlists fetched with URL instances', async () => {
+    const playlist = '#EXTM3U\n#EXTINF:5,\nad-seg-1.ts\n#EXTINF:5,\ncontent-1.ts';
+    class FakeResponse {
+      constructor(body, init = {}) {
+        this._body = String(body);
+        this.status = init.status || 200;
+        this.statusText = init.statusText || 'OK';
+        this.headers = init.headers || {};
+      }
+      clone() { return new FakeResponse(this._body, { status: this.status, statusText: this.statusText, headers: this.headers }); }
+      async text() { return this._body; }
+    }
+    const sandbox = runScriptlet('m3uPrune', ['ad-seg'], {
+      URL,
+      Response: FakeResponse,
+      fetch: async () => new FakeResponse(playlist, { status: 200 })
+    });
+    const pruned = await vm.runInContext(
+      'window.fetch(new URL("https://cdn.example/live/playlist.m3u8")).then(r => r.text())',
+      sandbox
+    );
+    assert.strictEqual(pruned, '#EXTM3U\n#EXTINF:5,\ncontent-1.ts');
+  });
+
+  await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {
+    const baseStyle = {
+      pointerEvents: 'none',
+      'pointer-events': 'none',
+      zIndex: '1',
+      'z-index': '1',
+      clipPath: 'inset(10px)',
+      'clip-path': 'inset(10px)',
+      getPropertyValue(name) {
+        return this[String(name || '').toLowerCase()] || '';
+      }
+    };
+    const sandbox = runScriptlet('spoofCss', ['.ad', 'pointer-events', 'auto'], {
+      getComputedStyle: () => baseStyle
+    });
+    vm.runInContext("spoofCss(['.ad', 'z-index', '999'])", sandbox);
+    vm.runInContext("spoofCss(['.ad', 'clip-path', 'none'])", sandbox);
+
+    const adEl = { nodeType: 1, matches: (sel) => sel === '.ad' };
+    const cs = sandbox.getComputedStyle(adEl);
+    assert.strictEqual(cs.pointerEvents, 'auto');
+    assert.strictEqual(cs['pointer-events'], 'auto');
+    assert.strictEqual(cs.getPropertyValue('pointer-events'), 'auto');
+    assert.strictEqual(cs.zIndex, '999');
+    assert.strictEqual(cs['z-index'], '999');
+    assert.strictEqual(cs.getPropertyValue('z-index'), '999');
+    assert.strictEqual(cs.clipPath, 'none');
+    assert.strictEqual(cs['clip-path'], 'none');
+    assert.strictEqual(cs.getPropertyValue('clip-path'), 'none');
   });
 });
 
@@ -1934,6 +2012,42 @@ test('scriptlet engine whitelist hardening', async (t) => {
     const quietAfter = registeredContentScripts.find(script => script.id === 'chroma_quiet_console');
     assert.deepStrictEqual(plain(fprAfter.excludeMatches), []);
     assert.deepStrictEqual(plain(quietAfter.excludeMatches), []);
+  });
+
+  await t.test('preserves single-label whitelisted hosts like localhost in excludeMatches while still dropping bare filter-list entity names', async () => {
+    const { sandbox, registered, registeredContentScripts } = loadScriptletEngine({
+      subscriptionScriptletRules: [
+        { scriptlet: 'set-constant', args: ['globalFlag', 'true'], domains: null, excludedDomains: null },
+        { scriptlet: 'set-constant', args: ['entityFlag', 'true'], domains: ['google', '*.google'], excludedDomains: null }
+      ],
+      userScriptletRules: [],
+      userScriptletResources: {},
+      whitelist: ['localhost', '12345', 'bad/host'],
+      fprWhitelist: ['intranet', 'localhost'],
+      config: { enabled: true, fingerprintRandomization: true, quietConsole: true }
+    });
+
+    await sandbox.initScriptletEngine();
+
+    assert.strictEqual(registered.length, 1);
+    assert.deepStrictEqual(plain(registered[0].matches), ['<all_urls>']);
+    assert.deepStrictEqual(plain(registered[0].excludeMatches), [
+      '*://localhost/*',
+      '*://*.localhost/*'
+    ]);
+
+    const fpr = registeredContentScripts.find(script => script.id === 'chroma_fpr');
+    const quiet = registeredContentScripts.find(script => script.id === 'chroma_quiet_console');
+    assert.deepStrictEqual(plain(fpr.excludeMatches), [
+      '*://localhost/*',
+      '*://*.localhost/*',
+      '*://intranet/*',
+      '*://*.intranet/*'
+    ]);
+    assert.deepStrictEqual(plain(quiet.excludeMatches), [
+      '*://localhost/*',
+      '*://*.localhost/*'
+    ]);
   });
 
   await t.test('user resource scriptlets use MAIN world, all frames, and coarse telemetry', async () => {
@@ -2974,6 +3088,35 @@ test('Bug 8 scriptlet stealth and determinism regressions', async (t) => {
 
     const second = makeCanvasSandbox([8, 7, 6, 5, 4, 3, 2, 1]);
     const otherRead = vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 64, 1).data)', second.sandbox);
-    assert.notDeepStrictEqual(read1, otherRead);
+    assert.notDeepStrictEqual(otherRead, read1);
+  });
+
+  await t.test('fingerprintRandomization consumes and deletes __CHROMA_QUIET_CONSOLE__ while keeping warnings quiet', () => {
+    const quietFlagCode = fs.readFileSync(
+      path.join(__dirname, '..', 'extension', 'scriptlets', 'fingerprintConsoleQuiet.js'),
+      'utf8'
+    );
+    const warnings = [];
+    const sandbox = {
+      console: { warn: (...args) => warnings.push(args) },
+      location: { hostname: 'quiet.example.com' },
+      crypto: { getRandomValues: buf => buf.fill(7) },
+      Uint8Array,
+      Uint8ClampedArray
+    };
+    sandbox.self = sandbox;
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+
+    vm.runInContext(quietFlagCode, sandbox);
+    assert.strictEqual(vm.runInContext('Object.keys(self).includes("__CHROMA_QUIET_CONSOLE__")', sandbox), false);
+    assert.strictEqual(vm.runInContext('self.__CHROMA_QUIET_CONSOLE__', sandbox), true);
+
+    // Navigator is intentionally absent so the navigator vector hits warn(), verifying quietConsole still suppresses it.
+    vm.runInContext(fingerprintRandomizationCode, sandbox);
+    assert.strictEqual(warnings.length, 0);
+    assert.strictEqual(vm.runInContext('"__CHROMA_QUIET_CONSOLE__" in self', sandbox), false);
+    assert.strictEqual(vm.runInContext('Object.getOwnPropertyDescriptor(self, "__CHROMA_QUIET_CONSOLE__")', sandbox), undefined);
   });
 });

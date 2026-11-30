@@ -24,6 +24,13 @@
 
 (function installFingerprintRandomization() {
   'use strict';
+  let quietConsole = false;
+  try {
+    quietConsole = self.__CHROMA_QUIET_CONSOLE__ === true;
+    if ('__CHROMA_QUIET_CONSOLE__' in self) {
+      delete self.__CHROMA_QUIET_CONSOLE__;
+    }
+  } catch (_) {}
   try {
     // ─── Capture natives BEFORE any patching ─────
     const _Object = Object;
@@ -46,7 +53,6 @@
     const GL2 = self.WebGL2RenderingContext;
     const AudioBuf = self.AudioBuffer;
     const _Navigator = self.Navigator;
-    const quietConsole = self.__CHROMA_QUIET_CONSOLE__ === true;
     function warn(message, error) {
       if (quietConsole) return;
       try { console.warn(message, error); } catch (_) {}
@@ -469,7 +475,7 @@
       warn('[Chroma FPR] navigator vector failed:', e);
     }
   } catch (e) {
-    if (self.__CHROMA_QUIET_CONSOLE__ !== true) {
+    if (!quietConsole) {
       try { console.warn('[Chroma FPR] installer crashed:', e); } catch (_) {}
     }
   }

@@ -725,10 +725,22 @@ async function waitForSettledProxyRouting() {
   }
 }
 
+async function inspectSettledProxyControl() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await waitForSettledProxyRouting();
+    const generation = _routeGeneration;
+    const status = await inspectProxyControl(generation);
+    if (status.stale !== true && _activeSyncCount === 0 && _pendingStorageSyncs.size === 0 &&
+        generation === _routeGeneration) {
+      return status;
+    }
+  }
+  return getProxyRuntimeStatusSnapshot();
+}
+
 export async function getProxyRoutingStatus({ refresh = false } = {}) {
   if (refresh) {
-    await waitForSettledProxyRouting();
-    await inspectProxyControl();
+    await inspectSettledProxyControl();
   }
   return getProxyRuntimeStatusSnapshot();
 }
@@ -974,23 +986,53 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
 /**
  * Encapsulates the sequential lock + PAC-swap + fetch flow for a proxy test.
  */
-async function finishProxyTestSession() {
-  if (!_currentTestSession) return;
+function finishProxyTestSession() {
+  if (!_currentTestSession) return Promise.resolve();
   _currentTestSession = null;
-  invalidateProxyRouteAuthority();
-  let latestProxyConfigs = [];
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const revision = _proxyConfigRevision;
-    const stored = await chrome.storage.local.get('proxyConfigs');
-    latestProxyConfigs = Array.isArray(stored.proxyConfigs) ? stored.proxyConfigs : [];
-    if (revision === _proxyConfigRevision) break;
-  }
-  await syncProxyState(latestProxyConfigs);
+  const task = (async () => {
+    invalidateProxyRouteAuthority();
+    let latestProxyConfigs = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const revision = _proxyConfigRevision;
+      const stored = await chrome.storage.local.get('proxyConfigs');
+      latestProxyConfigs = Array.isArray(stored.proxyConfigs) ? stored.proxyConfigs : [];
+      if (revision === _proxyConfigRevision) break;
+    }
+    await syncProxyState(latestProxyConfigs);
+  })();
+  _pendingStorageSyncs.add(task);
+  return task.finally(() => {
+    _pendingStorageSyncs.delete(task);
+  });
 }
 
 async function canUseProxyTestCache(pc) {
-  const status = await inspectProxyControl();
+  const status = await inspectSettledProxyControl();
   return status.effective.active && isProxyEffectivelyRouted(pc);
+}
+
+async function tryReuseProxyTestCache(pc, cacheFingerprint) {
+  const cached = _proxyTestCache.get(pc.id);
+  if (
+    cached?.ok !== true ||
+    cached.fingerprint !== cacheFingerprint ||
+    Date.now() - cached.checkedAt >= PROXY_TEST_CACHE_TTL_MS
+  ) {
+    return null;
+  }
+  if (
+    await canUseProxyTestCache(pc) &&
+    _proxyTestCache.get(pc.id) === cached &&
+    getProxyTestCacheFingerprint(pc) === cacheFingerprint &&
+    Date.now() - cached.checkedAt < PROXY_TEST_CACHE_TTL_MS
+  ) {
+    const { checkedAt, fingerprint, ...cachedResult } = cached;
+    return cachedResult;
+  }
+  if (_proxyTestCache.get(pc.id) === cached) {
+    _proxyTestCache.delete(pc.id);
+  }
+  return null;
 }
 
 export async function runProxyTest(proxyId) {
@@ -1005,18 +1047,8 @@ export async function runProxyTest(proxyId) {
   }
 
   const cacheFingerprint = getProxyTestCacheFingerprint(cachedPc);
-  const cached = _proxyTestCache.get(cachedPc.id);
-  if (
-    cached?.ok === true &&
-    cached.fingerprint === cacheFingerprint &&
-    Date.now() - cached.checkedAt < PROXY_TEST_CACHE_TTL_MS
-  ) {
-    if (await canUseProxyTestCache(cachedPc)) {
-      const { checkedAt, fingerprint, ...cachedResult } = cached;
-      return cachedResult;
-    }
-    _proxyTestCache.delete(cachedPc.id);
-  }
+  const reusedResult = await tryReuseProxyTestCache(cachedPc, cacheFingerprint);
+  if (reusedResult) return reusedResult;
 
   const currentLock = _proxyTestLock;
   const nextLock = (async () => {
@@ -1033,18 +1065,8 @@ export async function runProxyTest(proxyId) {
       }
 
       const lockedCacheFingerprint = getProxyTestCacheFingerprint(pc);
-      const lockedCached = _proxyTestCache.get(pc.id);
-      if (
-        lockedCached?.ok === true &&
-        lockedCached.fingerprint === lockedCacheFingerprint &&
-        Date.now() - lockedCached.checkedAt < PROXY_TEST_CACHE_TTL_MS
-      ) {
-        if (await canUseProxyTestCache(pc)) {
-          const { checkedAt, fingerprint, ...cachedResult } = lockedCached;
-          return cachedResult;
-        }
-        _proxyTestCache.delete(pc.id);
-      }
+      const lockedReusedResult = await tryReuseProxyTestCache(pc, lockedCacheFingerprint);
+      if (lockedReusedResult) return lockedReusedResult;
 
       const canonicalPc = canonicalizeProxyConfig(pc);
       _currentTestSession = {
@@ -1059,7 +1081,7 @@ export async function runProxyTest(proxyId) {
       }
       await new Promise(r => setTimeout(r, 150)); // Tiny grace period for Chrome to apply PAC settings
 
-      const beforeFetchStatus = await inspectProxyControl();
+      const beforeFetchStatus = await inspectSettledProxyControl();
       if (!beforeFetchStatus.effective.active || !isProxyEffectiveForTestEndpoints(canonicalPc) ||
           _currentTestSession?.fingerprint !== routeFingerprint(canonicalPc)) {
         recordStatsEvent({ layer: 'proxy', type: 'test_failure', proxyId: pc.id, error: 'Proxy route lost control before test' });
@@ -1074,7 +1096,7 @@ export async function runProxyTest(proxyId) {
         const result = await fetchProxyIp(controller.signal);
         clearTimeout(timeoutId);
         if (result.ok) {
-          const effectiveStatus = await inspectProxyControl();
+          const effectiveStatus = await inspectSettledProxyControl();
           if (!effectiveStatus.effective.active || !isProxyEffectiveForTestEndpoints(pc)) {
             recordStatsEvent({ layer: 'proxy', type: 'test_failure', proxyId: pc.id, error: 'Proxy route lost control during test' });
             return { ok: false, error: 'Proxy route lost control during test' };
