@@ -126,15 +126,15 @@ export async function recoverUserScriptsIfNeeded() {
 // embedded path/port chars, IPv6, etc. A single bad pattern rejects the
 // whole register() batch, so we sanitize aggressively and drop the rule
 // if nothing usable remains.
-function sanitizeDomain(d) {
+function sanitizeDomain(d, { allowSingleLabel = false } = {}) {
   if (typeof d !== 'string' || !d) return null;
   d = d.toLowerCase();
   if (d.startsWith('~')) return null;          // negation — not supported
   if (d.endsWith('.*')) return null;           // TLD wildcard
   if (d.includes('/') || d.includes(':') || d.includes('?') || d.includes('#')) return null;
   if (d.includes(' ')) return null;
-  if (!d.includes('.')) return null;           // entity / bare label
   if (d.startsWith('*.')) d = d.slice(2);      // we'll add the wildcard ourselves
+  if (!allowSingleLabel && !d.includes('.')) return null; // entity / bare label
   if (
     d.length > 253 ||
     d.startsWith('.') ||
@@ -155,18 +155,19 @@ function sanitizeDomain(d) {
   return d;
 }
 
-// Whitelist entries are bare hostnames (e.g. "example.com"). Mirror the
-// domain expansion the engine uses elsewhere so subdomains are also excluded.
+// Whitelist entries are bare hostnames (e.g. "example.com" or "localhost").
+// Mirror the domain expansion the engine uses elsewhere so subdomains are also
+// excluded, while allowing valid single-label hosts accepted by normalizeDomain.
 function whitelistToExcludeMatches(whitelist) {
   if (!Array.isArray(whitelist) || whitelist.length === 0) return [];
-  const out = [];
+  const out = new Set();
   for (const raw of whitelist) {
-    const d = sanitizeDomain(raw);
+    const d = sanitizeDomain(raw, { allowSingleLabel: true });
     if (!d) continue;
-    out.push(`*://${d}/*`);
-    out.push(`*://*.${d}/*`);
+    out.add(`*://${d}/*`);
+    out.add(`*://*.${d}/*`);
   }
-  return out;
+  return [...out];
 }
 
 function domainListToMatches(domains) {
@@ -409,6 +410,12 @@ function managedRegistriesMatch(actual, desired) {
   });
 }
 
+async function clearScriptletDiagnostics() {
+  if (typeof clearHealthDiagnostic !== 'function') return;
+  await clearHealthDiagnostic('scriptletRegistration');
+  await clearHealthDiagnostic('userScriptsRecovery');
+}
+
 async function _syncUserScriptsImpl(generation) {
   try {
     const {
@@ -440,8 +447,8 @@ async function _syncUserScriptsImpl(generation) {
             error: 'UserScripts API unavailable'
           });
         }
-      } else if (typeof clearHealthDiagnostic === 'function') {
-        await clearHealthDiagnostic('scriptletRegistration');
+      } else {
+        await clearScriptletDiagnostics();
       }
       if (DEBUG) {
         console.warn('[Chroma Scriptlets] userScripts API unavailable. Enable Allow User Scripts in Chrome extension details.');
@@ -463,9 +470,7 @@ async function _syncUserScriptsImpl(generation) {
     }
 
     if (!masterEnabled) {
-      if (typeof clearHealthDiagnostic === 'function') {
-        await clearHealthDiagnostic('scriptletRegistration');
-      }
+      await clearScriptletDiagnostics();
       return { ok: true, registered: 0 };
     }
 
@@ -474,9 +479,7 @@ async function _syncUserScriptsImpl(generation) {
       : {};
 
     if (subscriptionRules.length === 0 && userRules.length === 0) {
-      if (typeof clearHealthDiagnostic === 'function') {
-        await clearHealthDiagnostic('scriptletRegistration');
-      }
+      await clearScriptletDiagnostics();
       return { ok: true, registered: 0 };
     }
 
@@ -488,7 +491,10 @@ async function _syncUserScriptsImpl(generation) {
       quietConsole
     });
 
-    if (userScripts.length === 0) return { ok: true, registered: 0 };
+    if (userScripts.length === 0) {
+      await clearScriptletDiagnostics();
+      return { ok: true, registered: 0 };
+    }
 
     // Re-read master state immediately before registration. A storage change
     // can arrive while the registry is being inspected or scripts are built.
@@ -533,8 +539,8 @@ async function _syncUserScriptsImpl(generation) {
           error: `${userScripts.length - registered} scriptlet registration(s) failed`
         });
       }
-    } else if (typeof clearHealthDiagnostic === 'function') {
-      await clearHealthDiagnostic('scriptletRegistration');
+    } else {
+      await clearScriptletDiagnostics();
     }
 
     if (DEBUG) {

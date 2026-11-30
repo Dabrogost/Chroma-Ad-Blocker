@@ -29,7 +29,8 @@ function createProxySandbox({
   proxySetError = null,
   proxyClearError = null,
   proxySetTakesEffect = true,
-  proxyClearTakesEffect = true
+  proxyClearTakesEffect = true,
+  emitStorageChangeOnMutate = false
 } = {}) {
   let authListener = null;
   let completedListener = null;
@@ -167,10 +168,17 @@ function createProxySandbox({
     _mockRecordHealthDiagnostic: (id, entry) => { healthDiagnostics.push({ id, entry }); },
     _mockClearHealthDiagnostic: id => { clearedHealthDiagnostics.push(id); },
     _mockMutateStoredConfig: async mutator => {
+      const oldConfig = structuredClone(storage.config || {});
       const nextConfig = await mutator(storage.config || {});
       if (!nextConfig) return { changed: false, config: storage.config || {} };
       storage.config = nextConfig;
       storageSetCalls.push({ config: nextConfig });
+      if (emitStorageChangeOnMutate && typeof storageChangeListener === 'function') {
+        const newConfig = structuredClone(nextConfig);
+        Promise.resolve().then(() => {
+          storageChangeListener({ config: { oldValue: oldConfig, newValue: newConfig } }, 'local');
+        });
+      }
       return { changed: true, config: nextConfig };
     }
   };
@@ -786,6 +794,54 @@ test('Proxy PAC hardening', async (t) => {
     assert.strictEqual(registered.length, 0);
     const disableCalls = executed.filter(c => typeof c.func === 'function' && c.args?.[0] === '__CHROMA_TWITCH_PROXY_STATE__');
     assert.strictEqual(disableCalls.length, 2);
+  });
+
+  await t.test('PAC updates and proxy tests keep Twitch handler active without teardown churn or transient proxyControl warnings', async () => {
+    const harness = createProxySandbox({ config: { enabled: true } });
+    let registered = [];
+    const registerCalls = [];
+    const unregisterCalls = [];
+    const executeCalls = [];
+    harness.chrome.scripting = {
+      getRegisteredContentScripts: async ({ ids } = {}) => registered.filter(s => !ids || ids.includes(s.id)),
+      registerContentScripts: async (scripts) => {
+        registerCalls.push(scripts);
+        registered.push(...scripts);
+      },
+      unregisterContentScripts: async ({ ids } = {}) => {
+        unregisterCalls.push(ids);
+        registered = registered.filter(s => !ids || !ids.includes(s.id));
+      },
+      executeScript: async (call) => { executeCalls.push(call); }
+    };
+    harness.chrome.tabs = { query: async () => [{ id: 42 }] };
+
+    const twProxy = baseProxy({ id: 1, type: 'HTTPS', host: 'albania.proxy.example', port: 8443, domains: [{ host: 'twitch.tv', enabled: true }] });
+    await harness.syncProxyState([twProxy]);
+    assert.strictEqual(registerCalls.length, 1);
+    assert.strictEqual(executeCalls.length, 1);
+
+    registerCalls.length = 0;
+    unregisterCalls.length = 0;
+    executeCalls.length = 0;
+    harness.healthDiagnostics.length = 0;
+
+    // Unrelated route edit must not tear down Twitch handler or record proxyControl warnings
+    const otherProxy = baseProxy({ id: 2, host: 'other.proxy.example', port: 8080, domains: [{ host: 'youtube.com', enabled: true }] });
+    await harness.syncProxyState([twProxy, otherProxy]);
+    assert.strictEqual(unregisterCalls.length, 0);
+    assert.strictEqual(registerCalls.length, 0);
+    assert.strictEqual(executeCalls.length, 0);
+    assert.strictEqual(harness.healthDiagnostics.some(entry => entry.id === 'proxyControl'), false);
+
+    // Running a proxy test while Twitch is active must also avoid teardown churn and proxyControl warnings
+    harness.storage.proxyConfigs = [twProxy, otherProxy];
+    const res = await harness.runProxyTest(twProxy.id);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(unregisterCalls.length, 0);
+    assert.strictEqual(registerCalls.length, 0);
+    assert.strictEqual(executeCalls.length, 0);
+    assert.strictEqual(harness.healthDiagnostics.some(entry => entry.id === 'proxyControl'), false);
   });
 });
 
@@ -1910,5 +1966,317 @@ test('Proxy wake and in-flight sync auth coordination', async t => {
 
     assert.deepStrictEqual(plain(await cancelAuthPromise), { cancel: true });
     assert.strictEqual(harness.decryptCalls.length, decryptCountBefore);
+  });
+
+  await t.test('onChange from an in-flight set() does not abort a queued runProxyTest', async () => {
+    const proxy = baseProxy();
+    const harness = createProxySandbox({ config: { enabled: true }, proxyConfigs: [] });
+    await flushAsyncWork();
+    harness.healthDiagnostics.length = 0;
+
+    const originalSet = harness.chrome.proxy.settings.set;
+    let firstSet = true;
+    let signalFirstSet;
+    let releaseFirstSet;
+    const firstSetStarted = new Promise(resolve => { signalFirstSet = resolve; });
+    const firstSetGate = new Promise(resolve => { releaseFirstSet = resolve; });
+
+    harness.chrome.proxy.settings.set = async args => {
+      if (firstSet) {
+        firstSet = false;
+        signalFirstSet();
+        await firstSetGate;
+      }
+      await originalSet(args);
+      harness.proxySettingsChangeListener({
+        levelOfControl: harness.proxySetting.levelOfControl,
+        value: harness.proxySetting.value
+      });
+    };
+
+    harness.storage.proxyConfigs = [proxy];
+    const storageSync = harness.storageChangeListener({
+      proxyConfigs: { oldValue: [], newValue: [proxy] }
+    }, 'local');
+    await firstSetStarted;
+
+    const testPromise = harness.runProxyTest(proxy.id);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    releaseFirstSet();
+
+    const [result] = await Promise.all([testPromise, storageSync]);
+    await flushAsyncWork();
+
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.proxyId, proxy.id);
+    assert.strictEqual(result.ip, '203.0.113.7');
+    assert.strictEqual(
+      harness.healthDiagnostics.some(entry =>
+        String(entry?.entry?.error || '').includes('Chrome still reports a Chroma-controlled PAC route after release')
+      ),
+      false
+    );
+  });
+
+  await t.test('onChange from a storage-triggered sync does not abort a queued syncProxyState', async () => {
+    const proxy = baseProxy();
+    const harness = createProxySandbox({ config: { enabled: true }, proxyConfigs: [] });
+    await flushAsyncWork();
+
+    const originalSet = harness.chrome.proxy.settings.set;
+    let firstSet = true;
+    let signalFirstSet;
+    let releaseFirstSet;
+    const firstSetStarted = new Promise(resolve => { signalFirstSet = resolve; });
+    const firstSetGate = new Promise(resolve => { releaseFirstSet = resolve; });
+
+    harness.chrome.proxy.settings.set = async args => {
+      if (firstSet) {
+        firstSet = false;
+        signalFirstSet();
+        await firstSetGate;
+      }
+      await originalSet(args);
+      harness.proxySettingsChangeListener({
+        levelOfControl: harness.proxySetting.levelOfControl,
+        value: harness.proxySetting.value
+      });
+    };
+
+    harness.storage.proxyConfigs = [proxy];
+    const storageSync = harness.storageChangeListener({
+      config: { oldValue: { enabled: false }, newValue: { enabled: true } },
+      proxyConfigs: { oldValue: [], newValue: [proxy] }
+    }, 'local');
+    await firstSetStarted;
+
+    const queuedSync = harness.syncProxyState([proxy]);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    releaseFirstSet();
+
+    const [, status] = await Promise.all([storageSync, queuedSync]);
+    await flushAsyncWork();
+
+    assert.strictEqual(status.requested.active, true);
+    assert.strictEqual(status.effective.active, true);
+    assert.strictEqual(status.error, null);
+  });
+
+  await t.test('external takeover onChange arriving during an in-flight sync is detected once settled', async () => {
+    const proxy = baseProxy();
+    const harness = createProxySandbox({ config: { enabled: true }, proxyConfigs: [proxy] });
+    await flushAsyncWork();
+    harness.healthDiagnostics.length = 0;
+
+    const origGet = harness.chrome.proxy.settings.get;
+    let takeoverTriggered = false;
+    let getCallsDuringSync = 0;
+    harness.chrome.proxy.settings.get = async args => {
+      const res = await origGet(args);
+      getCallsDuringSync++;
+      if (!takeoverTriggered && getCallsDuringSync === 2) {
+        takeoverTriggered = true;
+        harness.proxySetting.levelOfControl = 'controlled_by_other_extensions';
+        harness.proxySetting.value = { mode: 'fixed_servers' };
+        harness.proxySettingsChangeListener({
+          levelOfControl: 'controlled_by_other_extensions',
+          value: { mode: 'fixed_servers' }
+        });
+      }
+      return res;
+    };
+
+    await harness.syncProxyState([proxy]);
+    await flushAsyncWork();
+    await flushAsyncWork();
+
+    const status = await harness.getProxyRoutingStatus();
+    assert.strictEqual(status.conflict, true);
+    assert.strictEqual(status.effective.active, false);
+    assert.ok(harness.healthDiagnostics.some(entry => entry.id === 'proxyControl'));
+  });
+
+  await t.test('superseded syncProxyState resolves with stale: true while latest sync stays non-stale', async () => {
+    const proxy = baseProxy();
+    const harness = createProxySandbox({ config: { enabled: true }, proxyConfigs: [proxy] });
+    await flushAsyncWork();
+
+    const first = harness.syncProxyState([]);
+    const second = harness.syncProxyState([proxy]);
+    const [firstStatus, secondStatus] = await Promise.all([first, second]);
+
+    assert.strictEqual(firstStatus.stale, true);
+    assert.notStrictEqual(secondStatus.stale, true);
+    assert.strictEqual(secondStatus.requested.active, true);
+    assert.strictEqual(secondStatus.effective.active, true);
+  });
+
+  await t.test('syncProxyState cleaning invalid globalProxyId does not self-invalidate via storage.onChanged', async () => {
+    const proxy = baseProxy();
+
+    function createLiveCleanupSandbox(proxyLevelOfControl) {
+      return createProxySandbox({
+        config: { enabled: true, globalProxyEnabled: true, globalProxyId: 999 },
+        proxyConfigs: [proxy],
+        proxyLevelOfControl,
+        proxySettingValue: proxyLevelOfControl === 'controlled_by_other_extensions'
+          ? { mode: 'fixed_servers' }
+          : { mode: 'system' },
+        emitStorageChangeOnMutate: true
+      });
+    }
+
+    const controllable = createLiveCleanupSandbox('controllable_by_this_extension');
+    await flushAsyncWork();
+    const okStatus = await controllable.syncProxyState([proxy]);
+    await flushAsyncWork();
+
+    assert.notStrictEqual(okStatus.stale, true);
+    assert.strictEqual(okStatus.effective.active, true);
+    assert.strictEqual(controllable.storage.config.globalProxyEnabled, false);
+    assert.strictEqual(controllable.storage.config.globalProxyId, null);
+
+    const conflicted = createLiveCleanupSandbox('controlled_by_other_extensions');
+    await flushAsyncWork();
+    const conflictStatus = await conflicted.syncProxyState([proxy]);
+    await flushAsyncWork();
+
+    assert.notStrictEqual(conflictStatus.stale, true);
+    assert.strictEqual(conflictStatus.conflict, true);
+    assert.strictEqual(conflictStatus.effective.active, false);
+    assert.strictEqual(conflicted.storage.config.globalProxyEnabled, false);
+    assert.strictEqual(conflicted.storage.config.globalProxyId, null);
+  });
+
+  await t.test('cached runProxyTest waits for an in-flight PAC sync without tearing down Twitch handler, recording proxyControl, or evicting cache', async () => {
+    const twProxy = baseProxy({ id: 1, host: 'tw.proxy.example', port: 8443, domains: [{ host: 'twitch.tv', enabled: true }] });
+    const otherProxy = baseProxy({ id: 2, host: 'yt.proxy.example', port: 8080, domains: [{ host: 'youtube.com', enabled: true }] });
+    const harness = createProxySandbox({
+      config: { enabled: true },
+      proxyConfigs: [twProxy, otherProxy]
+    });
+    let registered = [];
+    const registerCalls = [];
+    const unregisterCalls = [];
+    const executeCalls = [];
+    harness.chrome.scripting = {
+      getRegisteredContentScripts: async ({ ids } = {}) => registered.filter(s => !ids || ids.includes(s.id)),
+      registerContentScripts: async (scripts) => {
+        registerCalls.push(scripts);
+        registered.push(...scripts);
+      },
+      unregisterContentScripts: async ({ ids } = {}) => {
+        unregisterCalls.push(ids);
+        registered = registered.filter(s => !ids || !ids.includes(s.id));
+      },
+      executeScript: async (call) => { executeCalls.push(call); }
+    };
+    harness.chrome.tabs = { query: async () => [{ id: 42 }] };
+
+    await harness.syncProxyState([twProxy, otherProxy]);
+    const warm = await harness.runProxyTest(twProxy.id);
+    assert.strictEqual(warm.ok, true);
+    const fetchesAfterWarm = harness.fetchCalls.length;
+
+    registerCalls.length = 0;
+    unregisterCalls.length = 0;
+    executeCalls.length = 0;
+    harness.healthDiagnostics.length = 0;
+
+    // Hold the next chrome.proxy.settings.set() triggered by an uncached concurrent runProxyTest(2)
+    let holdNextSet = true;
+    let releaseSet = null;
+    let setStartedResolve = null;
+    const setStarted = new Promise(resolve => { setStartedResolve = resolve; });
+    const origSet = harness.chrome.proxy.settings.set;
+    harness.chrome.proxy.settings.set = async (details) => {
+      if (holdNextSet) {
+        holdNextSet = false;
+        setStartedResolve();
+        await new Promise(resolve => { releaseSet = resolve; });
+      }
+      return origSet(details);
+    };
+
+    const uncachedTest = harness.runProxyTest(otherProxy.id);
+    await setStarted;
+
+    // Cached runProxyTest(1) arrives while runProxyTest(2)'s PAC write is mid-flight
+    const cachedTest = harness.runProxyTest(twProxy.id);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    assert.strictEqual(unregisterCalls.length, 0);
+    assert.strictEqual(executeCalls.length, 0);
+    assert.strictEqual(harness.healthDiagnostics.some(entry => entry.id === 'proxyControl'), false);
+
+    releaseSet();
+    const [otherRes, cachedRes] = await Promise.all([uncachedTest, cachedTest]);
+
+    assert.strictEqual(otherRes.ok, true);
+    assert.strictEqual(cachedRes.ok, true);
+    assert.strictEqual(cachedRes.ip, warm.ip);
+    assert.strictEqual(harness.fetchCalls.length, fetchesAfterWarm + 1, 'cached proxy must reuse cache without triggering a second fetch');
+    assert.strictEqual(unregisterCalls.length, 0);
+    assert.strictEqual(registerCalls.length, 0);
+    assert.strictEqual(executeCalls.length, 0);
+    assert.strictEqual(harness.healthDiagnostics.some(entry => entry.id === 'proxyControl'), false);
+  });
+
+  await t.test('cached runProxyTest does not return a stale cache hit when proxyConfigs change while awaiting settled routing', async () => {
+    let fetchIndex = 0;
+    const proxy = baseProxy({ id: 1, host: 'p1.example', port: 8080, domains: [{ host: 'youtube.com', enabled: true }] });
+    const harness = createProxySandbox({
+      config: { enabled: true },
+      proxyConfigs: [proxy],
+      fetchImpl: async (url) => {
+        fetchIndex++;
+        const ip = fetchIndex === 1 ? '203.0.113.10' : '203.0.113.20';
+        if (String(url).includes('cloudflare')) return { ok: true, status: 200, text: async () => `ip=${ip}\n` };
+        if (String(url).includes('ipify')) return { ok: true, status: 200, text: async () => JSON.stringify({ ip }) };
+        return { ok: true, status: 200, text: async () => `${ip}\n` };
+      },
+      random: () => 0
+    });
+    await flushAsyncWork();
+
+    const first = await harness.runProxyTest(proxy.id);
+    assert.strictEqual(first.ok, true);
+    assert.strictEqual(first.ip, '203.0.113.10');
+
+    // Start an in-flight PAC sync, then invoke cached runProxyTest(1) and mutate proxyConfigs while waiting
+    let holdNextSet = true;
+    let releaseSet = null;
+    let setStartedResolve = null;
+    const setStarted = new Promise(resolve => { setStartedResolve = resolve; });
+    const origSet = harness.chrome.proxy.settings.set;
+    harness.chrome.proxy.settings.set = async (details) => {
+      if (holdNextSet) {
+        holdNextSet = false;
+        setStartedResolve();
+        await new Promise(resolve => { releaseSet = resolve; });
+      }
+      return origSet(details);
+    };
+
+    harness.storage.config = { enabled: true, chromeServiceProxyBypass: false };
+    const inFlightSync = harness.syncProxyState([proxy]);
+    await setStarted;
+
+    const pendingTest = harness.runProxyTest(proxy.id);
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const updatedProxy = baseProxy({ id: 1, host: 'p1-new.example', port: 8080, domains: [{ host: 'youtube.com', enabled: true }] });
+    harness.storage.proxyConfigs = [updatedProxy];
+    harness.storageChangeListener({
+      proxyConfigs: { oldValue: [proxy], newValue: [updatedProxy] }
+    }, 'local');
+
+    releaseSet();
+    await inFlightSync;
+    const second = await pendingTest;
+
+    assert.strictEqual(second.ok, true);
+    assert.strictEqual(second.ip, '203.0.113.20');
+    assert.strictEqual(fetchIndex, 2);
   });
 });

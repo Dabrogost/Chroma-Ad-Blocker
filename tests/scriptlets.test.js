@@ -552,6 +552,18 @@ test('abort-on-property-write', async (t) => {
       vm.runInContext('window.adblock_detected = true', sandbox);
     }, /ReferenceError/);
   });
+
+  await t.test('traverses function constructors and prototypes', () => {
+    function CustomCtor() {}
+    const sandbox = runScriptlet('abortOnPropertyWrite', ['CustomCtor.prototype.adFlag'], { CustomCtor });
+    assert.throws(() => {
+      vm.runInContext('CustomCtor.prototype.adFlag = true', sandbox);
+    }, /ReferenceError/);
+    vm.runInContext("abortOnPropertyWrite(['CustomCtor.staticFlag'])", sandbox);
+    assert.throws(() => {
+      vm.runInContext('CustomCtor.staticFlag = 1', sandbox);
+    }, /ReferenceError/);
+  });
 });
 
 // ─── ABORT-CURRENT-SCRIPT ─────
@@ -744,6 +756,30 @@ test('regex-accepting scriptlets honor regex flags cleanly', async (t) => {
     assert.strictEqual(vm.runInContext("eval('ADEVAL()')", evalSandbox), undefined);
     assert.strictEqual(vm.runInContext("eval('safeCall()')", evalSandbox), 'ran');
     assert.deepStrictEqual(evalCalls, ['safeCall()']);
+
+    // 11. cookieRemover (/gi and /y must not skip alternating matching cookies)
+    for (const pattern of ['/^_ga/gi', '/^_ga/y']) {
+      const expired = new Set();
+      const doc = {
+        get cookie() {
+          return pattern === '/^_ga/y'
+            ? '_ga=1; _ga_123=2; _ga_456=3; _ga_789=4; session=keep'
+            : '_ga=1; _GA_123=2; _ga_456=3; _ga_789=4; session=keep';
+        },
+        set cookie(v) {
+          expired.add(decodeURIComponent(v.split('=')[0]));
+        }
+      };
+      runScriptlet('cookieRemover', [pattern], {
+        document: doc,
+        location: { hostname: 'example.com', pathname: '/' }
+      });
+      const expected = pattern === '/^_ga/y'
+        ? ['_ga', '_ga_123', '_ga_456', '_ga_789']
+        : ['_ga', '_GA_123', '_ga_456', '_ga_789'];
+      assert.deepStrictEqual([...expired].sort(), expected.sort());
+      assert.strictEqual(expired.has('session'), false);
+    }
   });
 });
 
@@ -778,6 +814,17 @@ test('set-constant', async (t) => {
     const sandbox = runScriptlet('setConstant', ['myFunc', 'noopFunc']);
     const type = vm.runInContext('typeof window.myFunc', sandbox);
     assert.strictEqual(type, 'function');
+  });
+
+  await t.test('traverses function constructors and prototypes', () => {
+    function Notification() {}
+    Notification.permission = 'default';
+    function Element() {}
+    Element.prototype.scrollIntoView = function orig() { return 'ran'; };
+    const sandbox = runScriptlet('setConstant', ['Notification.permission', 'denied'], { Notification, Element });
+    vm.runInContext("setConstant(['Element.prototype.scrollIntoView', 'noopFunc'])", sandbox);
+    assert.strictEqual(vm.runInContext('Notification.permission', sandbox), 'denied');
+    assert.strictEqual(vm.runInContext('Element.prototype.scrollIntoView()', sandbox), undefined);
   });
 });
 
@@ -1130,6 +1177,61 @@ test('scriptlet native wrapper camouflage', async (t) => {
   await t.test('preserves JSON.parse wrapper name', () => {
     const sandbox = runScriptlet('jsonPrune', ['adSlots']);
     assert.strictEqual(vm.runInContext('JSON.parse.name', sandbox), 'parse');
+  });
+
+  await t.test('m3u-prune prunes playlists fetched with URL instances', async () => {
+    const playlist = '#EXTM3U\n#EXTINF:5,\nad-seg-1.ts\n#EXTINF:5,\ncontent-1.ts';
+    class FakeResponse {
+      constructor(body, init = {}) {
+        this._body = String(body);
+        this.status = init.status || 200;
+        this.statusText = init.statusText || 'OK';
+        this.headers = init.headers || {};
+      }
+      clone() { return new FakeResponse(this._body, { status: this.status, statusText: this.statusText, headers: this.headers }); }
+      async text() { return this._body; }
+    }
+    const sandbox = runScriptlet('m3uPrune', ['ad-seg'], {
+      URL,
+      Response: FakeResponse,
+      fetch: async () => new FakeResponse(playlist, { status: 200 })
+    });
+    const pruned = await vm.runInContext(
+      'window.fetch(new URL("https://cdn.example/live/playlist.m3u8")).then(r => r.text())',
+      sandbox
+    );
+    assert.strictEqual(pruned, '#EXTM3U\n#EXTINF:5,\ncontent-1.ts');
+  });
+
+  await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {
+    const baseStyle = {
+      pointerEvents: 'none',
+      'pointer-events': 'none',
+      zIndex: '1',
+      'z-index': '1',
+      clipPath: 'inset(10px)',
+      'clip-path': 'inset(10px)',
+      getPropertyValue(name) {
+        return this[String(name || '').toLowerCase()] || '';
+      }
+    };
+    const sandbox = runScriptlet('spoofCss', ['.ad', 'pointer-events', 'auto'], {
+      getComputedStyle: () => baseStyle
+    });
+    vm.runInContext("spoofCss(['.ad', 'z-index', '999'])", sandbox);
+    vm.runInContext("spoofCss(['.ad', 'clip-path', 'none'])", sandbox);
+
+    const adEl = { nodeType: 1, matches: (sel) => sel === '.ad' };
+    const cs = sandbox.getComputedStyle(adEl);
+    assert.strictEqual(cs.pointerEvents, 'auto');
+    assert.strictEqual(cs['pointer-events'], 'auto');
+    assert.strictEqual(cs.getPropertyValue('pointer-events'), 'auto');
+    assert.strictEqual(cs.zIndex, '999');
+    assert.strictEqual(cs['z-index'], '999');
+    assert.strictEqual(cs.getPropertyValue('z-index'), '999');
+    assert.strictEqual(cs.clipPath, 'none');
+    assert.strictEqual(cs['clip-path'], 'none');
+    assert.strictEqual(cs.getPropertyValue('clip-path'), 'none');
   });
 });
 
@@ -1912,6 +2014,42 @@ test('scriptlet engine whitelist hardening', async (t) => {
     assert.deepStrictEqual(plain(quietAfter.excludeMatches), []);
   });
 
+  await t.test('preserves single-label whitelisted hosts like localhost in excludeMatches while still dropping bare filter-list entity names', async () => {
+    const { sandbox, registered, registeredContentScripts } = loadScriptletEngine({
+      subscriptionScriptletRules: [
+        { scriptlet: 'set-constant', args: ['globalFlag', 'true'], domains: null, excludedDomains: null },
+        { scriptlet: 'set-constant', args: ['entityFlag', 'true'], domains: ['google', '*.google'], excludedDomains: null }
+      ],
+      userScriptletRules: [],
+      userScriptletResources: {},
+      whitelist: ['localhost', '12345', 'bad/host'],
+      fprWhitelist: ['intranet', 'localhost'],
+      config: { enabled: true, fingerprintRandomization: true, quietConsole: true }
+    });
+
+    await sandbox.initScriptletEngine();
+
+    assert.strictEqual(registered.length, 1);
+    assert.deepStrictEqual(plain(registered[0].matches), ['<all_urls>']);
+    assert.deepStrictEqual(plain(registered[0].excludeMatches), [
+      '*://localhost/*',
+      '*://*.localhost/*'
+    ]);
+
+    const fpr = registeredContentScripts.find(script => script.id === 'chroma_fpr');
+    const quiet = registeredContentScripts.find(script => script.id === 'chroma_quiet_console');
+    assert.deepStrictEqual(plain(fpr.excludeMatches), [
+      '*://localhost/*',
+      '*://*.localhost/*',
+      '*://intranet/*',
+      '*://*.intranet/*'
+    ]);
+    assert.deepStrictEqual(plain(quiet.excludeMatches), [
+      '*://localhost/*',
+      '*://*.localhost/*'
+    ]);
+  });
+
   await t.test('user resource scriptlets use MAIN world, all frames, and coarse telemetry', async () => {
     const { sandbox, registered } = loadScriptletEngine({
       subscriptionScriptletRules: [],
@@ -2544,6 +2682,22 @@ test('scriptlet engine userScripts API availability', async (t) => {
     assert.strictEqual(harness.userScriptRegisterCalls.length, registerCallCount);
     assert.strictEqual(harness.userScriptUnregisterCalls.length, unregisterCallCount);
   });
+
+  await t.test('syncUserScripts clears both scriptletRegistration and userScriptsRecovery on success', async () => {
+    const harness = loadScriptletEngine({
+      subscriptionScriptletRules: [{ scriptlet: 'set-constant', args: ['foo', 'true'] }],
+      whitelist: [],
+      config: { enabled: true },
+      fprWhitelist: []
+    });
+    const cleared = [];
+    harness.sandbox.clearHealthDiagnostic = async id => { cleared.push(id); };
+
+    const result = await harness.sandbox.syncUserScripts();
+
+    assert.strictEqual(result.ok, true);
+    assert.deepStrictEqual(cleared, ['scriptletRegistration', 'userScriptsRecovery']);
+  });
 });
 
 test('fingerprint randomization language normalization', async (t) => {
@@ -2817,20 +2971,152 @@ test('Bug 8 scriptlet stealth and determinism regressions', async (t) => {
     vm.createContext(sandbox);
     vm.runInContext(`
       class AudioBuffer {
-        constructor() { this._ch = new Float32Array(2048); }
-        getChannelData() { return this._ch; }
-        copyFromChannel(dest) { dest.set(this._ch.subarray(0, dest.length)); }
+        constructor() { this._channels = [new Float32Array(2048), new Float32Array(2048)]; }
+        getChannelData(ch = 0) { return this._channels[ch | 0]; }
+        copyFromChannel(dest, ch = 0) { dest.set(this._channels[ch | 0].subarray(0, dest.length)); }
       }
       self.AudioBuffer = AudioBuffer;
     `, sandbox);
     vm.runInContext(fingerprintRandomizationCode, sandbox);
 
-    const drift = vm.runInContext(`(() => {
+    const results = vm.runInContext(`(() => {
       const ab = new AudioBuffer();
       const first = Array.from(ab.getChannelData(0));
       const second = Array.from(ab.getChannelData(0));
-      return first.some((v, i) => v !== second[i]);
+      const copy0 = new Float32Array(2048);
+      ab.copyFromChannel(copy0, 0);
+      const copy1 = new Float32Array(2048);
+      ab.copyFromChannel(copy1, 1);
+
+      const fresh = new AudioBuffer();
+      const freshCopy = new Float32Array(2048);
+      fresh.copyFromChannel(freshCopy, 0);
+      const freshDirect = Array.from(fresh.getChannelData(0));
+
+      return {
+        nonZero: first.some(v => v !== 0),
+        drift: first.some((v, i) => v !== second[i]),
+        copy0Mismatch: first.some((v, i) => v !== copy0[i]),
+        copy1Farbled: Array.from(copy1).some(v => v !== 0),
+        copy1Matches: first.every((v, i) => v === copy1[i]),
+        freshFarbled: Array.from(freshCopy).some(v => v !== 0),
+        freshMatches: freshDirect.every((v, i) => v === freshCopy[i])
+      };
     })()`, sandbox);
-    assert.strictEqual(drift, false);
+    assert.strictEqual(results.nonZero, true);
+    assert.strictEqual(results.drift, false);
+    assert.strictEqual(results.copy0Mismatch, false);
+    assert.strictEqual(results.copy1Farbled, true);
+    assert.strictEqual(results.copy1Matches, true);
+    assert.strictEqual(results.freshFarbled, true);
+    assert.strictEqual(results.freshMatches, true);
+  });
+
+  await t.test('fingerprintRandomization farbles Canvas 2D pixels deterministically and restores after encoding', () => {
+    function makeCanvasSandbox(saltBytes) {
+      const backing = new Uint8ClampedArray(64 * 4);
+      for (let i = 0; i < backing.length; i++) backing[i] = (i * 17 + 5) & 255;
+      const original = new Uint8ClampedArray(backing);
+      const encodedSnapshots = [];
+
+      const sandbox = {
+        console,
+        location: { hostname: 'canvas.example.com' },
+        crypto: {
+          getRandomValues: buf => {
+            for (let i = 0; i < buf.length; i++) buf[i] = saltBytes[i % saltBytes.length];
+            return buf;
+          }
+        },
+        Uint8Array,
+        Uint8ClampedArray
+      };
+      sandbox.self = sandbox;
+      sandbox.window = sandbox;
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      sandbox.__backing = backing;
+      sandbox.__encodedSnapshots = encodedSnapshots;
+      vm.runInContext(`
+        class CanvasRenderingContext2D {
+          getImageData(_x, _y, w, h) {
+            return { width: w, height: h, data: new Uint8ClampedArray(self.__backing) };
+          }
+          putImageData(img) {
+            self.__backing.set(img.data);
+          }
+        }
+        const sharedCtx = new CanvasRenderingContext2D();
+        class HTMLCanvasElement {
+          constructor() { this.width = 64; this.height = 1; }
+          getContext(type) { return type === '2d' ? sharedCtx : null; }
+          toDataURL() {
+            const snap = Array.from(self.__backing);
+            self.__encodedSnapshots.push(snap);
+            return snap.join(',');
+          }
+        }
+        self.CanvasRenderingContext2D = CanvasRenderingContext2D;
+        self.HTMLCanvasElement = HTMLCanvasElement;
+      `, sandbox);
+      vm.runInContext(fingerprintRandomizationCode, sandbox);
+      return { sandbox, backing, original, encodedSnapshots };
+    }
+
+    const first = makeCanvasSandbox([1, 2, 3, 4, 5, 6, 7, 8]);
+    const read1 = vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 64, 1).data)', first.sandbox);
+    const read2 = vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 64, 1).data)', first.sandbox);
+
+    assert.deepStrictEqual(read1, read2);
+    let rgbDiffs = 0;
+    for (let i = 0; i < first.original.length; i++) {
+      if ((i & 3) === 3) {
+        assert.strictEqual(read1[i], first.original[i], 'alpha channel must remain untouched');
+      } else {
+        const delta = read1[i] ^ first.original[i];
+        assert.ok(delta === 0 || delta === 1, 'RGB perturbation must be at most 1 LSB');
+        if (delta === 1) rgbDiffs++;
+      }
+    }
+    assert.ok(rgbDiffs > 0, 'Canvas 2D getImageData must perturb at least one RGB byte');
+
+    const encoded1 = vm.runInContext('new HTMLCanvasElement().toDataURL()', first.sandbox);
+    const encoded2 = vm.runInContext('new HTMLCanvasElement().toDataURL()', first.sandbox);
+    assert.strictEqual(encoded1, encoded2);
+    assert.deepStrictEqual(first.encodedSnapshots[0], read1);
+    assert.deepStrictEqual(Array.from(first.backing), Array.from(first.original), 'canvas backing buffer must be restored after encoding');
+
+    const second = makeCanvasSandbox([8, 7, 6, 5, 4, 3, 2, 1]);
+    const otherRead = vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 64, 1).data)', second.sandbox);
+    assert.notDeepStrictEqual(otherRead, read1);
+  });
+
+  await t.test('fingerprintRandomization consumes and deletes __CHROMA_QUIET_CONSOLE__ while keeping warnings quiet', () => {
+    const quietFlagCode = fs.readFileSync(
+      path.join(__dirname, '..', 'extension', 'scriptlets', 'fingerprintConsoleQuiet.js'),
+      'utf8'
+    );
+    const warnings = [];
+    const sandbox = {
+      console: { warn: (...args) => warnings.push(args) },
+      location: { hostname: 'quiet.example.com' },
+      crypto: { getRandomValues: buf => buf.fill(7) },
+      Uint8Array,
+      Uint8ClampedArray
+    };
+    sandbox.self = sandbox;
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+
+    vm.runInContext(quietFlagCode, sandbox);
+    assert.strictEqual(vm.runInContext('Object.keys(self).includes("__CHROMA_QUIET_CONSOLE__")', sandbox), false);
+    assert.strictEqual(vm.runInContext('self.__CHROMA_QUIET_CONSOLE__', sandbox), true);
+
+    // Navigator is intentionally absent so the navigator vector hits warn(), verifying quietConsole still suppresses it.
+    vm.runInContext(fingerprintRandomizationCode, sandbox);
+    assert.strictEqual(warnings.length, 0);
+    assert.strictEqual(vm.runInContext('"__CHROMA_QUIET_CONSOLE__" in self', sandbox), false);
+    assert.strictEqual(vm.runInContext('Object.getOwnPropertyDescriptor(self, "__CHROMA_QUIET_CONSOLE__")', sandbox), undefined);
   });
 });

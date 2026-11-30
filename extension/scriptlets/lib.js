@@ -92,11 +92,12 @@ export function abortOnPropertyWrite(args) {
   if (!prop) return;
 
   const parts = prop.split('.');
+  if (parts.some(part => !part)) return;
   let obj = window;
   for (let i = 0; i < parts.length - 1; i++) {
     if (!(parts[i] in obj)) return;
     obj = obj[parts[i]];
-    if (!obj || typeof obj !== 'object') return;
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
   }
 
   const last = parts[parts.length - 1];
@@ -134,11 +135,12 @@ export function setConstant(args) {
   else                      value = raw;
 
   const parts = prop.split('.');
+  if (parts.some(part => !part)) return;
   let obj = window;
   for (let i = 0; i < parts.length - 1; i++) {
     if (!(parts[i] in obj)) obj[parts[i]] = Object.create(null);
     obj = obj[parts[i]];
-    if (!obj || typeof obj !== 'object') return;
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
   }
 
   const last = parts[parts.length - 1];
@@ -1849,7 +1851,11 @@ export function m3uPrune(args) {
 
   const origFetch = window.fetch;
   window.fetch = function(input) {
-    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    const url = typeof input === 'string'
+      ? input
+      : (input && typeof input.url === 'string'
+          ? input.url
+          : (input && typeof input.href === 'string' ? input.href : ''));
     const promise = origFetch.apply(this, arguments);
     if (!isPlaylistUrl(url)) return promise;
     return promise.then((resp) => {
@@ -2005,7 +2011,7 @@ export function cookieRemover(args) {
   const regexParts = parseRegexLiteral(pattern);
   if (regexParts) {
     try {
-      re = new RegExp(regexParts[0], regexParts[1]);
+      re = new RegExp(regexParts[0], regexParts[1].replace(/[gy]/g, ''));
     } catch (e) { return; }
   }
   const matches = (name) => re ? re.test(name) : name === pattern || name.includes(pattern);
@@ -2075,21 +2081,20 @@ export function spoofCss(args) {
   const rectProps = new Set(['width', 'height', 'top', 'left', 'right', 'bottom', 'x', 'y']);
 
   if (cssProps.has(prop)) {
+    const camelProp = prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
     const origGCS = window.getComputedStyle;
     window.getComputedStyle = function(el, pseudo) {
       const cs = origGCS.call(this, el, pseudo);
       if (!isMatch(el)) return cs;
       return new Proxy(cs, {
         get(t, k) {
-          if (k === prop || k === 'getPropertyValue') {
-            if (k === 'getPropertyValue') {
-              return function(name) {
-                if (name === prop) return value;
-                return t.getPropertyValue(name);
-              };
-            }
-            return value;
+          if (k === 'getPropertyValue') {
+            return function(name) {
+              if (typeof name === 'string' && name.toLowerCase() === prop) return value;
+              return t.getPropertyValue(name);
+            };
           }
+          if (k === prop || k === camelProp) return value;
           const v = t[k];
           return typeof v === 'function' ? v.bind(t) : v;
         }

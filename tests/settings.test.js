@@ -739,6 +739,58 @@ test('settings page proxy and zapper management safety', async (t) => {
     assertNextUpdaterAction(doc, null);
   });
 
+  await t.test('updater surfaces errors instead of current-version state on missing-version or router failure', async () => {
+    const harness = createSettingsHarness({
+      responses: {
+        UPDATE_CHECK: {
+          updateAvailable: false,
+          latestVersion: null,
+          release: null,
+          asset: null,
+          assetStatus: 'missing-version',
+          updateManifestAsset: null,
+          updateManifestStatus: 'none'
+        }
+      }
+    });
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork(80);
+
+    const doc = harness.dom.window.document;
+    assert.strictEqual(doc.querySelector('#updaterPanel').classList.contains('updater-panel--current'), false);
+    assert.doesNotMatch(doc.querySelector('#updaterStatusTitle').textContent, /Chroma Is Current/);
+
+    doc.querySelector('#checkLatestReleaseBtn').click();
+    await settleDomAsyncWork(60);
+
+    assert.strictEqual(doc.querySelector('#updaterPanel').classList.contains('updater-panel--current'), false);
+    assert.ok(doc.querySelector('#updaterStepRelease').classList.contains('updater-step--error'));
+    assert.strictEqual(doc.querySelector('#updaterStepRelease').classList.contains('updater-step--ok'), false);
+    assert.ok(doc.querySelector('#updaterResult').classList.contains('updater-result--error'));
+    assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Release Assets Not Verified/);
+    assert.match(doc.querySelector('#updaterResult').textContent, /could not be reached/i);
+
+    harness.sandbox.notifyBackground = async msg => {
+      harness.messages.push(msg);
+      if (msg.type === 'UPDATE_CHECK') {
+        return { ok: false, code: 'handler_error', error: 'Message handler failed' };
+      }
+      return null;
+    };
+
+    doc.querySelector('#checkLatestReleaseBtn').click();
+    await settleDomAsyncWork(60);
+
+    assert.strictEqual(doc.querySelector('#updaterPanel').classList.contains('updater-panel--current'), false);
+    assert.ok(doc.querySelector('#updaterStepRelease').classList.contains('updater-step--error'));
+    assert.strictEqual(doc.querySelector('#updaterStepRelease').classList.contains('updater-step--ok'), false);
+    assert.ok(doc.querySelector('#updaterResult').classList.contains('updater-result--error'));
+    assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Release Assets Not Verified/);
+    assert.strictEqual(doc.querySelector('#updaterResult').textContent, 'Message handler failed');
+  });
+
   await t.test('updater rejects latest release metadata without expected ZIP asset', async () => {
     const harness = createSettingsHarness({
       responses: {
@@ -1407,6 +1459,89 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.deepStrictEqual(harness.tabsCreated, []);
     assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Install Rolled Back/);
     assert.match(doc.querySelector('#updaterResult').textContent, /rollback was attempted/i);
+  });
+
+  await t.test('updater preserves backup directory and reports incomplete rollback when restore fails', async () => {
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      { name: 'background/background.js', content: 'new background', method: 0 },
+      { name: 'ui/popup.html', content: '<!doctype html>new', method: 0 }
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(entry => ({
+      path: entry.name,
+      size: Buffer.byteLength(entry.content)
+    }));
+    const hash = await sha256Hex(zip);
+    const harness = createSettingsHarness({
+      fetch: async url => ({
+        ok: true,
+        arrayBuffer: async () => exactArrayBuffer(zip),
+        headers: { get: () => String(zip.byteLength) },
+        url
+      }),
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    const directory = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      {
+        failWritesFor: ['ui/popup.html'],
+        files: [
+          { path: 'background/background.js', content: 'old background' }
+        ]
+      }
+    );
+    const bgDir = await directory.getDirectoryHandle('background');
+    const bgFile = await bgDir.getFileHandle('background.js');
+    const origCreateWritable = bgFile.createWritable.bind(bgFile);
+    let bgWrites = 0;
+    bgFile.createWritable = async () => {
+      bgWrites += 1;
+      if (bgWrites >= 2) throw new Error('restore locked: background/background.js');
+      return origCreateWritable();
+    };
+    harness.sandbox.showDirectoryPicker = async () => directory;
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    doc.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(60);
+    doc.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(80);
+    doc.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(60);
+    doc.querySelector('#installUpdateBtn').click();
+    await settleDomTimerWork(8);
+
+    const backupNames = [...directory._children.keys()].filter(name => name.startsWith('.chroma-update-backup-'));
+    assert.strictEqual(backupNames.length, 1);
+    assert.strictEqual(directory._readText('background/background.js'), 'new background');
+    assert.strictEqual(directory._readText(`${backupNames[0]}/background/background.js`), 'old background');
+    assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Rollback Incomplete/i);
+    assert.match(doc.querySelector('#updaterStatusDesc').textContent, new RegExp(backupNames[0]));
+    assert.match(doc.querySelector('#updaterResult').textContent, /rollback was incomplete/i);
+    assert.match(doc.querySelector('#updaterResult').textContent, new RegExp(backupNames[0]));
   });
 
   await t.test('updater validates Chroma folder and runs write probe', async () => {
@@ -2600,6 +2735,231 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.strictEqual(metricValue(effective.dom.window.document, 'Geolocation Protection').textContent, 'Blocked');
   });
 
+  await t.test('health panel keeps Chrome privacy summary chip and detail rows consistent across external control and incomplete release states', async () => {
+    const baseHealth = {
+      overall: { status: 'healthy', issues: [] },
+      manifest: { version: '1.0.1', minimumChromeVersion: '120' },
+      master: { enabled: true, networkBlocking: true },
+      dnr: { enabledStaticRulesets: ['a'], expectedStaticRulesets: ['a'], staticRulesetsOk: true },
+      subscriptions: { enabled: 0, total: 0, withErrors: 0 },
+      scriptlets: { apiAvailable: true, registeredUserScriptCount: 0, storedRuleCount: 0 },
+      fpr: { enabled: false, active: false },
+      cosmetic: {},
+      whitelist: {},
+      geolocation: { requested: false, enabled: false, available: true, effective: false },
+      webrtc: { available: false, requestedMode: 'auto', requested: false, enabled: false, controlledByThisExtension: false, effective: false },
+      proxy: {
+        configuredCount: 0, acceptedCount: 0, routedDomainCount: 0,
+        globalProxyEnabled: false, globalProxyConfigured: false, globalProxyRouteEnabled: false,
+        requestedRouting: false, effectiveRouting: false, effectiveGlobalProxy: false,
+        conflict: false, error: null
+      },
+      requestLog: { available: true, entryCount: 0, maxEntries: 200, note: '' }
+    };
+    const settingKeys = ['thirdPartyCookiesAllowed', 'doNotTrackEnabled', 'adMeasurementEnabled', 'topicsEnabled', 'fledgeEnabled'];
+    const summaryChip = (document, label) => {
+      const chip = [...document.querySelectorAll('.health-summary-chip')]
+        .find(candidate => candidate.querySelector('.health-summary-chip__label')?.textContent === label);
+      assert.ok(chip, label);
+      return chip;
+    };
+    const metricValue = (document, label) => {
+      const row = [...document.querySelectorAll('.health-metric')]
+        .find(candidate => candidate.querySelector('.health-metric__label')?.textContent === label);
+      assert.ok(row, label);
+      return row.querySelector('.health-metric__value');
+    };
+
+    const externalSettings = settingKeys.map(key => ({
+      key,
+      available: true,
+      levelOfControl: 'controlled_by_other_extensions',
+      controllable: false,
+      controlledByThisExtension: false,
+      effective: true,
+      hardened: true,
+      error: 'Chrome privacy setting is controlled elsewhere'
+    }));
+    const external = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          overall: { status: 'degraded', issues: [] },
+          browserPrivacy: {
+            requested: true, enabled: true, available: true, controlled: false,
+            active: true, effective: true, hardenedCount: 5, controlledCount: 0,
+            totalCount: 5, blockedCount: 5, settings: externalSettings
+          }
+        }
+      }
+    });
+    await external.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const externalChip = summaryChip(external.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(externalChip.querySelector('.health-summary-chip__value').textContent, 'Controlled elsewhere');
+    assert.ok(externalChip.classList.contains('health-summary-chip--warning'));
+    assert.strictEqual(metricValue(external.dom.window.document, 'Chrome Privacy Hardening').textContent, 'Controlled elsewhere');
+    assert.ok(metricValue(external.dom.window.document, 'Chrome Privacy Hardening').classList.contains('health-metric__value--warning'));
+
+    const notAppliedSettings = settingKeys.map(key => ({
+      key,
+      available: true,
+      levelOfControl: 'controllable_by_this_extension',
+      controllable: true,
+      controlledByThisExtension: false,
+      effective: true,
+      hardened: true,
+      error: null
+    }));
+    const notApplied = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          overall: { status: 'degraded', issues: [] },
+          browserPrivacy: {
+            requested: true, enabled: true, available: true, controlled: false,
+            active: true, effective: true, hardenedCount: 5, controlledCount: 0,
+            totalCount: 5, blockedCount: 0, settings: notAppliedSettings
+          }
+        }
+      }
+    });
+    await notApplied.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const notAppliedChip = summaryChip(notApplied.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(notAppliedChip.querySelector('.health-summary-chip__value').textContent, 'Not fully applied');
+    assert.ok(notAppliedChip.classList.contains('health-summary-chip--warning'));
+
+    const effectiveSettings = settingKeys.map(key => ({
+      key,
+      available: true,
+      controlledByThisExtension: true,
+      effective: true,
+      hardened: true,
+      error: null
+    }));
+    const effective = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          browserPrivacy: {
+            requested: true, enabled: true, available: true, controlled: true,
+            active: true, effective: true, hardenedCount: 5, controlledCount: 5,
+            totalCount: 5, blockedCount: 0, settings: effectiveSettings
+          }
+        }
+      }
+    });
+    await effective.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const effectiveChip = summaryChip(effective.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(effectiveChip.querySelector('.health-summary-chip__value').textContent, 'Hardened');
+    assert.ok(effectiveChip.classList.contains('health-summary-chip--ok'));
+
+    const lingeringSettings = settingKeys.map(key => ({
+      key,
+      available: true,
+      levelOfControl: 'controlled_by_this_extension',
+      controllable: true,
+      controlledByThisExtension: true,
+      effective: false,
+      hardened: true,
+      error: null
+    }));
+    const disabledReleaseIncomplete = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          overall: { status: 'degraded', issues: [] },
+          browserPrivacy: {
+            requested: false, enabled: false, available: true, controlled: false,
+            active: false, effective: false, hardenedCount: 5, controlledCount: 5,
+            totalCount: 5, blockedCount: 0, settings: lingeringSettings
+          }
+        }
+      }
+    });
+    await disabledReleaseIncomplete.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const disabledChip = summaryChip(disabledReleaseIncomplete.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(disabledChip.querySelector('.health-summary-chip__value').textContent, 'Release incomplete');
+    assert.ok(disabledChip.classList.contains('health-summary-chip--warning'));
+    for (const label of ['Chrome Privacy Hardening', 'Third-party cookies', 'Do Not Track', 'Privacy Sandbox ads']) {
+      const val = metricValue(disabledReleaseIncomplete.dom.window.document, label);
+      assert.strictEqual(val.textContent, 'Release incomplete', label);
+      assert.ok(val.classList.contains('health-metric__value--warning'), label);
+    }
+
+    const pausedReleaseIncomplete = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          master: { enabled: false, networkBlocking: true },
+          overall: { status: 'degraded', issues: [] },
+          browserPrivacy: {
+            requested: true, enabled: false, available: true, controlled: false,
+            active: false, effective: false, hardenedCount: 5, controlledCount: 5,
+            totalCount: 5, blockedCount: 0, settings: lingeringSettings
+          }
+        }
+      }
+    });
+    await pausedReleaseIncomplete.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const pausedLingeringChip = summaryChip(pausedReleaseIncomplete.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(pausedLingeringChip.querySelector('.health-summary-chip__value').textContent, 'Release incomplete');
+    assert.ok(pausedLingeringChip.classList.contains('health-summary-chip--warning'));
+    for (const label of ['Chrome Privacy Hardening', 'Third-party cookies', 'Do Not Track', 'Privacy Sandbox ads']) {
+      const val = metricValue(pausedReleaseIncomplete.dom.window.document, label);
+      assert.strictEqual(val.textContent, 'Release incomplete', label);
+      assert.ok(val.classList.contains('health-metric__value--warning'), label);
+    }
+
+    const pausedWithReconcileError = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          master: { enabled: false, networkBlocking: true },
+          overall: { status: 'degraded', issues: [] },
+          browserPrivacy: {
+            requested: true, enabled: false, available: true, controlled: false,
+            active: false, effective: false, hardenedCount: 0, controlledCount: 0,
+            totalCount: 5, blockedCount: 0,
+            reconciliationError: 'Browser privacy reconciliation failed',
+            settings: []
+          }
+        }
+      }
+    });
+    await pausedWithReconcileError.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const reconErrChip = summaryChip(pausedWithReconcileError.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(reconErrChip.querySelector('.health-summary-chip__value').textContent, 'Release incomplete');
+    assert.ok(reconErrChip.classList.contains('health-summary-chip--warning'));
+    const reconErrRow = metricValue(pausedWithReconcileError.dom.window.document, 'Chrome Privacy Hardening');
+    assert.strictEqual(reconErrRow.textContent, 'Release incomplete');
+    assert.ok(reconErrRow.classList.contains('health-metric__value--warning'));
+
+    const cleanlyPaused = createSettingsHarness({
+      responses: {
+        HEALTH_GET: {
+          ...baseHealth,
+          master: { enabled: false, networkBlocking: true },
+          browserPrivacy: {
+            requested: true, enabled: false, available: true, controlled: false,
+            active: false, effective: false, hardenedCount: 0, controlledCount: 0,
+            totalCount: 5, blockedCount: 0, reconciliationError: null, settings: []
+          }
+        }
+      }
+    });
+    await cleanlyPaused.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+    const pausedChip = summaryChip(cleanlyPaused.dom.window.document, 'Chrome privacy hardening');
+    assert.strictEqual(pausedChip.querySelector('.health-summary-chip__value').textContent, 'Paused');
+    assert.ok(pausedChip.classList.contains('health-summary-chip--disabled'));
+  });
+
   await t.test('health panel loads once on settings init and refresh button reloads it', async () => {
     const harness = createSettingsHarness();
 
@@ -3526,6 +3886,101 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.deepStrictEqual(harness.messages.filter(msg => msg.type === 'STATS_RESET').map(msg => msg.scope), ['all', 'sites', 'debugLog']);
   });
 
+  await t.test('clearing request log refreshes summary and expanded entries, respects freeze on passive updates, and preserves state on failed resets', async () => {
+    const initialEntries = [
+      { ts: Date.now() - 5000, url: 'https://ads.example.com/tracker.js', rt: 'script' },
+      { ts: Date.now() - 2000, url: 'https://pixel.example.org/beacon.png', rt: 'image' }
+    ];
+    let logEntries = initialEntries.slice();
+    let nextResetResponse = { ok: true };
+
+    const harness = createSettingsHarness({
+      confirm: () => true,
+      responses: {
+        LOG_GET: () => logEntries.slice(),
+        STATS_RESET: msg => {
+          if (msg.scope === 'debugLog' && nextResetResponse.ok !== false) {
+            logEntries = [];
+          }
+          return nextResetResponse;
+        }
+      }
+    });
+    await harness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '2');
+    assert.strictEqual(doc.getElementById('logTypeCount').textContent, '2');
+    assert.ok(doc.getElementById('requestLogSummary').classList.contains('has-entries'));
+
+    doc.getElementById('logToggleRow').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 2);
+
+    // Failed STATS_RESET must leave existing rendered entries untouched without extra LOG_GET.
+    const logGetsBeforeFailure = countMessages(harness.messages, 'LOG_GET');
+    nextResetResponse = { ok: false, error: 'Failed' };
+    doc.getElementById('resetRequestLogOnly').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(countMessages(harness.messages, 'LOG_GET'), logGetsBeforeFailure);
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '2');
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 2);
+
+    // Successful STATS_RESET immediately refreshes both summary and expanded entries.
+    nextResetResponse = { ok: true };
+    doc.getElementById('resetRequestLogOnly').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '0');
+    assert.strictEqual(doc.getElementById('logTypeCount').textContent, '0');
+    assert.strictEqual(doc.getElementById('logLatestTime').textContent, 'None');
+    assert.strictEqual(doc.getElementById('logHeaderDesc').textContent, 'No matched requests buffered');
+    assert.strictEqual(doc.getElementById('requestLogSummary').classList.contains('has-entries'), false);
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 0);
+    assert.strictEqual(doc.querySelector('#logEntries .log-empty')?.textContent, 'No entries yet.');
+
+    // Unfrozen storage.onChanged refreshes collapsed summary and expanded rows live.
+    logEntries = [{ ts: Date.now() - 1000, url: 'https://track.example.net/pixel.js', rt: 'script' }];
+    await harness.emitStorageChange({ requestLog: { newValue: logEntries } });
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '1');
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 1);
+
+    doc.getElementById('logToggleRow').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.getElementById('logToggleRow').getAttribute('aria-expanded'), 'false');
+    logEntries = initialEntries.slice();
+    await harness.emitStorageChange({ requestLog: { newValue: logEntries } });
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '2');
+
+    // Expand again and freeze: passive requestLog storage changes must not overwrite frozen view.
+    doc.getElementById('logToggleRow').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 2);
+    doc.getElementById('logFreezeBtn').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.getElementById('logStreamState').textContent, 'Frozen');
+
+    const logGetsWhileFrozen = countMessages(harness.messages, 'LOG_GET');
+    logEntries = [];
+    await harness.emitStorageChange({ requestLog: { newValue: [] } });
+    await settleDomAsyncWork();
+    assert.strictEqual(countMessages(harness.messages, 'LOG_GET'), logGetsWhileFrozen);
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '2');
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 2);
+
+    // Explicit clear while frozen still force-refreshes to empty while staying Frozen.
+    logEntries = initialEntries.slice();
+    doc.getElementById('resetRequestLogOnly').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.getElementById('logEntryCount').textContent, '0');
+    assert.strictEqual(doc.querySelectorAll('#logEntries .log-entry').length, 0);
+    assert.strictEqual(doc.querySelector('#logEntries .log-empty')?.textContent, 'No entries yet.');
+    assert.strictEqual(doc.getElementById('logStreamState').textContent, 'Frozen');
+    assert.strictEqual(doc.getElementById('logFreezeBtn').classList.contains('is-active'), true);
+  });
+
   await t.test('motion preference persists, synchronizes, and rolls back failed saves', async () => {
     const harness = createSettingsHarness({ storage: { uiReduceMotion: true } });
     await harness.sandbox.ChromaApp.initSharedUI();
@@ -4012,6 +4467,261 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.strictEqual(savedB.querySelector('.proxy-active-group').classList.contains('is-hidden'), false);
   });
 
+  await t.test('popup disabled proxy card keeps muted status dot when global toggle save fails', async () => {
+    const dom = new JSDOM('<!doctype html><div id="proxyRouterContainer"></div>', {
+      url: 'chrome-extension://test/ui/popup.html',
+      runScripts: 'outside-only'
+    });
+    const proxyConfigs = [{
+      id: 1,
+      name: 'Paused Proxy',
+      host: 'paused.example.com',
+      port: '8080',
+      type: 'PROXY',
+      accepted: true,
+      enabled: false,
+      domains: [{ host: 'example.com', enabled: true }],
+      hasCredentials: false
+    }];
+    const config = { globalProxyEnabled: false, globalProxyId: null };
+    const sandbox = {
+      window: dom.window,
+      document: dom.window.document,
+      console,
+      confirm: () => true,
+      setTimeout,
+      clearTimeout,
+      MSG: {
+        CONFIG_GET: 'CONFIG_GET',
+        CONFIG_SET: 'CONFIG_SET',
+        PROXY_CONFIG_GET: 'PROXY_CONFIG_GET',
+        PROXY_CONFIG_SET: 'PROXY_CONFIG_SET',
+        PROXY_TEST: 'PROXY_TEST'
+      },
+      ChromaApp: {
+        scrollBehavior: () => 'smooth',
+        sendMutation: message => sandbox.notifyBackground(message),
+        $: id => dom.window.document.getElementById(id),
+        isSettingsPage: () => false,
+        openProxySettings: () => {}
+      },
+      notifyBackground: async msg => {
+        if (msg.type === 'CONFIG_GET') return config;
+        if (msg.type === 'PROXY_CONFIG_GET') return proxyConfigs;
+        if (msg.type === 'PROXY_CONFIG_SET') return { ok: false, error: 'Storage busy' };
+        return {};
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext([domUtilsJs, proxyUiJs].join('\n'), sandbox);
+    await sandbox.ChromaProxyUI.loadProxyRouterUI();
+    await settleDomAsyncWork();
+
+    const card = dom.window.document.querySelector('.proxy-card');
+    assert.ok(card);
+    card.querySelector('.proxy-global-btn').click();
+    await settleDomAsyncWork();
+
+    const dot = card.querySelector('.proxy-status-dot');
+    assert.strictEqual(card.querySelector('.proxy-status-text').textContent, 'DISABLED');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--muted'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+  });
+
+  await t.test('popup GLOBAL rollback preserves offline state and online IP instead of flipping offline proxies green', async () => {
+    async function runPopupCase({ initialConfig, testResult, responses }) {
+      const dom = new JSDOM('<div id="proxyRouterContainer"></div><button id="addProxyServerBtn"></button>');
+      const proxyConfigs = [{
+        id: 1,
+        name: 'TestProxy',
+        host: '1.2.3.4',
+        port: 8080,
+        type: 'PROXY',
+        accepted: true,
+        enabled: true,
+        domains: [{ host: 'example.com', enabled: true }],
+        hasCredentials: false
+      }];
+      const config = { ...initialConfig };
+      const sandbox = {
+        window: dom.window,
+        document: dom.window.document,
+        console,
+        confirm: () => true,
+        setTimeout,
+        clearTimeout,
+        MSG: {
+          CONFIG_GET: 'CONFIG_GET',
+          CONFIG_SET: 'CONFIG_SET',
+          PROXY_CONFIG_GET: 'PROXY_CONFIG_GET',
+          PROXY_CONFIG_SET: 'PROXY_CONFIG_SET',
+          PROXY_TEST: 'PROXY_TEST'
+        },
+        ChromaApp: {
+          scrollBehavior: () => 'smooth',
+          sendMutation: message => sandbox.notifyBackground(message),
+          $: id => dom.window.document.getElementById(id),
+          isSettingsPage: () => false,
+          openProxySettings: () => {}
+        },
+        notifyBackground: async msg => {
+          if (msg.type === 'CONFIG_GET') return { ...config };
+          if (msg.type === 'PROXY_CONFIG_GET') return proxyConfigs.map(p => ({ ...p }));
+          if (msg.type === 'PROXY_TEST') return testResult;
+          if (responses[msg.type]) return responses[msg.type];
+          return { ok: true };
+        }
+      };
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext([domUtilsJs, proxyUiJs].join('\n'), sandbox);
+      await sandbox.ChromaProxyUI.loadProxyRouterUI();
+      await settleDomAsyncWork();
+
+      const card = dom.window.document.querySelector('.proxy-card');
+      card.querySelector('.proxy-global-btn').click();
+      await settleDomAsyncWork();
+      return {
+        text: card.querySelector('.proxy-status-text').textContent,
+        dot: card.querySelector('.proxy-status-dot')
+      };
+    }
+
+    const offlineSaveFail = await runPopupCase({
+      initialConfig: { globalProxyEnabled: false, globalProxyId: null },
+      testResult: { ok: false, error: 'Timeout' },
+      responses: { PROXY_CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(offlineSaveFail.text, 'Offline (Timeout)');
+    assert.strictEqual(offlineSaveFail.dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(offlineSaveFail.dot.classList.contains('proxy-status-dot--online'), false);
+
+    const offlineCfgFail = await runPopupCase({
+      initialConfig: { globalProxyEnabled: false, globalProxyId: null },
+      testResult: { ok: false, error: 'Timeout' },
+      responses: { PROXY_CONFIG_SET: { ok: true }, CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(offlineCfgFail.text, 'Offline (Timeout)');
+    assert.strictEqual(offlineCfgFail.dot.classList.contains('proxy-status-dot--offline'), true);
+
+    const offlineDisableGlobalFail = await runPopupCase({
+      initialConfig: { globalProxyEnabled: true, globalProxyId: 1 },
+      testResult: { ok: false, error: 'Timeout' },
+      responses: { CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(offlineDisableGlobalFail.text, 'Offline (Timeout)');
+    assert.strictEqual(offlineDisableGlobalFail.dot.classList.contains('proxy-status-dot--offline'), true);
+
+    const onlineIpPreserved = await runPopupCase({
+      initialConfig: { globalProxyEnabled: false, globalProxyId: null },
+      testResult: { ok: true, ip: '203.0.113.10' },
+      responses: { PROXY_CONFIG_SET: { ok: true }, CONFIG_SET: { ok: false, error: 'Storage busy' } }
+    });
+    assert.strictEqual(onlineIpPreserved.text, 'ROUTING 1 DOMAIN (203.0.113.10)');
+    assert.strictEqual(onlineIpPreserved.dot.classList.contains('proxy-status-dot--online'), true);
+  });
+
+  await t.test('settings proxy enable/disable rollback preserves offline state and enabling disabled proxies re-tests instead of claiming online', async () => {
+    const dom = new JSDOM('<div id="proxyRouterContainer"></div><button id="addProxyServerBtn"></button><div id="proxyFeedback"></div>');
+    const proxyConfigs = [{
+      id: 1,
+      name: 'DeadProxy',
+      host: '1.2.3.4',
+      port: 8080,
+      type: 'PROXY',
+      accepted: true,
+      enabled: true,
+      domains: [{ host: 'example.com', enabled: true }],
+      hasCredentials: false
+    }];
+    const config = { globalProxyEnabled: false, globalProxyId: null, chromeServiceProxyBypass: true, webRtcLeakProtection: 'auto' };
+    let failSave = true;
+    let testCalls = 0;
+    const sandbox = {
+      window: dom.window,
+      document: dom.window.document,
+      console,
+      confirm: () => true,
+      setTimeout,
+      clearTimeout,
+      MSG: {
+        CONFIG_GET: 'CONFIG_GET',
+        CONFIG_SET: 'CONFIG_SET',
+        PROXY_CONFIG_GET: 'PROXY_CONFIG_GET',
+        PROXY_CONFIG_SET: 'PROXY_CONFIG_SET',
+        PROXY_TEST: 'PROXY_TEST'
+      },
+      ChromaApp: {
+        scrollBehavior: () => 'smooth',
+        sendMutation: message => sandbox.notifyBackground(message),
+        $: id => dom.window.document.getElementById(id),
+        isSettingsPage: () => true,
+        openProxySettings: () => {}
+      },
+      notifyBackground: async msg => {
+        if (msg.type === 'CONFIG_GET') return { ...config };
+        if (msg.type === 'PROXY_CONFIG_GET') return proxyConfigs.map(p => ({ ...p }));
+        if (msg.type === 'PROXY_TEST') {
+          testCalls++;
+          return { ok: false, error: 'Timeout' };
+        }
+        if (msg.type === 'PROXY_CONFIG_SET') return failSave ? { ok: false, error: 'Save failed' } : { ok: true };
+        return { ok: true };
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext([domUtilsJs, proxyUiJs].join('\n'), sandbox);
+    await sandbox.ChromaProxyUI.loadProxyRouterUI();
+    await settleDomAsyncWork();
+
+    const card = dom.window.document.querySelector('.proxy-card');
+    const txt = card.querySelector('.proxy-status-text');
+    const dot = card.querySelector('.proxy-status-dot');
+    const toggle = card.querySelector('.proxy-enabled-toggle');
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+
+    // Failed disable must roll back to Offline (Timeout) + offline dot, not green online
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    assert.strictEqual(toggle.checked, true);
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+
+    // Successful disable -> DISABLED, then re-enable triggers a fresh PROXY_TEST and shows Offline (Timeout)
+    failSave = false;
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    assert.strictEqual(txt.textContent, 'DISABLED');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--muted'), true);
+
+    const testsBeforeReenable = testCalls;
+    toggle.checked = true;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    assert.strictEqual(testCalls, testsBeforeReenable + 1);
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+
+    // Disable again, then click Global fallback -> triggers PROXY_TEST and shows Offline (Timeout), not green online
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork();
+    const testsBeforeGlobal = testCalls;
+    card.querySelector('.proxy-global-btn').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(testCalls, testsBeforeGlobal + 1);
+    assert.strictEqual(txt.textContent, 'Offline (Timeout)');
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--offline'), true);
+    assert.strictEqual(dot.classList.contains('proxy-status-dot--online'), false);
+  });
+
   await t.test('blocked request badge toggle renders in Appearance and persists independently of master state', async () => {
     const harness = createSettingsHarness({
       config: { enabled: false }
@@ -4085,6 +4795,400 @@ test('settings page proxy and zapper management safety', async (t) => {
       assert.strictEqual(consoleErrors.some(line => line.includes('TypeError')), false, consoleErrors.join('\n'));
     } finally {
       console.error = origError;
+    }
+  });
+
+  await t.test('failed user scriptlets and stats loads clear control-pending and keep live config sync working', async () => {
+    const harness = createSettingsHarness({
+      responses: {
+        CONFIG_GET: { enabled: true, networkBlocking: true },
+        USER_SCRIPTLETS_GET: { ok: false, code: 'handler_error', error: 'Message handler failed' },
+        STATS_GET: null
+      }
+    });
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    const rulesText = doc.getElementById('userScriptletRulesText');
+    const saveRulesBtn = doc.getElementById('saveUserScriptletRulesBtn');
+    const statsMode = doc.getElementById('statsModeSelect');
+    const statsRetention = doc.getElementById('statsRetentionSelect');
+
+    assert.strictEqual(rulesText.readOnly, true);
+    assert.strictEqual(saveRulesBtn.disabled, true);
+    assert.strictEqual(rulesText.classList.contains('control-pending'), false);
+    assert.strictEqual(saveRulesBtn.classList.contains('control-pending'), false);
+    assert.strictEqual(rulesText.getAttribute('aria-busy'), 'false');
+
+    assert.strictEqual(statsMode.disabled, true);
+    assert.strictEqual(statsRetention.disabled, true);
+    assert.strictEqual(statsMode.classList.contains('control-pending'), false);
+    assert.strictEqual(statsRetention.classList.contains('control-pending'), false);
+
+    assert.strictEqual(doc.getElementById('toggleEnabled').checked, true);
+    await harness.emitStorageChange({
+      config: { oldValue: { enabled: true }, newValue: { enabled: false } }
+    }, 'local');
+
+    assert.strictEqual(doc.getElementById('toggleEnabled').checked, false);
+    assert.strictEqual(doc.getElementById('toggleNetwork').checked, false);
+  });
+
+  await t.test('concurrent statsV2 refresh does not suppress live config sync while in-flight master toggle does', async () => {
+    let holdStats = false;
+    let pendingStats = null;
+    const pendingConfigSet = deferred();
+    const harness = createSettingsHarness({
+      responses: {
+        CONFIG_GET: { enabled: true, networkBlocking: true, cosmetic: true },
+        STATS_GET: () => {
+          if (holdStats) {
+            pendingStats = deferred();
+            return pendingStats.promise;
+          }
+          return { version: 1, settings: { mode: 'aggregated', retentionDays: 90 }, totals: {} };
+        },
+        CONFIG_SET: () => pendingConfigSet.promise
+      }
+    });
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    holdStats = true;
+    await harness.emitStorageChange({ statsV2: { oldValue: {}, newValue: {} } }, 'local');
+    assert.strictEqual(doc.getElementById('statsModeSelect').classList.contains('control-pending'), true);
+
+    await harness.emitStorageChange({
+      config: { oldValue: { enabled: true }, newValue: { enabled: false } }
+    }, 'local');
+    assert.strictEqual(doc.getElementById('toggleEnabled').checked, false);
+    assert.strictEqual(doc.getElementById('toggleNetwork').checked, false);
+
+    pendingStats.resolve({ version: 1, settings: { mode: 'aggregated', retentionDays: 90 }, totals: {} });
+    holdStats = false;
+    await settleDomAsyncWork();
+
+    // Now simulate an in-flight master toggle CONFIG_SET mutation from this page.
+    const master = doc.getElementById('toggleEnabled');
+    master.checked = true;
+    master.dispatchEvent(new harness.dom.window.Event('change'));
+    await settleDomAsyncWork(2);
+    assert.strictEqual(master.classList.contains('control-pending'), true);
+
+    // An older/stale storage config event arriving while our mutation is in flight must be ignored.
+    await harness.emitStorageChange({
+      config: { oldValue: { enabled: true }, newValue: { enabled: false } }
+    }, 'local');
+    assert.strictEqual(master.checked, true);
+
+    pendingConfigSet.resolve({ ok: true });
+    await settleDomAsyncWork();
+    assert.strictEqual(master.classList.contains('control-pending'), false);
+  });
+
+  await t.test('health panel and zapper rules UI show unavailable state on router error envelopes and null responses', async () => {
+    const handlerError = { ok: false, code: 'handler_error', error: 'Message handler failed' };
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      for (const zapperResponse of [handlerError, null]) {
+        const harness = createSettingsHarness({
+          responses: {
+            HEALTH_GET: handlerError,
+            ZAPPER_RULES_GET: zapperResponse
+          }
+        });
+
+        await harness.sandbox.ChromaApp.initSharedUI();
+        await settleDomAsyncWork();
+
+        const doc = harness.dom.window.document;
+        const overallLabel = doc.getElementById('healthOverallLabel');
+        assert.strictEqual(overallLabel.textContent, 'Unavailable');
+        assert.ok(overallLabel.classList.contains('health-status--error'));
+        const chips = [...doc.querySelectorAll('.health-summary-chip')];
+        assert.strictEqual(chips.length, 1);
+        assert.match(chips[0].textContent, /Health.*Unavailable/);
+        assert.strictEqual(doc.querySelectorAll('.health-summary-chip--ok').length, 0);
+        assert.strictEqual(doc.getElementById('healthPanelBody').textContent, 'Could not load health diagnostics.');
+        assert.strictEqual(doc.getElementById('refreshHealthBtn').disabled, false);
+
+        const zapperList = doc.getElementById('localZapperRules');
+        assert.strictEqual(doc.getElementById('zapperEmptyState').hidden, true);
+        assert.strictEqual(zapperList.querySelector('.hydration-error')?.textContent, 'Local zapper rules unavailable.');
+        const details = zapperList.closest('details');
+        assert.strictEqual(details.hidden, false);
+        assert.strictEqual(details.open, true);
+      }
+    } finally {
+      console.error = origError;
+    }
+  });
+
+  await t.test('CONFIG_GET router error envelopes fail settings hydration and prevent config pollution on refresh', async () => {
+    const handlerError = { ok: false, code: 'handler_error', error: 'Message handler failed' };
+
+    const initErrorHarness = createSettingsHarness({
+      responses: {
+        CONFIG_GET: handlerError
+      }
+    });
+    await initErrorHarness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const initDoc = initErrorHarness.dom.window.document;
+    assert.strictEqual(initDoc.getElementById('toggleEnabled').disabled, true);
+    assert.strictEqual(initDoc.getElementById('toggleNetwork').disabled, true);
+    assert.strictEqual(initDoc.getElementById('protectionStatusText').textContent, 'Protection unavailable');
+    assert.match(initDoc.querySelector('.hydration-error--inline')?.textContent || '', /Settings are unavailable/);
+    assert.strictEqual(initErrorHarness.messages.some(message => message.type === 'STATS_GET'), false);
+
+    for (const postImportResponse of [handlerError, null]) {
+      let configGetCalls = 0;
+      const importRefreshHarness = createSettingsHarness({
+        responses: {
+          CONFIG_GET: () => {
+            configGetCalls += 1;
+            return configGetCalls === 1
+              ? { enabled: true, networkBlocking: false, cosmetic: false, acceleration: false }
+              : postImportResponse;
+          },
+          CONFIG_IMPORT: { ok: true, imported: { configKeys: 1 } }
+        }
+      });
+      await importRefreshHarness.sandbox.ChromaApp.initSharedUI();
+      await settleDomAsyncWork();
+
+      const importDoc = importRefreshHarness.dom.window.document;
+      assert.strictEqual(importDoc.getElementById('toggleNetwork').checked, false);
+      assert.strictEqual(importDoc.getElementById('toggleCosmetic').checked, false);
+
+      const fileInput = importDoc.getElementById('importConfigFile');
+      const payload = JSON.stringify({ schema: 'chroma-settings', version: 1, config: { enabled: true } });
+      Object.defineProperty(fileInput, 'files', {
+        value: [{ size: payload.length, text: async () => payload }],
+        configurable: true
+      });
+      fileInput.dispatchEvent(new importRefreshHarness.dom.window.Event('change', { bubbles: true }));
+      await settleDomAsyncWork(40);
+
+      assert.strictEqual(importDoc.getElementById('settingsBackupStatus').textContent, 'Settings imported. Reopen settings to refresh.');
+      assert.strictEqual(importDoc.getElementById('toggleNetwork').checked, false);
+      assert.strictEqual(importDoc.getElementById('toggleCosmetic').checked, false);
+    }
+
+    let masterConfigCalls = 0;
+    const masterHarness = createSettingsHarness({
+      responses: {
+        CONFIG_GET: () => {
+          masterConfigCalls += 1;
+          return masterConfigCalls === 1
+            ? { enabled: false, cosmetic: false, networkBlocking: true }
+            : handlerError;
+        },
+        CONFIG_SET: { ok: true }
+      }
+    });
+    await masterHarness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const masterDoc = masterHarness.dom.window.document;
+    const masterToggle = masterDoc.getElementById('toggleEnabled');
+    assert.strictEqual(masterToggle.checked, false);
+    assert.strictEqual(masterDoc.getElementById('toggleCosmetic').checked, false);
+
+    masterToggle.checked = true;
+    masterToggle.dispatchEvent(new masterHarness.dom.window.Event('change', { bubbles: true }));
+    await settleDomAsyncWork(30);
+
+    assert.strictEqual(masterToggle.checked, true);
+    assert.strictEqual(masterDoc.getElementById('toggleCosmetic').checked, false);
+  });
+
+  await t.test('LOG_GET null and error envelopes render unavailable state in both summary and opened drawer', async () => {
+    const handlerError = { ok: false, code: 'handler_error', error: 'Message handler failed' };
+    for (const logResponse of [null, handlerError]) {
+      const harness = createSettingsHarness({
+        responses: {
+          LOG_GET: logResponse
+        }
+      });
+      await harness.sandbox.ChromaApp.initSharedUI();
+      await settleDomAsyncWork();
+
+      const doc = harness.dom.window.document;
+      assert.strictEqual(doc.getElementById('logHeaderDesc').textContent, 'Request log unavailable.');
+      assert.strictEqual(doc.getElementById('logStreamState').textContent, 'Unavailable');
+
+      doc.getElementById('logToggleRow').click();
+      await settleDomAsyncWork();
+
+      assert.strictEqual(doc.getElementById('logHeaderDesc').textContent, 'Request log unavailable.');
+      assert.strictEqual(doc.getElementById('logStreamState').textContent, 'Unavailable');
+      assert.strictEqual(doc.querySelector('#logEntries .log-empty')?.textContent, 'Request log unavailable.');
+      assert.doesNotMatch(doc.getElementById('logEntries').textContent, /No entries yet\./);
+    }
+  });
+
+  await t.test('health panel reports failed disabled WebRTC release via reconciliationError as Release incomplete', async () => {
+    for (const webrtcState of [
+      {
+        available: true,
+        mode: 'off',
+        requestedMode: 'off',
+        requested: false,
+        enabled: false,
+        controlledByThisExtension: false,
+        levelOfControl: 'controlled_by_other_extensions',
+        reconciliationError: 'WebRTC reconciliation failed'
+      },
+      {
+        available: true,
+        mode: 'strict',
+        requestedMode: 'strict',
+        requested: true,
+        enabled: false,
+        controlledByThisExtension: false,
+        levelOfControl: 'controlled_by_other_extensions',
+        reconciliationError: 'WebRTC reconciliation failed'
+      }
+    ]) {
+      const harness = createSettingsHarness({
+        responses: {
+          HEALTH_GET: {
+            manifest: { version: '1.11.2', minimumChromeVersion: '122' },
+            master: { enabled: webrtcState.requested ? false : true, networkBlocking: true },
+            dnr: { enabledStaticRulesets: [], expectedStaticRulesets: [], staticRulesetsOk: true, appliedNetworkRuleCount: 0, whitelistRuleCount: 0 },
+            subscriptions: { total: 0, enabled: 0, withErrors: 0, appliedNetwork: 0, cosmetic: 0, scriptlet: 0 },
+            scriptlets: { apiAvailable: true, registeredUserScriptCount: 0, storedRuleCount: 0 },
+            fpr: { enabled: false },
+            cosmetic: {},
+            whitelist: { fprDomainCount: 0 },
+            proxy: { configuredCount: 0, acceptedCount: 0, routedDomainCount: 0, requestedRouting: false, effectiveRouting: false },
+            webrtc: webrtcState,
+            browserPrivacy: { requested: false, enabled: false, available: true, settings: [] },
+            geolocation: { requested: false, enabled: false, available: true },
+            requestLog: { available: true, entryCount: 0, maxEntries: 500 },
+            overall: {
+              status: 'degraded',
+              issues: [{ severity: 'warning', area: 'webrtc', message: 'WebRTC leak protection could not release its Chrome privacy setting.' }]
+            }
+          }
+        }
+      });
+
+      await harness.sandbox.ChromaApp.initSharedUI();
+      await settleDomAsyncWork();
+
+      const doc = harness.dom.window.document;
+      const webrtcMetric = [...doc.querySelectorAll('#healthPanelBody .health-metric')]
+        .find(row => row.querySelector('.health-metric__label')?.textContent === 'WebRTC leak protection');
+      assert.ok(webrtcMetric, 'expected WebRTC leak protection metric row');
+      const valueEl = webrtcMetric.querySelector('.health-metric__value');
+      assert.strictEqual(valueEl.textContent, 'Release incomplete');
+      assert.ok(valueEl.classList.contains('health-metric__value--warning'));
+    }
+  });
+
+  await t.test('health panel reports unavailable Privacy Sandbox APIs as Unavailable instead of Not applied', async () => {
+    const summaryChip = (doc, label) => {
+      const chip = [...doc.querySelectorAll('.health-summary-chip')]
+        .find(candidate => candidate.querySelector('.health-summary-chip__label')?.textContent === label);
+      assert.ok(chip, label);
+      return chip;
+    };
+    const metricValue = (doc, label) => {
+      const row = [...doc.querySelectorAll('#healthPanelBody .health-metric')]
+        .find(candidate => candidate.querySelector('.health-metric__label')?.textContent === label);
+      assert.ok(row, label);
+      return row.querySelector('.health-metric__value');
+    };
+    const buildSetting = (key, available) => ({
+      key,
+      available,
+      levelOfControl: available ? 'controlled_by_this_extension' : 'not_controllable',
+      controllable: available,
+      controlledByThisExtension: available,
+      effective: available,
+      hardened: available,
+      error: available ? null : 'Privacy API setting unavailable'
+    });
+
+    for (const unavailableKeys of [
+      ['adMeasurementEnabled', 'topicsEnabled', 'fledgeEnabled'],
+      ['fledgeEnabled']
+    ]) {
+      const settingKeys = [
+        'thirdPartyCookiesAllowed',
+        'doNotTrackEnabled',
+        'adMeasurementEnabled',
+        'topicsEnabled',
+        'fledgeEnabled'
+      ];
+      const settings = settingKeys.map(key => buildSetting(key, !unavailableKeys.includes(key)));
+      const availableCount = settings.filter(setting => setting.available).length;
+      const harness = createSettingsHarness({
+        responses: {
+          HEALTH_GET: {
+            manifest: { version: '1.11.2', minimumChromeVersion: '122' },
+            master: { enabled: true, networkBlocking: true },
+            dnr: { enabledStaticRulesets: [], expectedStaticRulesets: [], staticRulesetsOk: true, appliedNetworkRuleCount: 0, whitelistRuleCount: 0 },
+            subscriptions: { total: 0, enabled: 0, withErrors: 0, appliedNetwork: 0, cosmetic: 0, scriptlet: 0 },
+            scriptlets: { apiAvailable: true, registeredUserScriptCount: 0, storedRuleCount: 0 },
+            fpr: { enabled: false },
+            cosmetic: {},
+            whitelist: { fprDomainCount: 0 },
+            proxy: { configuredCount: 0, acceptedCount: 0, routedDomainCount: 0, requestedRouting: false, effectiveRouting: false },
+            webrtc: { available: true, mode: 'off', requestedMode: 'off', requested: false, enabled: false, controlledByThisExtension: false },
+            browserPrivacy: {
+              requested: true,
+              enabled: true,
+              available: false,
+              controlled: true,
+              active: true,
+              effective: true,
+              hardenedCount: availableCount,
+              controlledCount: availableCount,
+              totalCount: settings.length,
+              settings
+            },
+            geolocation: { requested: false, enabled: false, available: true },
+            requestLog: { available: true, entryCount: 0, maxEntries: 500 },
+            overall: {
+              status: 'degraded',
+              issues: [{ severity: 'warning', area: 'browserPrivacy', message: 'One or more browser privacy APIs are unavailable.' }]
+            }
+          }
+        }
+      });
+
+      await harness.sandbox.ChromaApp.initSharedUI();
+      await settleDomAsyncWork();
+
+      const doc = harness.dom.window.document;
+      const summary = summaryChip(doc, 'Chrome privacy hardening');
+      assert.strictEqual(summary.querySelector('.health-summary-chip__value').textContent, 'Unavailable');
+      assert.ok(summary.classList.contains('health-summary-chip--warning'));
+
+      const overallMetric = metricValue(doc, 'Chrome Privacy Hardening');
+      assert.strictEqual(overallMetric.textContent, 'Unavailable');
+      assert.ok(overallMetric.classList.contains('health-metric__value--warning'));
+
+      const cookiesMetric = metricValue(doc, 'Third-party cookies');
+      assert.strictEqual(cookiesMetric.textContent, 'Hardened');
+      assert.ok(cookiesMetric.classList.contains('health-metric__value--ok'));
+
+      const dntMetric = metricValue(doc, 'Do Not Track');
+      assert.strictEqual(dntMetric.textContent, 'Hardened');
+      assert.ok(dntMetric.classList.contains('health-metric__value--ok'));
+
+      const sandboxMetric = metricValue(doc, 'Privacy Sandbox ads');
+      assert.strictEqual(sandboxMetric.textContent, 'Unavailable');
+      assert.ok(sandboxMetric.classList.contains('health-metric__value--warning'));
     }
   });
 });

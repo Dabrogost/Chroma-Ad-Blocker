@@ -86,8 +86,36 @@ let _twitchHandlerSyncQueue = Promise.resolve();
 let _lastSyncedTwitchHandlerActive = null;
 let _controlRecoveryQueued = false;
 let _controlRecoveryDirty = false;
+let _deferredControlCheckQueued = false;
 let _lastControlDiagnosticKey = null;
+const _pendingSelfGlobalCleanups = [];
 const _authAttempts = new Map();
+
+function recordSelfGlobalCleanup(fromGlobalId) {
+  if (_pendingSelfGlobalCleanups.length >= 16) _pendingSelfGlobalCleanups.shift();
+  _pendingSelfGlobalCleanups.push(fromGlobalId);
+}
+
+function removeSelfGlobalCleanup(fromGlobalId) {
+  const index = _pendingSelfGlobalCleanups.lastIndexOf(fromGlobalId);
+  if (index !== -1) _pendingSelfGlobalCleanups.splice(index, 1);
+}
+
+function consumeSelfGlobalCleanup(oldC, newC) {
+  if (
+    oldC?.enabled !== newC?.enabled ||
+    oldC?.chromeServiceProxyBypass !== newC?.chromeServiceProxyBypass ||
+    oldC?.globalProxyEnabled !== true ||
+    newC?.globalProxyEnabled !== false ||
+    newC?.globalProxyId !== null
+  ) {
+    return false;
+  }
+  const index = _pendingSelfGlobalCleanups.indexOf(oldC?.globalProxyId);
+  if (index === -1) return false;
+  _pendingSelfGlobalCleanups.splice(index, 1);
+  return true;
+}
 let _proxyRuntimeStatus = {
   available: !!chrome.proxy?.settings,
   levelOfControl: null,
@@ -505,6 +533,13 @@ function getProxyRuntimeStatusSnapshot() {
   };
 }
 
+function getStaleProxyRuntimeStatusSnapshot() {
+  return {
+    ...getProxyRuntimeStatusSnapshot(),
+    stale: true
+  };
+}
+
 function isControllableProxyLevel(levelOfControl) {
   return CONTROLLABLE_PROXY_LEVELS.has(levelOfControl);
 }
@@ -624,7 +659,7 @@ function syncTwitchProxyHandler() {
 }
 
 async function applyObservedProxyControl(details, generation = _routeGeneration, error = null) {
-  if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+  if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
   const levelOfControl = details?.levelOfControl || null;
   const controlledByThisExtension = levelOfControl === 'controlled_by_this_extension';
   const effective = controlledByThisExtension && proxyValueMatchesDesired(details?.value);
@@ -659,7 +694,9 @@ async function applyObservedProxyControl(details, generation = _routeGeneration,
   };
   await syncProxyControlDiagnostic();
   await syncTwitchProxyHandler();
-  return getProxyRuntimeStatusSnapshot();
+  return generation !== _routeGeneration
+    ? getStaleProxyRuntimeStatusSnapshot()
+    : getProxyRuntimeStatusSnapshot();
 }
 
 async function inspectProxyControl(generation = _routeGeneration) {
@@ -688,10 +725,22 @@ async function waitForSettledProxyRouting() {
   }
 }
 
+async function inspectSettledProxyControl() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await waitForSettledProxyRouting();
+    const generation = _routeGeneration;
+    const status = await inspectProxyControl(generation);
+    if (status.stale !== true && _activeSyncCount === 0 && _pendingStorageSyncs.size === 0 &&
+        generation === _routeGeneration) {
+      return status;
+    }
+  }
+  return getProxyRuntimeStatusSnapshot();
+}
+
 export async function getProxyRoutingStatus({ refresh = false } = {}) {
   if (refresh) {
-    await waitForSettledProxyRouting();
-    await inspectProxyControl();
+    await inspectSettledProxyControl();
   }
   return getProxyRuntimeStatusSnapshot();
 }
@@ -723,7 +772,9 @@ export function syncProxyState(proxyConfigs) {
       action: 'Open proxy settings and save the desired route again.',
       error: error?.message || error
     });
-    return getProxyRuntimeStatusSnapshot();
+    return generation !== _routeGeneration
+      ? getStaleProxyRuntimeStatusSnapshot()
+      : getProxyRuntimeStatusSnapshot();
   }).finally(() => {
     _activeSyncCount = Math.max(0, _activeSyncCount - 1);
   });
@@ -734,7 +785,7 @@ export function syncProxyState(proxyConfigs) {
 async function _syncProxyStateImpl(proxyConfigs, generation) {
   const sourceConfigs = Array.isArray(proxyConfigs) ? proxyConfigs : [];
   const { config = {} } = await chrome.storage.local.get('config');
-  if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+  if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
   const masterEnabled = config?.enabled !== false;
   if (!masterEnabled) _currentTestSession = null;
   let globalEnabled = config?.globalProxyEnabled === true;
@@ -746,17 +797,29 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
     : null;
 
   if (globalEnabled && globalId != null && !selectedGlobalProxy) {
-    await mutateStoredConfig(latestConfig => {
-      if (generation !== _routeGeneration) return null;
-      const latestId = latestConfig?.globalProxyId;
-      const latestSelectionIsInvalid = latestConfig?.globalProxyEnabled === true &&
-        latestId != null &&
-        !canonicalConfigs.some(pc => pc.id === latestId);
-      return latestSelectionIsInvalid
-        ? { ...latestConfig, globalProxyEnabled: false, globalProxyId: null }
-        : null;
-    });
-    if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+    let cleanedGlobalId = null;
+    let hadCleanupId = false;
+    try {
+      const mutation = await mutateStoredConfig(latestConfig => {
+        if (generation !== _routeGeneration) return null;
+        const latestId = latestConfig?.globalProxyId;
+        const latestSelectionIsInvalid = latestConfig?.globalProxyEnabled === true &&
+          latestId != null &&
+          !canonicalConfigs.some(pc => pc.id === latestId);
+        if (!latestSelectionIsInvalid) return null;
+        cleanedGlobalId = latestId;
+        hadCleanupId = true;
+        recordSelfGlobalCleanup(latestId);
+        return { ...latestConfig, globalProxyEnabled: false, globalProxyId: null };
+      });
+      if (hadCleanupId && mutation?.changed !== true) {
+        removeSelfGlobalCleanup(cleanedGlobalId);
+      }
+    } catch (error) {
+      if (hadCleanupId) removeSelfGlobalCleanup(cleanedGlobalId);
+      throw error;
+    }
+    if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
     globalEnabled = false;
     globalId = null;
   }
@@ -822,7 +885,7 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
     chromeServiceBypassEnabled
   };
 
-  if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+  if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
   _requestedRouteModel = requestedRouteModel;
   _desiredPacData = requestedRouteModel.hasRoutes ? scriptData : null;
   _proxyRuntimeStatus = {
@@ -838,13 +901,27 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
   };
 
   try {
-    const before = await inspectProxyControl(generation);
-    if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
-    if (!before.available) return before;
+    if (!chrome.proxy?.settings || typeof chrome.proxy.settings.get !== 'function') {
+      return applyObservedProxyControl(null, generation, 'Chrome proxy settings inspection is unavailable');
+    }
+    let beforeDetails;
+    try {
+      beforeDetails = await chrome.proxy.settings.get({ incognito: false });
+    } catch (error) {
+      return applyObservedProxyControl(null, generation, error);
+    }
+    if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
 
-    if (requestedRouteModel.hasRoutes && before.effective.active) {
+    const beforeLevel = beforeDetails?.levelOfControl || null;
+    const beforeMode = beforeDetails?.value?.mode || null;
+    const beforeEffective = beforeLevel === 'controlled_by_this_extension' &&
+      proxyValueMatchesDesired(beforeDetails?.value);
+
+    if (requestedRouteModel.hasRoutes && beforeEffective) {
+      const before = await applyObservedProxyControl(beforeDetails, generation);
+      if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
       await clearHealthDiagnostic('proxyPacSync');
-      return before;
+      return generation !== _routeGeneration ? getStaleProxyRuntimeStatusSnapshot() : before;
     }
 
     // When we have no routing to do, release chrome.proxy.settings so other
@@ -852,27 +929,31 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
     // own this setting at a time, and calling .set() — even with a no-op
     // DIRECT PAC — would bump them to "controlled_by_other_extensions".
     if (!requestedRouteModel.hasRoutes) {
-      const alreadyReleased = before.levelOfControl !== 'controlled_by_this_extension' ||
-        before.mode !== 'pac_script';
-      if (alreadyReleased && before.levelOfControl === 'controllable_by_this_extension') {
+      const alreadyReleased = beforeLevel !== 'controlled_by_this_extension' ||
+        beforeMode !== 'pac_script';
+      if (alreadyReleased && beforeLevel === 'controllable_by_this_extension') {
+        const before = await applyObservedProxyControl(beforeDetails, generation);
+        if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
         await clearHealthDiagnostic('proxyPacSync');
-        return before;
+        return generation !== _routeGeneration ? getStaleProxyRuntimeStatusSnapshot() : before;
       }
       await chrome.proxy.settings.clear({ scope: 'regular' });
-      if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+      if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
       await inspectProxyControl(generation);
       await clearHealthDiagnostic('proxyPacSync');
+      if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
       if (DEBUG) console.log('[Chroma Ad-Blocker] No active proxies; released proxy settings.');
       return getProxyRuntimeStatusSnapshot();
     }
 
-    if (!isControllableProxyLevel(before.levelOfControl)) {
+    if (!isControllableProxyLevel(beforeLevel)) {
       // Remove any dormant Chroma preference while another controller wins;
       // otherwise Chrome could reactivate an obsolete PAC when that control
       // is later released.
       await chrome.proxy.settings.clear({ scope: 'regular' });
-      if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+      if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
       await inspectProxyControl(generation);
+      if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
       return getProxyRuntimeStatusSnapshot();
     }
 
@@ -880,9 +961,10 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
       value: { mode: 'pac_script', pacScript: { data: scriptData } },
       scope: 'regular'
     });
-    if (generation !== _routeGeneration) return getProxyRuntimeStatusSnapshot();
+    if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
     await inspectProxyControl(generation);
     await clearHealthDiagnostic('proxyPacSync');
+    if (generation !== _routeGeneration) return getStaleProxyRuntimeStatusSnapshot();
     if (DEBUG) console.log('[Chroma Ad-Blocker] Proxy PAC script synced. Total configs:', sourceConfigs.length);
     return getProxyRuntimeStatusSnapshot();
   } catch (err) {
@@ -895,30 +977,62 @@ async function _syncProxyStateImpl(proxyConfigs, generation) {
       error: err?.message || err
     });
     if (DEBUG) console.error('[Chroma Ad-Blocker] Failed to update proxy settings:', err);
-    return getProxyRuntimeStatusSnapshot();
+    return generation !== _routeGeneration
+      ? getStaleProxyRuntimeStatusSnapshot()
+      : getProxyRuntimeStatusSnapshot();
   }
 }
 
 /**
  * Encapsulates the sequential lock + PAC-swap + fetch flow for a proxy test.
  */
-async function finishProxyTestSession() {
-  if (!_currentTestSession) return;
+function finishProxyTestSession() {
+  if (!_currentTestSession) return Promise.resolve();
   _currentTestSession = null;
-  invalidateProxyRouteAuthority();
-  let latestProxyConfigs = [];
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const revision = _proxyConfigRevision;
-    const stored = await chrome.storage.local.get('proxyConfigs');
-    latestProxyConfigs = Array.isArray(stored.proxyConfigs) ? stored.proxyConfigs : [];
-    if (revision === _proxyConfigRevision) break;
-  }
-  await syncProxyState(latestProxyConfigs);
+  const task = (async () => {
+    invalidateProxyRouteAuthority();
+    let latestProxyConfigs = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const revision = _proxyConfigRevision;
+      const stored = await chrome.storage.local.get('proxyConfigs');
+      latestProxyConfigs = Array.isArray(stored.proxyConfigs) ? stored.proxyConfigs : [];
+      if (revision === _proxyConfigRevision) break;
+    }
+    await syncProxyState(latestProxyConfigs);
+  })();
+  _pendingStorageSyncs.add(task);
+  return task.finally(() => {
+    _pendingStorageSyncs.delete(task);
+  });
 }
 
 async function canUseProxyTestCache(pc) {
-  const status = await inspectProxyControl();
+  const status = await inspectSettledProxyControl();
   return status.effective.active && isProxyEffectivelyRouted(pc);
+}
+
+async function tryReuseProxyTestCache(pc, cacheFingerprint) {
+  const cached = _proxyTestCache.get(pc.id);
+  if (
+    cached?.ok !== true ||
+    cached.fingerprint !== cacheFingerprint ||
+    Date.now() - cached.checkedAt >= PROXY_TEST_CACHE_TTL_MS
+  ) {
+    return null;
+  }
+  if (
+    await canUseProxyTestCache(pc) &&
+    _proxyTestCache.get(pc.id) === cached &&
+    getProxyTestCacheFingerprint(pc) === cacheFingerprint &&
+    Date.now() - cached.checkedAt < PROXY_TEST_CACHE_TTL_MS
+  ) {
+    const { checkedAt, fingerprint, ...cachedResult } = cached;
+    return cachedResult;
+  }
+  if (_proxyTestCache.get(pc.id) === cached) {
+    _proxyTestCache.delete(pc.id);
+  }
+  return null;
 }
 
 export async function runProxyTest(proxyId) {
@@ -933,18 +1047,8 @@ export async function runProxyTest(proxyId) {
   }
 
   const cacheFingerprint = getProxyTestCacheFingerprint(cachedPc);
-  const cached = _proxyTestCache.get(cachedPc.id);
-  if (
-    cached?.ok === true &&
-    cached.fingerprint === cacheFingerprint &&
-    Date.now() - cached.checkedAt < PROXY_TEST_CACHE_TTL_MS
-  ) {
-    if (await canUseProxyTestCache(cachedPc)) {
-      const { checkedAt, fingerprint, ...cachedResult } = cached;
-      return cachedResult;
-    }
-    _proxyTestCache.delete(cachedPc.id);
-  }
+  const reusedResult = await tryReuseProxyTestCache(cachedPc, cacheFingerprint);
+  if (reusedResult) return reusedResult;
 
   const currentLock = _proxyTestLock;
   const nextLock = (async () => {
@@ -961,18 +1065,8 @@ export async function runProxyTest(proxyId) {
       }
 
       const lockedCacheFingerprint = getProxyTestCacheFingerprint(pc);
-      const lockedCached = _proxyTestCache.get(pc.id);
-      if (
-        lockedCached?.ok === true &&
-        lockedCached.fingerprint === lockedCacheFingerprint &&
-        Date.now() - lockedCached.checkedAt < PROXY_TEST_CACHE_TTL_MS
-      ) {
-        if (await canUseProxyTestCache(pc)) {
-          const { checkedAt, fingerprint, ...cachedResult } = lockedCached;
-          return cachedResult;
-        }
-        _proxyTestCache.delete(pc.id);
-      }
+      const lockedReusedResult = await tryReuseProxyTestCache(pc, lockedCacheFingerprint);
+      if (lockedReusedResult) return lockedReusedResult;
 
       const canonicalPc = canonicalizeProxyConfig(pc);
       _currentTestSession = {
@@ -987,7 +1081,7 @@ export async function runProxyTest(proxyId) {
       }
       await new Promise(r => setTimeout(r, 150)); // Tiny grace period for Chrome to apply PAC settings
 
-      const beforeFetchStatus = await inspectProxyControl();
+      const beforeFetchStatus = await inspectSettledProxyControl();
       if (!beforeFetchStatus.effective.active || !isProxyEffectiveForTestEndpoints(canonicalPc) ||
           _currentTestSession?.fingerprint !== routeFingerprint(canonicalPc)) {
         recordStatsEvent({ layer: 'proxy', type: 'test_failure', proxyId: pc.id, error: 'Proxy route lost control before test' });
@@ -1002,7 +1096,7 @@ export async function runProxyTest(proxyId) {
         const result = await fetchProxyIp(controller.signal);
         clearTimeout(timeoutId);
         if (result.ok) {
-          const effectiveStatus = await inspectProxyControl();
+          const effectiveStatus = await inspectSettledProxyControl();
           if (!effectiveStatus.effective.active || !isProxyEffectiveForTestEndpoints(pc)) {
             recordStatsEvent({ layer: 'proxy', type: 'test_failure', proxyId: pc.id, error: 'Proxy route lost control during test' });
             return { ok: false, error: 'Proxy route lost control during test' };
@@ -1062,6 +1156,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     oldC?.chromeServiceProxyBypass !== newC?.chromeServiceProxyBypass
   );
   if (!proxyConfigsChanged && !routingConfigChanged) return;
+  if (!proxyConfigsChanged && routingConfigChanged && consumeSelfGlobalCleanup(oldC, newC)) return;
 
   if (proxyConfigsChanged) {
     _proxyConfigRevision++;
@@ -1125,18 +1220,48 @@ function scheduleProxyControlRecovery() {
   });
 }
 
+function handleProxyControlObservation(details, generation = _routeGeneration) {
+  return applyObservedProxyControl(details, generation).then(status => {
+    const controllable = isControllableProxyLevel(details?.levelOfControl);
+    const needsRecovery =
+      (_requestedRouteModel.hasRoutes && !status.effective.active) ||
+      (!_requestedRouteModel.hasRoutes && !!status.error);
+    if (controllable && needsRecovery) {
+      scheduleProxyControlRecovery();
+    }
+  }).catch(() => {});
+}
+
+function scheduleDeferredProxyControlCheck() {
+  if (_deferredControlCheckQueued) return;
+  _deferredControlCheckQueued = true;
+  waitForSettledProxyRouting().then(async () => {
+    _deferredControlCheckQueued = false;
+    if (_activeSyncCount > 0 || _pendingStorageSyncs.size > 0) {
+      scheduleDeferredProxyControlCheck();
+      return;
+    }
+    const generation = _routeGeneration;
+    if (!chrome.proxy?.settings || typeof chrome.proxy.settings.get !== 'function') return;
+    const details = await chrome.proxy.settings.get({ incognito: false });
+    if (generation !== _routeGeneration || _activeSyncCount > 0 || _pendingStorageSyncs.size > 0) {
+      scheduleDeferredProxyControlCheck();
+      return;
+    }
+    await handleProxyControlObservation(details, generation);
+  }).catch(() => {
+    _deferredControlCheckQueued = false;
+  });
+}
+
 if (chrome.proxy?.settings?.onChange?.addListener) {
   chrome.proxy.settings.onChange.addListener(details => {
+    if (_activeSyncCount > 0 || _pendingStorageSyncs.size > 0) {
+      scheduleDeferredProxyControlCheck();
+      return;
+    }
     const generation = _routeGeneration;
-    applyObservedProxyControl(details, generation).then(status => {
-      const controllable = isControllableProxyLevel(details?.levelOfControl);
-      const needsRecovery =
-        (_requestedRouteModel.hasRoutes && !status.effective.active) ||
-        (!_requestedRouteModel.hasRoutes && !!status.error);
-      if (controllable && needsRecovery) {
-        scheduleProxyControlRecovery();
-      }
-    }).catch(() => {});
+    handleProxyControlObservation(details, generation);
   });
 }
 

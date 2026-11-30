@@ -1,6 +1,11 @@
 (function setChromaFingerprintConsoleQuiet() {
   'use strict';
   try {
-    self.__CHROMA_QUIET_CONSOLE__ = true;
+    Object.defineProperty(self, '__CHROMA_QUIET_CONSOLE__', {
+      value: true,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
   } catch (_) {}
 })();

@@ -90,7 +90,16 @@ const ChromaProxyUI = (() => {
       return;
     }
 
-    if (!ip && (txt.textContent === 'Checking...' || txt.textContent === 'Verifying...')) return;
+    if (!ip && (
+      txt.textContent === 'Checking...' ||
+      txt.textContent === 'Verifying...' ||
+      txt.textContent === 'Open settings to configure'
+    )) return;
+    if (!ip && txt.textContent === 'DISABLED') {
+      txt.textContent = 'Checking...';
+      setStatusDotState(dot, 'muted');
+      return;
+    }
     if (!ip && txt.textContent.startsWith('Offline')) return;
 
     const activeDomainCount = (pc.domains || []).filter(d => d.enabled).length;
@@ -367,6 +376,7 @@ const ChromaProxyUI = (() => {
       txt.textContent = 'DISABLED';
       if (meta) meta.textContent = `${type} - ${credentials} - routing paused`;
       setStatusDotState(dot, 'muted');
+      return;
     } else if (isGlobal) {
       txt.textContent = `GLOBAL PROXY ACTIVE${ipSuffix}`;
       if (meta) meta.textContent = `${type} - ${credentials} - global fallback`;
@@ -423,7 +433,6 @@ const ChromaProxyUI = (() => {
           if (!result || result.ok === false) {
             Object.assign(proxyConfigState, previousConfig);
             applyGlobalButtonState();
-            setOnlineStatus(getStatusContext());
             return;
           }
           proxyConfigState.globalProxyEnabled = false;
@@ -435,13 +444,14 @@ const ChromaProxyUI = (() => {
         if (typeof confirm === 'function' && !confirm(globalProxyConfirmMessage())) {
           return;
         }
+        const wasEnabled = pc.enabled !== false;
         pc.enabled = true;
         if (enabledToggle) enabledToggle.checked = true;
         const saveResult = await saveAllConfigs();
         if (!saveResult || saveResult.ok === false) {
-          pc.enabled = isEnabled;
-          if (enabledToggle) enabledToggle.checked = isEnabled;
-          setOnlineStatus(getStatusContext());
+          pc.enabled = wasEnabled;
+          if (enabledToggle) enabledToggle.checked = wasEnabled;
+          applyGlobalButtonState();
           return;
         }
         const result = await notifyBackground({
@@ -452,14 +462,14 @@ const ChromaProxyUI = (() => {
           }
         });
         if (!result || result.ok === false) {
-          globalBtn.classList.toggle('is-active', isGlobal);
           applyGlobalButtonState();
-          setOnlineStatus(getStatusContext());
+          if (!wasEnabled && accepted) testConnection();
           return;
         }
         proxyConfigState.globalProxyEnabled = true;
         proxyConfigState.globalProxyId = pc.id;
         applyGlobalButtonState();
+        if (!wasEnabled && accepted) testConnection();
       });
     }
 
@@ -480,9 +490,17 @@ const ChromaProxyUI = (() => {
 
     const testConnection = async () => {
       if (!accepted || !txt || !dot) return;
+      if (pc.enabled === false) {
+        setOnlineStatus(getStatusContext());
+        return;
+      }
       setStatusDotState(dot, 'muted');
       txt.textContent = 'Verifying...';
       const res = await notifyBackground({ type: MSG.PROXY_TEST, proxyId: pc.id });
+      if (pc.enabled === false) {
+        setOnlineStatus(getStatusContext());
+        return;
+      }
       if (res && res.ok) {
         setOnlineStatus(getStatusContext(res.ip));
       } else {
@@ -793,6 +811,10 @@ const ChromaProxyUI = (() => {
         txt.textContent = 'Verifying...';
 
         const res = await notifyBackground({ type: MSG.PROXY_TEST, proxyId: pc.id });
+        if (pc.enabled === false) {
+          updateStatusLine();
+          return;
+        }
         if (res && res.ok) {
           updateStatusLine(res.ip);
         } else {
@@ -889,8 +911,16 @@ const ChromaProxyUI = (() => {
           globalProxyId: proxyConfigState.globalProxyId
         };
         const wasEnabled = pc.enabled !== false;
+        const txt = card.querySelector('.proxy-status-text');
+        const dot = card.querySelector('.proxy-status-dot');
+        const previousText = txt?.textContent;
+        const previousDotClass = dot?.className;
         pc.enabled = true;
         updateEnabledUI();
+        if (!wasEnabled && txt && dot) {
+          setStatusDotState(dot, 'muted');
+          txt.textContent = 'Checking...';
+        }
         proxyConfigState.globalProxyEnabled = true;
         proxyConfigState.globalProxyId = pc.id;
         applyGlobalButtonState();
@@ -900,32 +930,50 @@ const ChromaProxyUI = (() => {
           updateEnabledUI();
           Object.assign(proxyConfigState, previousConfig);
           applyGlobalButtonState();
+          if (txt && previousText !== undefined) txt.textContent = previousText;
+          if (dot && previousDotClass !== undefined) dot.className = previousDotClass;
           return;
         }
         const result = await notifyBackground({
-          type: MSG.CONFIG_SET, 
-          config: { 
+          type: MSG.CONFIG_SET,
+          config: {
             globalProxyEnabled: true,
             globalProxyId: pc.id
-          } 
+          }
         });
         if (!result || result.ok === false) {
           Object.assign(proxyConfigState, previousConfig);
           applyGlobalButtonState();
+          if (!wasEnabled && pc.accepted && pc.host && pc.port) testConnection();
           return;
         }
+        if (!wasEnabled && pc.accepted && pc.host && pc.port) testConnection();
       });
 
       enabledToggle?.addEventListener('change', async (e) => {
         const wasEnabled = pc.enabled !== false;
         const nextEnabled = e.target.checked;
+        const txt = card.querySelector('.proxy-status-text');
+        const dot = card.querySelector('.proxy-status-dot');
+        const previousText = txt?.textContent;
+        const previousDotClass = dot?.className;
         pc.enabled = nextEnabled;
-        updateStatusLine();
+        if (!nextEnabled) {
+          updateStatusLine();
+        } else if (!wasEnabled && txt && dot) {
+          setStatusDotState(dot, 'muted');
+          txt.textContent = 'Checking...';
+        }
         const result = await saveAllConfigs();
         if (!result || result.ok === false) {
           pc.enabled = wasEnabled;
           e.target.checked = wasEnabled;
-          updateStatusLine();
+          if (txt && previousText !== undefined) txt.textContent = previousText;
+          if (dot && previousDotClass !== undefined) dot.className = previousDotClass;
+          return;
+        }
+        if (nextEnabled && !wasEnabled && pc.accepted && pc.host && pc.port) {
+          testConnection();
         }
       });
 
