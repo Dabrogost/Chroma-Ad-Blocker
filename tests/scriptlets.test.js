@@ -3119,4 +3119,398 @@ test('Bug 8 scriptlet stealth and determinism regressions', async (t) => {
     assert.strictEqual(vm.runInContext('"__CHROMA_QUIET_CONSOLE__" in self', sandbox), false);
     assert.strictEqual(vm.runInContext('Object.getOwnPropertyDescriptor(self, "__CHROMA_QUIET_CONSOLE__")', sandbox), undefined);
   });
+
+  await t.test('fingerprintRandomization preserves blank/solid canary canvases and keeps sub-rect getImageData coordinate-consistent', () => {
+    function make2DGridSandbox(width, height, pixelInit, saltBytes) {
+      const backing = new Uint8ClampedArray(width * height * 4);
+      pixelInit(backing, width, height);
+      const original = new Uint8ClampedArray(backing);
+      let putCount = 0;
+
+      const sandbox = {
+        console: { warn() {} },
+        location: { hostname: 'canary.example.com' },
+        crypto: {
+          getRandomValues: buf => {
+            for (let i = 0; i < buf.length; i++) buf[i] = saltBytes[i % saltBytes.length];
+            return buf;
+          }
+        },
+        Uint8Array,
+        Uint8ClampedArray
+      };
+      sandbox.self = sandbox;
+      sandbox.window = sandbox;
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      sandbox.__backing = backing;
+      sandbox.__width = width;
+      sandbox.__height = height;
+      sandbox.__bumpPut = () => { putCount++; };
+      vm.runInContext(`
+        class CanvasRenderingContext2D {
+          getImageData(sx, sy, sw, sh) {
+            let x0 = sx | 0, y0 = sy | 0;
+            let w = sw | 0, h = sh | 0;
+            if (w < 0) { x0 += w; w = -w; }
+            if (h < 0) { y0 += h; h = -h; }
+            const out = new Uint8ClampedArray(w * h * 4);
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) {
+                const gx = x0 + x, gy = y0 + y;
+                if (gx < 0 || gy < 0 || gx >= self.__width || gy >= self.__height) continue;
+                const src = (gy * self.__width + gx) * 4;
+                const dst = (y * w + x) * 4;
+                out[dst] = self.__backing[src];
+                out[dst + 1] = self.__backing[src + 1];
+                out[dst + 2] = self.__backing[src + 2];
+                out[dst + 3] = self.__backing[src + 3];
+              }
+            }
+            return { width: w, height: h, data: out };
+          }
+          putImageData(img) {
+            self.__bumpPut();
+            self.__backing.set(img.data);
+          }
+        }
+        const sharedCtx = new CanvasRenderingContext2D();
+        class HTMLCanvasElement {
+          constructor() { this.width = self.__width; this.height = self.__height; }
+          getContext(type) { return type === '2d' ? sharedCtx : null; }
+          toDataURL() { return Array.from(self.__backing).join(','); }
+        }
+        self.CanvasRenderingContext2D = CanvasRenderingContext2D;
+        self.HTMLCanvasElement = HTMLCanvasElement;
+      `, sandbox);
+      vm.runInContext(fingerprintRandomizationCode, sandbox);
+      return { sandbox, backing, original, getPutCount: () => putCount };
+    }
+
+    // 1. Blank (fully transparent) canvas: untouched and skips putImageData.
+    const blank = make2DGridSandbox(16, 16, () => {}, [1, 2, 3, 4, 5, 6, 7, 8]);
+    const blankImg = plain(vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 16, 16).data)', blank.sandbox));
+    assert.deepStrictEqual(blankImg, Array.from(blank.original));
+    assert.strictEqual(vm.runInContext('new HTMLCanvasElement().toDataURL()', blank.sandbox), Array.from(blank.original).join(','));
+    assert.strictEqual(blank.getPutCount(), 0);
+
+    // 2. Solid opaque canary canvas: untouched and skips putImageData.
+    const solid = make2DGridSandbox(16, 16, (buf) => {
+      for (let i = 0; i < buf.length; i += 4) {
+        buf[i] = 200; buf[i + 1] = 100; buf[i + 2] = 50; buf[i + 3] = 255;
+      }
+    }, [1, 2, 3, 4, 5, 6, 7, 8]);
+    const solidImg = plain(vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 16, 16).data)', solid.sandbox));
+    assert.deepStrictEqual(solidImg, Array.from(solid.original));
+    assert.strictEqual(vm.runInContext('new HTMLCanvasElement().toDataURL()', solid.sandbox), Array.from(solid.original).join(','));
+    assert.strictEqual(solid.getPutCount(), 0);
+
+    // 3. Textured region inside transparent canvas: transparent pixels stay exact,
+    // edge pixels farble, and overlapping sub-rect reads (including negative sw/sh)
+    // match the full-canvas read pixel-for-pixel in the interior.
+    const mixed = make2DGridSandbox(32, 32, (buf, w, h) => {
+      for (let y = 8; y < 24; y++) {
+        for (let x = 8; x < 24; x++) {
+          const o = (y * w + x) * 4;
+          buf[o] = (x * 11 + y * 7) & 255;
+          buf[o + 1] = (x * 5 + y * 13) & 255;
+          buf[o + 2] = (x * 3 + y * 17) & 255;
+          buf[o + 3] = 255;
+        }
+      }
+    }, [9, 8, 7, 6, 5, 4, 3, 2]);
+    const full = plain(vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(0, 0, 32, 32).data)', mixed.sandbox));
+    const sub = plain(vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(6, 6, 20, 20).data)', mixed.sandbox));
+    const negSub = plain(vm.runInContext('Array.from(new HTMLCanvasElement().getContext("2d").getImageData(26, 26, -20, -20).data)', mixed.sandbox));
+
+    assert.deepStrictEqual(sub, negSub, 'negative sw/sh sub-rect must match equivalent positive sub-rect');
+
+    let texturedFlips = 0;
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 32; x++) {
+        const o = (y * 32 + x) * 4;
+        if (mixed.original[o + 3] === 0) {
+          assert.deepStrictEqual(full.slice(o, o + 4), [0, 0, 0, 0], 'transparent pixels must stay untouched');
+        } else if (full[o] !== mixed.original[o] || full[o + 1] !== mixed.original[o + 1] || full[o + 2] !== mixed.original[o + 2]) {
+          texturedFlips++;
+        }
+      }
+    }
+    assert.ok(texturedFlips > 0, 'textured canvas region must be farbled');
+
+    for (let y = 8; y < 24; y++) {
+      for (let x = 8; x < 24; x++) {
+        const fo = (y * 32 + x) * 4;
+        const so = ((y - 6) * 20 + (x - 6)) * 4;
+        assert.deepStrictEqual(
+          sub.slice(so, so + 4),
+          full.slice(fo, fo + 4),
+          `sub-rect pixel (${x},${y}) must match full-canvas read`
+        );
+      }
+    }
+  });
+
+  await t.test('fingerprintRandomization farbles WebGL canvas exports via detached 2D staging without mutating source', async () => {
+    function makeWebGLCanvasSandbox(saltBytes, { solid = false, tainted = false } = {}) {
+      const width = 32;
+      const height = 16;
+      const sourcePixels = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const o = (y * width + x) * 4;
+          if (solid) {
+            sourcePixels[o] = 120; sourcePixels[o + 1] = 120; sourcePixels[o + 2] = 120; sourcePixels[o + 3] = 255;
+          } else {
+            sourcePixels[o] = (x * 9 + y * 5) & 255;
+            sourcePixels[o + 1] = (x * 7 + y * 11) & 255;
+            sourcePixels[o + 2] = (x * 13 + y * 3) & 255;
+            sourcePixels[o + 3] = 255;
+          }
+        }
+      }
+      const originalSource = new Uint8ClampedArray(sourcePixels);
+      const blobCalls = [];
+
+      const sandbox = {
+        console: { warn() {} },
+        location: { hostname: 'webgl-export.example.com' },
+        crypto: {
+          getRandomValues: buf => {
+            for (let i = 0; i < buf.length; i++) buf[i] = saltBytes[i % saltBytes.length];
+            return buf;
+          }
+        },
+        Uint8Array,
+        Uint8ClampedArray
+      };
+      sandbox.self = sandbox;
+      sandbox.window = sandbox;
+      sandbox.globalThis = sandbox;
+      vm.createContext(sandbox);
+      sandbox.__sourcePixels = sourcePixels;
+      sandbox.__tainted = tainted;
+      sandbox.__blobCalls = blobCalls;
+      vm.runInContext(`
+        class CanvasRenderingContext2D {
+          constructor(canvas) { this._canvas = canvas; }
+          drawImage(src) {
+            this._canvas._pixels = new Uint8ClampedArray(src._pixels);
+            this._canvas._tainted = !!src._tainted;
+          }
+          getImageData(_x, _y, w, h) {
+            if (this._canvas._tainted) throw new Error('SecurityError: tainted');
+            return { width: w, height: h, data: new Uint8ClampedArray(this._canvas._pixels) };
+          }
+          putImageData(img) {
+            this._canvas._pixels = new Uint8ClampedArray(img.data);
+          }
+        }
+        class HTMLCanvasElement {
+          constructor(mode = '2d', w = 32, h = 16) {
+            this._mode = mode;
+            this.width = w;
+            this.height = h;
+            this._tainted = mode === 'webgl' ? self.__tainted : false;
+            this._pixels = mode === 'webgl'
+              ? new Uint8ClampedArray(self.__sourcePixels)
+              : new Uint8ClampedArray(w * h * 4);
+            this._ctx2d = mode === '2d' ? new CanvasRenderingContext2D(this) : null;
+          }
+          getContext(type) {
+            if (type === '2d') return this._mode === '2d' ? this._ctx2d : null;
+            if (type === 'webgl') return this._mode === 'webgl' ? { isWebGL: true } : null;
+            return null;
+          }
+          toDataURL(type = 'image/png', quality) {
+            if (this._tainted) throw new Error('SecurityError: native toDataURL');
+            return type + ':' + String(quality ?? '') + ':' + Array.from(this._pixels).join(',');
+          }
+          toBlob(cb, type = 'image/png', quality) {
+            self.__blobCalls.push({ type, quality, mode: this._mode });
+            cb({ type, pixels: Array.from(this._pixels) });
+          }
+        }
+        class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
+        class OffscreenCanvas {
+          constructor(w = 32, h = 16, mode = '2d') {
+            this._mode = mode;
+            this.width = w;
+            this.height = h;
+            this._pixels = mode === 'webgl2'
+              ? new Uint8ClampedArray(self.__sourcePixels)
+              : new Uint8ClampedArray(w * h * 4);
+            this._ctx2d = mode === '2d' ? new OffscreenCanvasRenderingContext2D(this) : null;
+          }
+          getContext(type) {
+            if (type === '2d') return this._mode === '2d' ? this._ctx2d : null;
+            if (type === 'webgl2') return this._mode === 'webgl2' ? { isWebGL2: true } : null;
+            return null;
+          }
+          convertToBlob(opts = {}) {
+            return Promise.resolve({ type: opts.type || 'image/png', pixels: Array.from(this._pixels) });
+          }
+        }
+        class Document {
+          createElement(tag) {
+            if (tag === 'canvas') return new HTMLCanvasElement('2d', 0, 0);
+            throw new Error('unexpected tag ' + tag);
+          }
+        }
+        self.CanvasRenderingContext2D = CanvasRenderingContext2D;
+        self.HTMLCanvasElement = HTMLCanvasElement;
+        self.OffscreenCanvasRenderingContext2D = OffscreenCanvasRenderingContext2D;
+        self.OffscreenCanvas = OffscreenCanvas;
+        self.Document = Document;
+        self.document = new Document();
+      `, sandbox);
+      vm.runInContext(fingerprintRandomizationCode, sandbox);
+      return { sandbox, originalSource, blobCalls };
+    }
+
+    const run1 = makeWebGLCanvasSandbox([1, 2, 3, 4, 5, 6, 7, 8]);
+    const out1a = vm.runInContext('new HTMLCanvasElement("webgl").toDataURL("image/webp", 0.8)', run1.sandbox);
+    const out1b = vm.runInContext('new HTMLCanvasElement("webgl").toDataURL("image/webp", 0.8)', run1.sandbox);
+    const rawExpected = 'image/webp:0.8:' + Array.from(run1.originalSource).join(',');
+
+    assert.strictEqual(out1a, out1b, 'WebGL toDataURL must be deterministic within the same document');
+    assert.notStrictEqual(out1a, rawExpected, 'WebGL toDataURL must farble rendered pixels');
+
+    // Source WebGL canvas pixel buffer must remain untouched.
+    const webglCanvasCheck = plain(vm.runInContext(`(() => {
+      const c = new HTMLCanvasElement('webgl');
+      c.toDataURL();
+      return Array.from(c._pixels);
+    })()`, run1.sandbox));
+    assert.deepStrictEqual(webglCanvasCheck, Array.from(run1.originalSource));
+
+    // toBlob forwards type/quality and runs against the detached 2D staging canvas.
+    let blobResult = null;
+    run1.sandbox.__captureBlob = b => { blobResult = plain(b); };
+    vm.runInContext('new HTMLCanvasElement("webgl").toBlob(self.__captureBlob, "image/jpeg", 0.9)', run1.sandbox);
+    assert.deepStrictEqual(plain(run1.blobCalls[0]), { type: 'image/jpeg', quality: 0.9, mode: '2d' });
+    assert.notDeepStrictEqual(blobResult.pixels, Array.from(run1.originalSource));
+
+    // OffscreenCanvas WebGL2 convertToBlob also stages and farbles cleanly.
+    const offBlob1 = plain(await vm.runInContext('new OffscreenCanvas(32, 16, "webgl2").convertToBlob({ type: "image/png" })', run1.sandbox));
+    assert.notDeepStrictEqual(offBlob1.pixels, Array.from(run1.originalSource));
+
+    // Fresh document salt rotates both HTMLCanvasElement and OffscreenCanvas WebGL exports.
+    const run2 = makeWebGLCanvasSandbox([8, 7, 6, 5, 4, 3, 2, 1]);
+    const out2 = vm.runInContext('new HTMLCanvasElement("webgl").toDataURL("image/webp", 0.8)', run2.sandbox);
+    const offBlob2 = plain(await vm.runInContext('new OffscreenCanvas(32, 16, "webgl2").convertToBlob({ type: "image/png" })', run2.sandbox));
+    assert.notStrictEqual(out2, out1a, 'WebGL toDataURL must rotate on fresh document salt');
+    assert.notDeepStrictEqual(offBlob2.pixels, offBlob1.pixels, 'OffscreenCanvas WebGL convertToBlob must rotate on fresh salt');
+
+    // Solid-color WebGL canvas passes through untouched.
+    const solidRun = makeWebGLCanvasSandbox([1, 2, 3, 4, 5, 6, 7, 8], { solid: true });
+    assert.strictEqual(
+      vm.runInContext('new HTMLCanvasElement("webgl").toDataURL("image/png")', solidRun.sandbox),
+      'image/png::' + Array.from(solidRun.originalSource).join(',')
+    );
+
+    // Tainted WebGL canvas falls back so the authentic native SecurityError is thrown.
+    const taintedRun = makeWebGLCanvasSandbox([1, 2, 3, 4, 5, 6, 7, 8], { tainted: true });
+    assert.throws(
+      () => vm.runInContext('new HTMLCanvasElement("webgl").toDataURL()', taintedRun.sandbox),
+      /SecurityError: native toDataURL/
+    );
+  });
+
+  await t.test('fingerprintRandomization neutralizes high-entropy userAgentData hints in place while preserving coarse UA fields', async () => {
+    const sandbox = {
+      console,
+      location: { hostname: 'uach.example.com' },
+      crypto: { getRandomValues: buf => buf.fill(5) },
+      Uint8Array,
+      Uint8ClampedArray
+    };
+    sandbox.self = sandbox;
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(`
+      class NavigatorUAData {
+        getHighEntropyValues(hints) {
+          const all = {
+            brands: [
+              { brand: 'Chromium', version: '158' },
+              { brand: 'Not.A/Brand', version: '24' },
+              { brand: 'Google Chrome', version: '158' }
+            ],
+            mobile: false,
+            platform: 'Windows',
+            architecture: 'x86',
+            bitness: '64',
+            model: 'Surface Pro 9',
+            platformVersion: '19.0.0',
+            wow64: true,
+            formFactors: ['Desktop'],
+            formFactor: 'Desktop',
+            uaFullVersion: '158.0.7999.42',
+            fullVersionList: [
+              { brand: 'Chromium', version: '158.0.7999.42' },
+              { brand: 'Not.A/Brand', version: '24.0.0.0' },
+              { brand: 'Google Chrome', version: '158.0.7999.42' }
+            ]
+          };
+          const out = { brands: all.brands, mobile: all.mobile, platform: all.platform };
+          for (const h of hints) {
+            if (Object.prototype.hasOwnProperty.call(all, h)) out[h] = all[h];
+          }
+          return Promise.resolve(out);
+        }
+      }
+      class Navigator {
+        constructor() { this._uad = new NavigatorUAData(); }
+        get userAgentData() { return this._uad; }
+        get hardwareConcurrency() { return 16; }
+        get deviceMemory() { return 32; }
+        get language() { return 'en-US'; }
+        get languages() { return ['en-US', 'en']; }
+      }
+      self.Navigator = Navigator;
+      self.navigator = new Navigator();
+    `, sandbox);
+    vm.runInContext(fingerprintRandomizationCode, sandbox);
+
+    const fullRes = plain(await vm.runInContext(
+      `navigator.userAgentData.getHighEntropyValues([
+        'architecture', 'bitness', 'model', 'platformVersion',
+        'wow64', 'formFactors', 'formFactor', 'uaFullVersion', 'fullVersionList'
+      ])`,
+      sandbox
+    ));
+
+    assert.strictEqual(fullRes.architecture, 'x86', 'coarse architecture already in UA must be preserved');
+    assert.strictEqual(fullRes.bitness, '64', 'coarse bitness already in UA must be preserved');
+    assert.strictEqual(fullRes.model, '');
+    assert.strictEqual(fullRes.platformVersion, '');
+    assert.strictEqual(fullRes.wow64, false);
+    assert.deepStrictEqual(fullRes.formFactors, []);
+    assert.strictEqual(fullRes.formFactor, '');
+    assert.strictEqual(fullRes.uaFullVersion, '158.0.0.0');
+    assert.deepStrictEqual(fullRes.fullVersionList, [
+      { brand: 'Chromium', version: '158.0.0.0' },
+      { brand: 'Not.A/Brand', version: '24.0.0.0' },
+      { brand: 'Google Chrome', version: '158.0.0.0' }
+    ]);
+
+    // Subset request must not inject unrequested keys.
+    const subsetRes = plain(await vm.runInContext(
+      `navigator.userAgentData.getHighEntropyValues(['architecture'])`,
+      sandbox
+    ));
+    assert.strictEqual(subsetRes.architecture, 'x86');
+    assert.strictEqual('model' in subsetRes, false);
+    assert.strictEqual('platformVersion' in subsetRes, false);
+    assert.strictEqual('formFactors' in subsetRes, false);
+    assert.strictEqual('fullVersionList' in subsetRes, false);
+
+    // Native toString camouflage stays intact.
+    assert.match(
+      vm.runInContext('Function.prototype.toString.call(navigator.userAgentData.getHighEntropyValues)', sandbox),
+      /getHighEntropyValues/
+    );
+  });
 });
