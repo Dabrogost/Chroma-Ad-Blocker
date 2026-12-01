@@ -1837,6 +1837,8 @@ test('scriptlet engine whitelist hardening', async (t) => {
 
     const fpr = registeredContentScripts.find(script => script.id === 'chroma_fpr');
     assert.ok(fpr);
+    assert.strictEqual(fpr.allFrames, true);
+    assert.strictEqual(fpr.matchOriginAsFallback, true);
     assert.deepStrictEqual(plain(fpr.js), [
       'scriptlets/fingerprintRandomization.js'
     ]);
@@ -3512,5 +3514,172 @@ test('Bug 8 scriptlet stealth and determinism regressions', async (t) => {
       vm.runInContext('Function.prototype.toString.call(navigator.userAgentData.getHighEntropyValues)', sandbox),
       /getHighEntropyValues/
     );
+  });
+
+  await t.test('fingerprintRandomization propagates same seed to same-origin child iframes without double-patching or breaking cross-origin frames', () => {
+    function makeRealmSandbox(saltBytes, hostname = 'frames.example.com') {
+      const width = 32;
+      const height = 8;
+      const backing = new Uint8ClampedArray(width * height * 4);
+      for (let i = 0; i < backing.length; i++) backing[i] = (i * 19 + 11) & 255;
+
+      const sandbox = {
+        console: { warn() {} },
+        location: { hostname },
+        crypto: {
+          getRandomValues: buf => {
+            for (let i = 0; i < buf.length; i++) buf[i] = saltBytes[i % saltBytes.length];
+            return buf;
+          }
+        },
+        Uint8Array,
+        Uint8ClampedArray
+      };
+      vm.createContext(sandbox);
+      const win = vm.runInContext('this.self = this; this.window = this; this.parent = this; this.frameElement = null; this;', sandbox);
+      sandbox.__backing = backing;
+      sandbox.__width = width;
+      sandbox.__height = height;
+      vm.runInContext(`
+        class CanvasRenderingContext2D {
+          constructor(canvas) { this._canvas = canvas; }
+          getImageData(_x, _y, w, h) {
+            return { width: w, height: h, data: new Uint8ClampedArray(this._canvas._pixels) };
+          }
+          putImageData(img) {
+            this._canvas._pixels.set(img.data);
+          }
+        }
+        class HTMLCanvasElement {
+          constructor() {
+            this.width = self.__width;
+            this.height = self.__height;
+            this._pixels = new Uint8ClampedArray(self.__backing);
+            this._ctx = new CanvasRenderingContext2D(this);
+          }
+          getContext(type) { return type === '2d' ? this._ctx : null; }
+          toDataURL() { return Array.from(this._pixels).join(','); }
+        }
+        class Navigator {
+          get hardwareConcurrency() { return 16; }
+          get deviceMemory() { return 32; }
+          get language() { return 'en-US'; }
+          get languages() { return ['en-US', 'en', 'fr']; }
+        }
+        class HTMLIFrameElement {
+          constructor(win) {
+            this._win = win;
+            this._doc = win ? { defaultView: win } : null;
+          }
+          get contentWindow() { return this._win; }
+          get contentDocument() { return this._doc; }
+        }
+        self.CanvasRenderingContext2D = CanvasRenderingContext2D;
+        self.HTMLCanvasElement = HTMLCanvasElement;
+        self.Navigator = Navigator;
+        self.navigator = new Navigator();
+        self.HTMLIFrameElement = HTMLIFrameElement;
+      `, sandbox);
+      return { sandbox, win };
+    }
+
+    const { sandbox: parent, win: parentWin } = makeRealmSandbox([1, 2, 3, 4, 5, 6, 7, 8]);
+    vm.runInContext(fingerprintRandomizationCode, parent);
+
+    // 1. Sandboxed same-origin iframe (allow-same-origin without allow-scripts):
+    // FPR never executes inside child directly; parent patches it on contentDocument/contentWindow access.
+    const { sandbox: sandboxedChild, win: sandboxedChildWin } = makeRealmSandbox([99, 98, 97, 96, 95, 94, 93, 92]);
+    sandboxedChildWin.parent = parentWin;
+    parent.__child = sandboxedChildWin;
+
+    const parentCanvas = vm.runInContext('new HTMLCanvasElement().toDataURL()', parent);
+    const childViaDoc = vm.runInContext(`(() => {
+      const f = new HTMLIFrameElement(self.__child);
+      const doc = f.contentDocument;
+      return new doc.defaultView.HTMLCanvasElement().toDataURL();
+    })()`, parent);
+    const childViaWin = vm.runInContext(`(() => {
+      const f = new HTMLIFrameElement(self.__child);
+      return new f.contentWindow.HTMLCanvasElement().toDataURL();
+    })()`, parent);
+
+    assert.strictEqual(childViaDoc, parentCanvas, 'sandboxed child iframe must share exact parent farbling seed');
+    assert.strictEqual(childViaWin, parentCanvas, 'repeated child access must remain deterministic without double-farbling');
+    assert.strictEqual(vm.runInContext('navigator.hardwareConcurrency', sandboxedChild), 8);
+    assert.strictEqual(vm.runInContext('navigator.deviceMemory', sandboxedChild), 8);
+    assert.strictEqual(vm.runInContext('navigator.languages instanceof Array && Object.isFrozen(navigator.languages)', sandboxedChild), true);
+    assert.deepStrictEqual(plain(vm.runInContext('navigator.languages', sandboxedChild)), ['en-US', 'en']);
+
+    // Cross-realm Function.prototype.toString camouflage works in both directions.
+    const crossToString = vm.runInContext(`(() => {
+      const f = new HTMLIFrameElement(self.__child);
+      const cw = f.contentWindow;
+      return {
+        childInspectsParent: cw.Function.prototype.toString.call(HTMLCanvasElement.prototype.toDataURL),
+        parentInspectsChild: Function.prototype.toString.call(cw.HTMLCanvasElement.prototype.toDataURL),
+        cwGetter: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow').get),
+        cdGetter: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument').get)
+      };
+    })()`, parent);
+    assert.match(crossToString.childInspectsParent, /toDataURL/);
+    assert.match(crossToString.parentInspectsChild, /toDataURL/);
+    assert.match(crossToString.cwGetter, /contentWindow/);
+    assert.match(crossToString.cdGetter, /contentDocument/);
+
+    // No extra Chroma symbols leaked on window.
+    assert.deepStrictEqual(plain(vm.runInContext('Object.getOwnPropertySymbols(self)', parent)), []);
+    assert.deepStrictEqual(plain(vm.runInContext('Object.getOwnPropertySymbols(self)', sandboxedChild)), []);
+
+    // 2. Re-running FPR inside an already-patched child realm (e.g. about:blank Window reuse)
+    // must be a strict no-op (no double-farbling).
+    vm.runInContext(fingerprintRandomizationCode, sandboxedChild);
+    assert.strictEqual(vm.runInContext('new HTMLCanvasElement().toDataURL()', sandboxedChild), parentCanvas);
+
+    // 3. Script-enabled same-origin child iframe delegates via frameElement.contentWindow
+    // to inherit the parent's seed even if it starts with a different salt.
+    const { sandbox: scriptedChild, win: scriptedChildWin } = makeRealmSandbox([42, 43, 44, 45, 46, 47, 48, 49]);
+    scriptedChildWin.parent = parentWin;
+    parent.__scriptedChild = scriptedChildWin;
+    scriptedChildWin.frameElement = vm.runInContext('new HTMLIFrameElement(self.__scriptedChild)', parent);
+    vm.runInContext(fingerprintRandomizationCode, scriptedChild);
+    assert.strictEqual(vm.runInContext('new HTMLCanvasElement().toDataURL()', scriptedChild), parentCanvas);
+    assert.strictEqual(vm.runInContext('navigator.hardwareConcurrency', scriptedChild), 8);
+
+    // 4. Cross-origin WindowProxy (throws SecurityError on Function access) fails safely
+    // without throwing or caching, and re-patches if the same proxy later navigates same-origin.
+    let crossOrigin = true;
+    const { win: navigatedRealmWin } = makeRealmSandbox([55, 56, 57, 58, 59, 60, 61, 62]);
+    const dynamicProxy = new Proxy({}, {
+      get(_t, prop) {
+        if (crossOrigin) {
+          if (prop === 'postMessage') return () => 'ok';
+          throw new Error('SecurityError: blocked cross-origin access');
+        }
+        return Reflect.get(navigatedRealmWin, prop);
+      }
+    });
+    parent.__dynamicProxy = dynamicProxy;
+    const crossResult = vm.runInContext(`(() => {
+      const f = new HTMLIFrameElement(self.__dynamicProxy);
+      return f.contentWindow.postMessage('ping');
+    })()`, parent);
+    assert.strictEqual(crossResult, 'ok');
+
+    crossOrigin = false;
+    const afterNavCanvas = vm.runInContext(`(() => {
+      const f = new HTMLIFrameElement(self.__dynamicProxy);
+      return new f.contentWindow.HTMLCanvasElement().toDataURL();
+    })()`, parent);
+    assert.strictEqual(afterNavCanvas, parentCanvas, 'navigating a formerly cross-origin WindowProxy to same-origin must patch the new realm');
+
+    // 5. Fresh parent document salt rotates both parent and child iframe together.
+    const { sandbox: parent2 } = makeRealmSandbox([8, 7, 6, 5, 4, 3, 2, 1]);
+    vm.runInContext(fingerprintRandomizationCode, parent2);
+    const { win: child2Win } = makeRealmSandbox([99, 98, 97, 96, 95, 94, 93, 92]);
+    parent2.__child = child2Win;
+    const parent2Canvas = vm.runInContext('new HTMLCanvasElement().toDataURL()', parent2);
+    const child2Canvas = vm.runInContext('new (new HTMLIFrameElement(self.__child).contentWindow.HTMLCanvasElement)().toDataURL()', parent2);
+    assert.strictEqual(child2Canvas, parent2Canvas);
+    assert.notStrictEqual(child2Canvas, parentCanvas);
   });
 });

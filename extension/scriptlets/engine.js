@@ -653,6 +653,7 @@ async function _syncFprImpl() {
       runAt: 'document_start',
       world: 'MAIN',
       allFrames: true,
+      matchOriginAsFallback: true,
       persistAcrossSessions: true
     };
 
