@@ -2052,6 +2052,62 @@ test('scriptlet engine whitelist hardening', async (t) => {
     ]);
   });
 
+  await t.test('expands twitch.tv FPR whitelist entries to also exclude twitchcdn.net without affecting other layers or lookalike domains', async () => {
+    for (const scenario of [
+      {
+        label: 'fprWhitelist twitch.tv',
+        whitelist: [],
+        fprWhitelist: ['twitch.tv'],
+        expectedFpr: ['*://twitch.tv/*', '*://*.twitch.tv/*', '*://twitchcdn.net/*', '*://*.twitchcdn.net/*'],
+        expectedQuiet: []
+      },
+      {
+        label: 'fprWhitelist www.twitch.tv',
+        whitelist: [],
+        fprWhitelist: ['www.twitch.tv'],
+        expectedFpr: ['*://www.twitch.tv/*', '*://*.www.twitch.tv/*', '*://twitchcdn.net/*', '*://*.twitchcdn.net/*'],
+        expectedQuiet: []
+      },
+      {
+        label: 'main whitelist twitch.tv',
+        whitelist: ['twitch.tv'],
+        fprWhitelist: [],
+        expectedFpr: ['*://twitch.tv/*', '*://*.twitch.tv/*', '*://twitchcdn.net/*', '*://*.twitchcdn.net/*'],
+        expectedQuiet: ['*://twitch.tv/*', '*://*.twitch.tv/*']
+      },
+      {
+        label: 'lookalike domain does not expand',
+        whitelist: [],
+        fprWhitelist: ['evil-twitch.tv'],
+        expectedFpr: ['*://evil-twitch.tv/*', '*://*.evil-twitch.tv/*'],
+        expectedQuiet: []
+      },
+      {
+        label: 'non-twitch domain does not expand',
+        whitelist: ['example.com'],
+        fprWhitelist: [],
+        expectedFpr: ['*://example.com/*', '*://*.example.com/*'],
+        expectedQuiet: ['*://example.com/*', '*://*.example.com/*']
+      }
+    ]) {
+      const { sandbox, registeredContentScripts } = loadScriptletEngine({
+        subscriptionScriptletRules: [],
+        userScriptletRules: [],
+        userScriptletResources: {},
+        whitelist: scenario.whitelist,
+        fprWhitelist: scenario.fprWhitelist,
+        config: { enabled: true, fingerprintRandomization: true, quietConsole: true }
+      });
+
+      await sandbox.initScriptletEngine();
+
+      const fpr = registeredContentScripts.find(script => script.id === 'chroma_fpr');
+      const quiet = registeredContentScripts.find(script => script.id === 'chroma_quiet_console');
+      assert.deepStrictEqual(plain(fpr.excludeMatches), scenario.expectedFpr, scenario.label);
+      assert.deepStrictEqual(plain(quiet.excludeMatches), scenario.expectedQuiet, scenario.label);
+    }
+  });
+
   await t.test('user resource scriptlets use MAIN world, all frames, and coarse telemetry', async () => {
     const { sandbox, registered } = loadScriptletEngine({
       subscriptionScriptletRules: [],

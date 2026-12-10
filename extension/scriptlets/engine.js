@@ -155,6 +155,32 @@ function sanitizeDomain(d, { allowSingleLabel = false } = {}) {
   return d;
 }
 
+const FPR_WHITELIST_COMPANIONS = Object.freeze({
+  // Twitch hosts its Kasada integrity challenge frames on k.twitchcdn.net;
+  // excluding twitch.tv alone leaves that cross-origin frame farbled and creates
+  // a cross-frame fingerprint mismatch that triggers IntegrityCheckFailed.
+  'twitch.tv': Object.freeze(['twitchcdn.net'])
+});
+
+// Expand FPR-exempt domains with tightly scoped first-party companion hosts
+// that run embedded integrity/challenge frames for that site. Only used for
+// chroma_fpr excludeMatches — stored whitelists and other layers stay unchanged.
+function expandFprWhitelistDomains(domains) {
+  if (!Array.isArray(domains) || domains.length === 0) return [];
+  const out = new Set();
+  for (const raw of domains) {
+    const d = sanitizeDomain(raw, { allowSingleLabel: true });
+    if (!d) continue;
+    out.add(d);
+    for (const [source, companions] of Object.entries(FPR_WHITELIST_COMPANIONS)) {
+      if (d === source || d.endsWith('.' + source)) {
+        for (const companion of companions) out.add(companion);
+      }
+    }
+  }
+  return [...out];
+}
+
 // Whitelist entries are bare hostnames (e.g. "example.com" or "localhost").
 // Mirror the domain expansion the engine uses elsewhere so subdomains are also
 // excluded, while allowing valid single-label hosts accepted by normalizeDomain.
@@ -643,8 +669,11 @@ async function _syncFprImpl() {
     // Union of the global whitelist (also disables ad-blocking) and the
     // FPR-only whitelist (disables only this scriptlet — used for sites
     // whose bot-checks read canvas/audio and break under farbling).
-    const merged = Array.from(new Set([...whitelist, ...fprWhitelist]));
-    const excludeMatches = whitelistToExcludeMatches(merged);
+    const merged = Array.from(new Set([
+      ...(Array.isArray(whitelist) ? whitelist : []),
+      ...(Array.isArray(fprWhitelist) ? fprWhitelist : [])
+    ]));
+    const excludeMatches = whitelistToExcludeMatches(expandFprWhitelistDomains(merged));
     const script = {
       id: FPR_ID,
       js: config.quietConsole === true ? [FPR_QUIET_FILE, FPR_FILE] : [FPR_FILE],

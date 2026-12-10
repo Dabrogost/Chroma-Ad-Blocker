@@ -1020,4 +1020,115 @@ test('Content script generic functionality', async (t) => {
     assert.strictEqual(sandbox.document.adoptedStyleSheets.length, 0);
     assert.strictEqual(sandbox.__getObserverState().activeObservers, 0);
   });
+
+  await t.test('cross-origin subframes respect whitelisted ancestorOrigins on init and live storage updates', async () => {
+    const warning = createMockElement();
+    warning.matches = () => true;
+    const adNode = createMockElement();
+    adNode.nodeType = 1;
+    adNode.id = 'ad-slot-test';
+
+    // Simulate a DOMStringList (array-like without Array.prototype methods)
+    const ancestorOrigins = {
+      0: 'null',
+      1: 'https://k.twitchcdn.net',
+      2: 'https://www.twitch.tv',
+      length: 3
+    };
+
+    const sandbox = createSandbox(
+      (doc) => {
+        doc.querySelectorAll = (sel) => {
+          if (sel === 'ytd-enforcement-message-view-model') return [warning];
+          if (sel.includes('ad-slot')) return [adNode];
+          return [];
+        };
+      },
+      {
+        location: {
+          hostname: 'challenge.example.net',
+          href: 'https://challenge.example.net/fp',
+          ancestorOrigins
+        },
+        storage: {
+          config: { enabled: true, cosmetic: true, suppressWarnings: true, quietConsole: true },
+          whitelist: ['twitch.tv'],
+          HIDE_SELECTORS: ['.builtin-ad'],
+          WARNING_SELECTORS: ['ytd-enforcement-message-view-model'],
+          subscriptionCosmeticRules: [],
+          localCosmeticRules: []
+        }
+      }
+    );
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.strictEqual(sandbox.document.adoptedStyleSheets.length, 0);
+    assert.strictEqual(sandbox.__getObserverState().activeObservers, 0);
+    assert.notStrictEqual(warning.removed, true);
+    assert.notStrictEqual(adNode.removed, true);
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(sandbox.__dispatchedEvents.filter(e => e?.type === '__CHROMA_QUIET_CONSOLE_CONFIG__').at(-1).detail)),
+      { enabled: false, quietConsole: true }
+    );
+
+    // Removing the ancestor from whitelist live activates cosmetics, observer, and Quiet Console
+    sandbox.__emitStorageChange({
+      whitelist: { oldValue: ['twitch.tv'], newValue: [] }
+    });
+    assert.match(
+      sandbox.document.adoptedStyleSheets.map(sheet => sheet.content).join('\n'),
+      /\.builtin-ad/
+    );
+    assert.strictEqual(sandbox.__getObserverState().activeObservers, 1);
+    assert.strictEqual(warning.removed, true);
+    assert.strictEqual(adNode.removed, true);
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(sandbox.__dispatchedEvents.filter(e => e?.type === '__CHROMA_QUIET_CONSOLE_CONFIG__').at(-1).detail)),
+      { enabled: true, quietConsole: true }
+    );
+
+    // Re-adding the ancestor to whitelist live tears everything back down
+    sandbox.__emitStorageChange({
+      whitelist: { oldValue: [], newValue: ['twitch.tv'] }
+    });
+    assert.strictEqual(sandbox.document.adoptedStyleSheets.length, 0);
+    assert.strictEqual(sandbox.__getObserverState().activeObservers, 0);
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(sandbox.__dispatchedEvents.filter(e => e?.type === '__CHROMA_QUIET_CONSOLE_CONFIG__').at(-1).detail)),
+      { enabled: false, quietConsole: true }
+    );
+  });
+
+  await t.test('cross-origin subframe whitelist ignores lookalike and non-HTTP(S) ancestorOrigins', async () => {
+    const sandbox = createSandbox(null, {
+      location: {
+        hostname: 'widget.example.net',
+        href: 'https://widget.example.net/frame',
+        ancestorOrigins: {
+          0: 'chrome-extension://twitch.tv',
+          1: 'https://evil-twitch.tv',
+          length: 2
+        }
+      },
+      storage: {
+        config: { enabled: true, cosmetic: true, suppressWarnings: true, quietConsole: true },
+        whitelist: ['twitch.tv'],
+        HIDE_SELECTORS: ['.builtin-ad'],
+        WARNING_SELECTORS: [],
+        subscriptionCosmeticRules: [],
+        localCosmeticRules: []
+      }
+    });
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.match(
+      sandbox.document.adoptedStyleSheets.map(sheet => sheet.content).join('\n'),
+      /\.builtin-ad/
+    );
+    assert.strictEqual(sandbox.__getObserverState().activeObservers, 1);
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(sandbox.__dispatchedEvents.filter(e => e?.type === '__CHROMA_QUIET_CONSOLE_CONFIG__').at(-1).detail)),
+      { enabled: true, quietConsole: true }
+    );
+  });
 });
