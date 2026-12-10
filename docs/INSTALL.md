@@ -56,7 +56,7 @@ Open the Chroma popup and click the **Open Settings** gear beside Protection Eve
 
 The master switch shows whether protection is on or off. Wait for a pending save to finish before making another change; a failed save displays an error. Enable both master protection and **YouTube ad acceleration** to choose an acceleration speed.
 
-Under **Appearance**, **Reduce motion** turns off animated borders, moving backgrounds, and smooth scrolling. The preference persists locally, and the system's reduced-motion preference is respected even when the toggle is off. This UI preference is separate from protection and is not included in settings backups.
+Under **Appearance**, **Reduce motion** turns off animated borders, moving backgrounds, and smooth scrolling, while **Animated border glow** independently turns the cycling Chroma neon panel border on or off (automatically paused when **Reduce motion** is on). Both UI preferences persist locally, respect the system's reduced-motion preference, and are separate from protection and settings backups.
 
 Use Tab to move between controls and navigation links. Focus indicators show the selected control, and the request log can be expanded with Enter or Space.
 
@@ -90,6 +90,7 @@ Locations below are within **Settings** unless marked **Popup**. The stored keys
 | Geolocation protection (`geolocationProtection`) | Protection -> Privacy | Requests blocking through Chrome's location setting. Health reports a sampled effective result. | Off |
 | Quiet console (`quietConsole`) | Protection -> Advanced | Reduces handled warnings and known ad/tracker request noise while master protection is on. Existing page helpers may require a reload after disabling. | Off |
 | Reduce motion | Protection -> Appearance | Reduces UI animation; also honors the system preference. Separate from protection and settings backups. | Off |
+| Animated border glow | Protection -> Appearance | Cycles the Chroma neon border glow around popup and settings panels (paused when Reduce motion is on). Separate from protection and settings backups. | Off |
 | Whitelist this site (`whitelist`) | Popup -> This Site | Saves a site exception; see [scope and reload behavior](EVERYDAY_USE.md#pause-or-restore-protection-for-one-site). | Empty list |
 | Disable FPR on this site (`fprWhitelist`) | Popup -> This Site, when FPR and master protection are on | Exempts a site only from fingerprint randomization. | Empty list |
 | Saved selectors (`localCosmeticRules`) | Zapper | Enables, pauses, or deletes saved Element Zapper rules. | Empty list |
@@ -103,11 +104,11 @@ Defaults describe a fresh install. An older configuration with no saved Spotify 
 
 ## Settings Backup And Import
 
-Open **Settings -> Backup -> Backup and restore** to export or import a settings file. The section displays export, import, and validation feedback. The local Reduce motion preference is not included in this backup.
+Open **Settings -> Backup -> Backup and restore** to export or import a settings file. The section displays export, import, and validation feedback. Local appearance preferences (Reduce motion and Animated border glow) are not included in this backup.
 
 Click **Export settings** to save a versioned `chroma-settings` JSON backup. To restore it, click **Import settings** and select that file. The backup contains validated configuration, both site and FPR-only whitelists, proxy definitions without credentials, custom-subscription definitions without cached list data, and Advanced User Scriptlet URLs/rules without cached executable code.
 
-This is a settings backup, not a complete copy of extension storage. It omits saved Zapper rules, statistics, the request log, bundled-list enable/disable preferences, and Reduce motion. Statistics have a [separate export](STATISTICS.md#retention-reset-and-export); there is no statistics import. Keep a separate record of any Zapper selectors or bundled-list choices you need when moving to a fresh installation.
+This is a settings backup, not a complete copy of extension storage. It omits saved Zapper rules, statistics, the request log, bundled-list enable/disable preferences, and local appearance preferences (Reduce motion and Animated border glow). Statistics have a [separate export](STATISTICS.md#retention-reset-and-export); there is no statistics import. Keep a separate record of any Zapper selectors or bundled-list choices you need when moving to a fresh installation.
 
 Chroma validates the backup before applying it. Invalid or unsupported backups leave your settings unchanged. If applying a valid backup fails, Chroma attempts to restore your previous settings and reports any incomplete restoration.
 

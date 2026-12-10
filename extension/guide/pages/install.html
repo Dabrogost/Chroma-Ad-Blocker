@@ -66,7 +66,7 @@
 <h2 id="settings-navigation-and-controls" tabindex="-1">Settings Navigation And Controls</h2>
 <p>Open the Chroma popup and click the <strong>Open Settings</strong> gear beside Protection Events. Settings navigation links jump to <strong>Protection</strong>, <strong>Filter lists</strong>, <strong>Proxy</strong>, <strong>Health</strong>, <strong>Statistics</strong>, <strong>Updates</strong>, <strong>Scriptlets</strong>, <strong>Zapper</strong>, <strong>Request log</strong>, and <strong>Backup</strong>. Within Protection, controls are grouped under <strong>Ad blocking</strong>, <strong>YouTube</strong>, <strong>Spotify</strong>, <strong>Privacy</strong>, <strong>Advanced</strong>, and <strong>Appearance</strong>.</p>
 <p>The master switch shows whether protection is on or off. Wait for a pending save to finish before making another change; a failed save displays an error. Enable both master protection and <strong>YouTube ad acceleration</strong> to choose an acceleration speed.</p>
-<p>Under <strong>Appearance</strong>, <strong>Reduce motion</strong> turns off animated borders, moving backgrounds, and smooth scrolling. The preference persists locally, and the system's reduced-motion preference is respected even when the toggle is off. This UI preference is separate from protection and is not included in settings backups.</p>
+<p>Under <strong>Appearance</strong>, <strong>Reduce motion</strong> turns off animated borders, moving backgrounds, and smooth scrolling, while <strong>Animated border glow</strong> independently turns the cycling Chroma neon panel border on or off (automatically paused when <strong>Reduce motion</strong> is on). Both UI preferences persist locally, respect the system's reduced-motion preference, and are separate from protection and settings backups.</p>
 <p>Use Tab to move between controls and navigation links. Focus indicators show the selected control, and the request log can be expanded with Enter or Space.</p>
 <p>For popup controls and site exceptions, see <a href="everyday-use.html#pause-or-restore-protection-for-one-site">Everyday Use</a>. Settings backup instructions are <a href="#settings-backup-and-import">below</a>.</p>
 <h2 id="configuration" tabindex="-1">Configuration</h2>
@@ -191,6 +191,12 @@
 <td>Off</td>
 </tr>
 <tr>
+<td>Animated border glow</td>
+<td>Protection -&gt; Appearance</td>
+<td>Cycles the Chroma neon border glow around popup and settings panels (paused when Reduce motion is on). Separate from protection and settings backups.</td>
+<td>Off</td>
+</tr>
+<tr>
 <td>Whitelist this site (<code>whitelist</code>)</td>
 <td>Popup -&gt; This Site</td>
 <td>Saves a site exception; see <a href="everyday-use.html#pause-or-restore-protection-for-one-site">scope and reload behavior</a>.</td>
@@ -231,9 +237,9 @@
 <p>Master off pauses active protection but does not rewrite the requested values in this table. Re-enable, startup, and worker recovery reconcile the latest stored requests back into DNR, <code>userScripts</code>, proxy, WebRTC, browser-privacy, and geolocation runtime state.</p>
 <p>Defaults describe a fresh install. An older configuration with no saved Spotify preference keeps Spotify protection off until enabled. See <a href="youtube.html">YouTube</a>, <a href="spotify.html">Spotify</a>, and the <a href="media-proxy-router.html">Media Proxy Router</a> for feature-specific limits.</p>
 <h2 id="settings-backup-and-import" tabindex="-1">Settings Backup And Import</h2>
-<p>Open <strong>Settings -&gt; Backup -&gt; Backup and restore</strong> to export or import a settings file. The section displays export, import, and validation feedback. The local Reduce motion preference is not included in this backup.</p>
+<p>Open <strong>Settings -&gt; Backup -&gt; Backup and restore</strong> to export or import a settings file. The section displays export, import, and validation feedback. Local appearance preferences (Reduce motion and Animated border glow) are not included in this backup.</p>
 <p>Click <strong>Export settings</strong> to save a versioned <code>chroma-settings</code> JSON backup. To restore it, click <strong>Import settings</strong> and select that file. The backup contains validated configuration, both site and FPR-only whitelists, proxy definitions without credentials, custom-subscription definitions without cached list data, and Advanced User Scriptlet URLs/rules without cached executable code.</p>
-<p>This is a settings backup, not a complete copy of extension storage. It omits saved Zapper rules, statistics, the request log, bundled-list enable/disable preferences, and Reduce motion. Statistics have a <a href="statistics.html#retention-reset-and-export">separate export</a>; there is no statistics import. Keep a separate record of any Zapper selectors or bundled-list choices you need when moving to a fresh installation.</p>
+<p>This is a settings backup, not a complete copy of extension storage. It omits saved Zapper rules, statistics, the request log, bundled-list enable/disable preferences, and local appearance preferences (Reduce motion and Animated border glow). Statistics have a <a href="statistics.html#retention-reset-and-export">separate export</a>; there is no statistics import. Keep a separate record of any Zapper selectors or bundled-list choices you need when moving to a fresh installation.</p>
 <p>Chroma validates the backup before applying it. Invalid or unsupported backups leave your settings unchanged. If applying a valid backup fails, Chroma attempts to restore your previous settings and reports any incomplete restoration.</p>
 <p>After importing, re-enter required HTTP/HTTPS proxy credentials in <strong>Settings -&gt; Proxy</strong> and test the affected proxies. Refresh imported custom filter lists and Advanced User Scriptlet resources because the backup omits their cached content, then reload affected tabs. Recheck bundled-list choices when restoring to a fresh installation. See <a href="filter-lists.html#manage-filter-lists">Filter List Subscriptions</a>, <a href="advanced-user-scriptlets.html#backup-behavior">Advanced User Scriptlets</a>, and the <a href="media-proxy-router.html">proxy setup flow</a>.</p>
 <h2 id="troubleshooting-quick-reference" tabindex="-1">Troubleshooting Quick Reference</h2>
