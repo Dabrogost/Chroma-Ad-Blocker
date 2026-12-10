@@ -5,6 +5,9 @@
  *
  * Temporarily dormant: the implementation and tests are retained for future
  * rehabilitation, but this file is intentionally not registered in manifest.json.
+ * If Prime Video support is ever re-enabled, it is planned to have its own
+ * dedicated menu section and configuration rather than sharing YouTube's
+ * config schema, so this file does not need to stay aligned with yt_handler.js.
  */
 
 (function() {
@@ -21,9 +24,6 @@
   });
 
   // Whitelist of allowed config keys for secure updates.
-  // Mirror of yt_handler.js — the enabled / acceleration / accelerationSpeed /
-  // checkIntervalMs validators are intentionally identical across both handlers;
-  // keep structurally aligned when changing shared keys.
   const VALID_CONFIG_KEYS = ['enabled', 'acceleration', 'accelerationSpeed', 'checkIntervalMs'];
 
   const CONFIG_VALIDATORS = Object.freeze({

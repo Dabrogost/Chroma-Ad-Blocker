@@ -36,9 +36,6 @@
   });
 
   // Whitelist of allowed config keys for secure updates.
-  // Mirror of prm_handler.js — the enabled / acceleration / accelerationSpeed /
-  // checkIntervalMs validators are intentionally identical across both handlers;
-  // keep structurally aligned when changing shared keys.
   const VALID_CONFIG_KEYS = ['enabled', 'stripping', 'acceleration', 'accelerationSpeed', 'checkIntervalMs'];
 
   const CONFIG_VALIDATORS = Object.freeze({
