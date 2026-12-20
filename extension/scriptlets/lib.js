@@ -2505,6 +2505,198 @@ export function googleIma() {
 
 
 /**
+ * Unwraps GumGum SSAI HLS segment URLs (`ssai.gumgum.com/...?gg.content=...`)
+ * back to their underlying content segment URLs and removes only the wrapper
+ * `#EXT-X-DISCONTINUITY` and `#EXT-X-KEY:METHOD=NONE` lines bordering those
+ * unwrapped blocks. Leaves unrelated discontinuities and real keys untouched.
+ */
+export function gumgumHlsUnwrap() {
+  const PLAYLIST_URL_RE = /\/api\/cine-media\/playlist\b|\.m3u8(?:\?|$)/i;
+  const GUMGUM_HOST_RE = /^(?:[a-z0-9-]+\.)*gumgum\.com$/i;
+  const KEY_NONE_RE = /^#EXT-X-KEY:METHOD=NONE\b/i;
+
+  const isPlaylistUrl = (url) => PLAYLIST_URL_RE.test(String(url || ''));
+
+  const isSkippableTagBeforeUri = (trimmed) =>
+    trimmed === '' ||
+    trimmed.startsWith('#EXTINF:') ||
+    KEY_NONE_RE.test(trimmed) ||
+    trimmed.startsWith('#EXT-X-BYTERANGE:') ||
+    trimmed.startsWith('#EXT-X-PROGRAM-DATE-TIME:');
+
+  const extractContentUrl = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+      if (!GUMGUM_HOST_RE.test(parsed.hostname)) return null;
+      const target = parsed.searchParams.get('gg.content');
+      if (!target || /[\r\n]/.test(target)) return null;
+      const targetUrl = new URL(target);
+      if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') return null;
+      if (GUMGUM_HOST_RE.test(targetUrl.hostname)) return null;
+      return targetUrl.toString();
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const unwrapPlaylist = (text) => {
+    if (
+      typeof text !== 'string' ||
+      !text.includes('#EXTM3U') ||
+      !text.includes('gumgum.com/') ||
+      !text.includes('gg.content=')
+    ) {
+      return text;
+    }
+
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const rawLines = text.split(/\r?\n/);
+    const hasRealKey = rawLines.some(
+      (line) => line.trim().startsWith('#EXT-X-KEY:') && !KEY_NONE_RE.test(line.trim())
+    );
+
+    const unwrappedLines = new Array(rawLines.length);
+    const wasUnwrapped = new Array(rawLines.length).fill(false);
+    let unwrappedCount = 0;
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const replacement = extractContentUrl(rawLines[i]);
+      if (replacement) {
+        unwrappedLines[i] = replacement;
+        wasUnwrapped[i] = true;
+        unwrappedCount++;
+      } else {
+        unwrappedLines[i] = rawLines[i];
+      }
+    }
+
+    if (unwrappedCount === 0) return text;
+
+    const nextUriUnwrapped = (startIdx) => {
+      for (let j = startIdx + 1; j < rawLines.length; j++) {
+        const trimmed = rawLines[j].trim();
+        if (isSkippableTagBeforeUri(trimmed)) continue;
+        if (trimmed.startsWith('#')) return false;
+        return wasUnwrapped[j];
+      }
+      return false;
+    };
+
+    const prevUriUnwrapped = (startIdx) => {
+      for (let j = startIdx - 1; j >= 0; j--) {
+        const trimmed = rawLines[j].trim();
+        if (trimmed === '') continue;
+        if (trimmed.startsWith('#')) return false;
+        return wasUnwrapped[j];
+      }
+      return false;
+    };
+
+    const out = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const trimmed = rawLines[i].trim();
+      if (trimmed === '#EXT-X-DISCONTINUITY' && (nextUriUnwrapped(i) || prevUriUnwrapped(i))) {
+        continue;
+      }
+      if (!hasRealKey && KEY_NONE_RE.test(trimmed) && nextUriUnwrapped(i)) {
+        continue;
+      }
+      out.push(unwrappedLines[i]);
+    }
+    return out.join(eol);
+  };
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input) {
+      const url = typeof input === 'string'
+        ? input
+        : (input && typeof input.url === 'string'
+            ? input.url
+            : (input && typeof input.href === 'string' ? input.href : ''));
+      const promise = origFetch.apply(this, arguments);
+      if (!isPlaylistUrl(url)) return promise;
+      return promise.then((resp) => {
+        try {
+          const clone = resp.clone();
+          return clone.text().then((text) => {
+            const nextText = unwrapPlaylist(text);
+            if (nextText === text) return resp;
+            const next = new Response(nextText, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: resp.headers
+            });
+            if (resp.url) {
+              try { Object.defineProperty(next, 'url', { value: resp.url, configurable: true }); } catch (_) {}
+            }
+            return next;
+          }).catch(() => resp);
+        } catch (e) { return resp; }
+      });
+    };
+    try { Object.defineProperty(window.fetch, 'name', { value: origFetch.name || 'fetch', configurable: true }); } catch (e) {}
+    window.fetch.toString = () => origFetch.toString();
+  }
+
+  const OrigXHR = window.XMLHttpRequest;
+  if (typeof OrigXHR === 'function') {
+    function PatchedXHR() {
+      const xhr = new OrigXHR();
+      let watchedUrl = '';
+      let responseOverridden = false;
+      const nativeOpen = xhr.open;
+      const origOpen = nativeOpen.bind(xhr);
+      xhr.open = function(method, url) {
+        if (responseOverridden) {
+          delete xhr.responseText;
+          delete xhr.response;
+          responseOverridden = false;
+        }
+        watchedUrl = String(url || '');
+        return origOpen.apply(xhr, arguments);
+      };
+      try { Object.defineProperty(xhr.open, 'name', { value: nativeOpen.name || 'open', configurable: true }); } catch (e) {}
+      xhr.open.toString = () => nativeOpen.toString();
+      xhr.addEventListener('readystatechange', function() {
+        if (xhr.readyState !== 4 || !isPlaylistUrl(watchedUrl)) return;
+        if (xhr.responseType && xhr.responseType !== 'text') return;
+        try {
+          const text = xhr.responseText;
+          const nextText = unwrapPlaylist(text);
+          if (nextText === text) return;
+          responseOverridden = true;
+          Object.defineProperty(xhr, 'responseText', { value: nextText, configurable: true });
+          Object.defineProperty(xhr, 'response',     { value: nextText, configurable: true });
+        } catch (e) {}
+      });
+      return xhr;
+    }
+    PatchedXHR.prototype = OrigXHR.prototype;
+    try { Object.setPrototypeOf(PatchedXHR, OrigXHR); } catch (e) {}
+    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
+      if (key in OrigXHR) {
+        try {
+          Object.defineProperty(PatchedXHR, key, {
+            value: OrigXHR[key],
+            writable: false,
+            enumerable: true,
+            configurable: true
+          });
+        } catch (e) {}
+      }
+    }
+    try { Object.defineProperty(PatchedXHR, 'name', { value: OrigXHR.name || 'XMLHttpRequest', configurable: true }); } catch (e) {}
+    PatchedXHR.toString = () => OrigXHR.toString();
+    Object.defineProperty(window, 'XMLHttpRequest', { value: PatchedXHR, writable: true, configurable: true });
+  }
+}
+
+
+/**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
  * wasn't already at the desired value. Used to push consent walls into
  * their dismissed state on first visit.
@@ -2915,6 +3107,7 @@ export const SCRIPTLET_MAP = new Map([
   ['pluto-vod-session',       plutoVodSession],
   ['sling-vod-ssai',          slingVodSsai],
   ['google-ima',              googleIma],
+  ['gumgum-hls-unwrap',       gumgumHlsUnwrap],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

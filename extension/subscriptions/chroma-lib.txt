@@ -108,11 +108,13 @@ athome.fandango.com,vudu.com##+js(json-prune, advertContent.[].midRollSpotSecond
 ! responses while leaving Live TV and DVR streams untouched.
 sling.com##+js(sling-vod-ssai)
 
-! Midnight Pulp: prune CSAI ad cuepoints, ad tag URLs, and bumper pre-rolls
-! from decrypted playback metadata (parsed via JSON.parse) so the player skips
-! videojs-ima / videojs-contrib-ads (which hangs when ima3.js is blocked) and
-! plays the HLS stream directly.
-midnightpulp.com##+js(json-prune, cuepoints pre_roll_url mid_roll_url bumper_url)
+! Cineverse / Matchpoint family (Midnight Pulp, Cineverse, AsianCrush,
+! RetroCrush, Dove Channel, Fandor, Screambox): prune CSAI ad cuepoints,
+! ad tag URLs, and bumper pre-rolls from decrypted playback metadata
+! (parsed via JSON.parse) so videojs-ima / videojs-contrib-ads is skipped,
+! and unwrap GumGum SSAI HLS segment URLs back to original content.
+midnightpulp.com,cineverse.com,asiancrush.com,retrocrush.tv,dovechannel.com,fandor.com,screambox.com##+js(json-prune, cuepoints pre_roll_url mid_roll_url bumper_url)
+midnightpulp.com,cineverse.com,asiancrush.com,retrocrush.tv,dovechannel.com,fandor.com,screambox.com##+js(gumgum-hls-unwrap)
 
 ! Filmzie: allow first-party DetectAdblock /js/ads.js probe, stub Google IMA
 ! so videojs-ima exits preroll cleanly when ima3.js is blocked, block the
@@ -122,3 +124,13 @@ midnightpulp.com##+js(json-prune, cuepoints pre_roll_url mid_roll_url bumper_url
 ||filmzie.com/api/v1/video/stream/*/ad/vmap$xhr,domain=filmzie.com
 filmzie.com##[id^="div-gpt-"]
 filmzie.com##+js(google-ima)
+
+! JustWatch TV: prune first-party Sponsored Recommendation pre-roll (sendSraBid),
+! native video/banner ad cards (getAd), player IMA vastTag/availableAdBreaks,
+! SR mid-roll overlays (adBreaks), and HLS SSAI-stitched manifestUrlSignedVariants
+! (falling back natively to clean manifestContent + Cloud-CDN-Cookie). Block
+! sr-assets2.justwatch.com ad creatives and hide MrrBanner / empty ad-unit slots.
+justwatch.com##+js(json-prune, data.sendSraBid.ad data.getAd.ads data.getPlayInformation.vastTag data.getPlayInformation.availableAdBreaks data.getPlayInformation.adBreaks data.getPlayInformation.streams.[].manifestUrlSignedVariants)
+||sr-assets2.justwatch.com^$domain=justwatch.com
+justwatch.com##.layout-container:has(> .mrr-banner-link)
+justwatch.com##.ad-unit

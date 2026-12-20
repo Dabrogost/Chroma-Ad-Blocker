@@ -623,7 +623,7 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
-  await t.test('Midnight Pulp rule prunes CSAI ad cuepoints, ad tag URLs, and bumpers while preserving playback metadata', () => {
+  await t.test('Cineverse / Matchpoint family rules prune CSAI ad fields and unwrap GumGum SSAI HLS segments', () => {
     const playDetails = {
       title: 'Jekyll',
       type: 'vod',
@@ -646,16 +646,91 @@ test('bundled anti-detection rules', async (t) => {
       bif_url: 'https://cdn.matchpoint.tv/bifs/SD.bif',
       details: { item_id: '1000000047253', title: 'Jekyll' }
     };
+    const seg35 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000035.ts';
+    const seg36 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts';
+    const seg37 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000037.ts';
+    const wrappedPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:4',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000033.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000034.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(seg35)}`,
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/1/segment/video/1?gg.content=${encodeURIComponent(seg36)}`,
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/2/segment/video/1?gg.content=${encodeURIComponent(seg37)}`,
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000038.ts'
+    ].join('\n');
+    const expectedPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:4',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000033.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000034.ts',
+      '#EXTINF:10.01,',
+      seg35,
+      '#EXTINF:10.01,',
+      seg36,
+      '#EXTINF:10.01,',
+      seg37,
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000038.ts'
+    ].join('\n');
 
-    for (const host of ['www.midnightpulp.com', 'midnightpulp.com', 'notmidnightpulp.com', 'www.midnightpulp.com.example']) {
-      const shouldPrune = host === 'www.midnightpulp.com' || host === 'midnightpulp.com';
-      const { sandbox } = page(host);
+    class MockXHR {
+      constructor() { this.readyState = 0; this.responseType = ''; this._ls = []; }
+      open(method, url) { this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {
+        this.readyState = 4;
+        this.responseText = wrappedPlaylist;
+        this.response = wrappedPlaylist;
+        for (const fn of this._ls) fn();
+      }
+    }
+
+    const matchingHosts = [
+      'www.midnightpulp.com',
+      'midnightpulp.com',
+      'streaming.cineverse.com',
+      'www.cineverse.com',
+      'www.asiancrush.com',
+      'asiancrush.com',
+      'www.retrocrush.tv',
+      'retrocrush.tv',
+      'www.dovechannel.com',
+      'www.fandor.com',
+      'www.screambox.com'
+    ];
+    for (const host of [...matchingHosts, 'notcineverse.com', 'notretrocrush.tv', 'streaming.cineverse.com.example']) {
+      const shouldPatch = matchingHosts.includes(host);
+      const { sandbox } = page(host, { URL, XMLHttpRequest: MockXHR });
       sandbox.input = JSON.stringify(playDetails);
       assert.deepStrictEqual(
         plain(vm.runInContext('JSON.parse(input)', sandbox)),
-        shouldPrune ? expectedPruned : playDetails,
+        shouldPatch ? expectedPruned : playDetails,
         host
       );
+      const xhrOut = vm.runInContext(`(() => {
+        const x = new XMLHttpRequest();
+        x.open('GET', '/api/cine-media/playlist?f=https%3A%2F%2Fssai.gumgum.com%2Fgs%2Fstream%2Fmedia%2Fcineverse%2F9040499%2Fabc');
+        x.send();
+        return { text: x.responseText, resp: x.response };
+      })()`, sandbox);
+      assert.strictEqual(xhrOut.text, shouldPatch ? expectedPlaylist : wrappedPlaylist, `${host} xhr text`);
+      assert.strictEqual(xhrOut.resp, shouldPatch ? expectedPlaylist : wrappedPlaylist, `${host} xhr resp`);
     }
   });
 
@@ -716,6 +791,118 @@ test('bundled anti-detection rules', async (t) => {
         loader.requestAds(new ima.AdsRequest(), {});
       })`, sandbox);
       assert.deepStrictEqual(plain(result), { cuePoints: [], errors: [1009, 1009] }, host);
+    }
+  });
+
+  await t.test('JustWatch rules prune SRA/player ad metadata, block sr-assets2, and hide MrrBanner/ad-unit slots', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const blockSrAssets = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||sr-assets2.justwatch.com^');
+    assert.ok(blockSrAssets, 'must block sr-assets2.justwatch.com');
+    assert.strictEqual(blockSrAssets.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockSrAssets.condition?.initiatorDomains), ['justwatch.com']);
+
+    const mrrCosmetic = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '.layout-container:has(> .mrr-banner-link)' && rule.domains?.includes('justwatch.com') && !rule.isException
+    );
+    assert.ok(mrrCosmetic, 'must hide MrrBanner containers on justwatch.com');
+
+    const adUnitCosmetic = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '.ad-unit' && rule.domains?.includes('justwatch.com') && !rule.isException
+    );
+    assert.ok(adUnitCosmetic, 'must hide .ad-unit wrappers on justwatch.com');
+
+    const sraPayload = {
+      data: {
+        sendSraBid: {
+          __typename: 'SendSraBidPayload',
+          ad: { bidId: 'b1', holdoutGroup: false, campaign: { name: 'CAMP' } }
+        }
+      }
+    };
+    const expectedSraPruned = {
+      data: { sendSraBid: { __typename: 'SendSraBidPayload' } }
+    };
+
+    const getAdPayload = {
+      data: {
+        getAd: {
+          bidID: 'b2',
+          ads: [{ bidId: 'b2', campaign: { name: 'CAMP' } }]
+        }
+      }
+    };
+    const expectedGetAdPruned = {
+      data: { getAd: { bidID: 'b2' } }
+    };
+
+    const playInfoPayload = {
+      data: {
+        getPlayInformation: {
+          playbackId: 'pb1',
+          vastTag: 'https://pubads.g.doubleclick.net/gampad/ads?iu=/123',
+          availableAdBreaks: [900],
+          adBreaks: [{ breakIndex: 1, start: 900.9, duration: 15, placement: 'jwtv_midroll' }],
+          streams: [{
+            manifestContent: '#EXTM3U\n#EXT-X-VERSION:3',
+            manifestUrlDash: 'https://apis.justwatch.com/jwtv/manifest/dash.mpd',
+            manifestUrlSignedVariants: 'https://apis.justwatch.com/jwtv/manifest/hls.m3u8',
+            secureStreamPaths: [{ Path: 'https://video.justwatch.com/p', SignedCookie: 'c=1' }],
+            drmConfigs: [{ drmType: 'widevine', laURL: 'https://apis.justwatch.com/drm/license' }]
+          }],
+          offer: { id: 'o1' }
+        }
+      }
+    };
+    const expectedPlayInfoPruned = {
+      data: {
+        getPlayInformation: {
+          playbackId: 'pb1',
+          streams: [{
+            manifestContent: '#EXTM3U\n#EXT-X-VERSION:3',
+            manifestUrlDash: 'https://apis.justwatch.com/jwtv/manifest/dash.mpd',
+            secureStreamPaths: [{ Path: 'https://video.justwatch.com/p', SignedCookie: 'c=1' }],
+            drmConfigs: [{ drmType: 'widevine', laURL: 'https://apis.justwatch.com/drm/license' }]
+          }],
+          offer: { id: 'o1' }
+        }
+      }
+    };
+
+    const organicPayload = {
+      data: { urlV2: { id: 'd1', node: { id: 'tm85393', offers: [{ id: 'o1' }] } } }
+    };
+
+    for (const host of ['justwatch.com', 'www.justwatch.com', 'notjustwatch.com', 'justwatch.com.example']) {
+      const shouldPrune = host === 'justwatch.com' || host === 'www.justwatch.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      for (const [label, before, after] of [
+        ['sendSraBid', sraPayload, expectedSraPruned],
+        ['getAd', getAdPayload, expectedGetAdPruned],
+        ['getPlayInformation', playInfoPayload, expectedPlayInfoPruned],
+        ['urlV2', organicPayload, organicPayload]
+      ]) {
+        sandbox.input = JSON.stringify(before);
+        assert.deepStrictEqual(
+          plain(vm.runInContext('JSON.parse(input)', sandbox)),
+          shouldPrune ? after : before,
+          `${host} JSON.parse ${label}`
+        );
+
+        sandbox.rawPayload = before;
+        const viaResponse = await vm.runInContext('new Response(rawPayload).json()', sandbox);
+        assert.deepStrictEqual(
+          plain(viaResponse),
+          shouldPrune ? after : before,
+          `${host} Response.json ${label}`
+        );
+      }
     }
   });
 
@@ -2032,6 +2219,132 @@ test('scriptlet native wrapper camouflage', async (t) => {
       loader.requestAds(new ima.AdsRequest(), {});
     })`, sandbox);
     assert.strictEqual(fallbackCode, 1009);
+  });
+
+  await t.test('gumgum-hls-unwrap unwraps GumGum fetch/XHR playlists, preserves metadata, real keys, and non-matching URLs', async () => {
+    const segUrl = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000035.ts';
+    const wrapped = [
+      '#EXTM3U',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/1/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(segUrl)}`,
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts'
+    ].join('\n');
+    const expected = [
+      '#EXTM3U',
+      '#EXTINF:10.01,',
+      segUrl,
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts'
+    ].join('\n');
+    const encryptedWrapped = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="https://example.com/key"',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/1/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(segUrl)}`,
+      '#EXT-X-DISCONTINUITY'
+    ].join('\n');
+    const unsafeWrapped = [
+      '#EXTM3U',
+      '#EXTINF:10.01,',
+      'https://ssai.gumgum.com/gs/segment/ad3/id/1?gg.content=javascript%3Aalert(1)',
+      '#EXTINF:10.01,',
+      'https://ssai.gumgum.com/gs/segment/ad3/id/2?gg.content=https%3A%2F%2Fssai.gumgum.com%2Floop'
+    ].join('\n');
+
+    class MockResponse {
+      constructor(body, init = {}) {
+        this._body = body;
+        this.status = init.status || 200;
+        this.statusText = init.statusText || 'OK';
+        this.headers = init.headers || {};
+        this.url = init.url || '';
+      }
+      clone() { return new MockResponse(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+      text() { return Promise.resolve(this._body); }
+    }
+    class MockXHR {
+      constructor() { this.readyState = 0; this.responseType = ''; this._ls = []; }
+      open(method, url) { this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send(body) {
+        this.readyState = 4;
+        this.responseText = body;
+        this.response = body;
+        for (const fn of this._ls) fn();
+      }
+    }
+    MockXHR.DONE = 4;
+    const origFetch = function fetch(url) {
+      if (url.includes('encrypted')) return Promise.resolve(new MockResponse(encryptedWrapped, { url }));
+      if (url.includes('unsafe')) return Promise.resolve(new MockResponse(unsafeWrapped, { url }));
+      return Promise.resolve(new MockResponse(wrapped, { url }));
+    };
+    const origFetchToString = origFetch.toString();
+    const origXhrToString = MockXHR.toString();
+
+    const sandbox = runScriptlet('gumgumHlsUnwrap', [], {
+      URL,
+      Response: MockResponse,
+      fetch: origFetch,
+      XMLHttpRequest: MockXHR
+    });
+    assert.strictEqual(vm.runInContext('window.fetch.name', sandbox), 'fetch');
+    assert.strictEqual(vm.runInContext('window.fetch.toString()', sandbox), origFetchToString);
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.name', sandbox), 'MockXHR');
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.toString()', sandbox), origXhrToString);
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.DONE', sandbox), 4);
+
+    // fetch unwraps matching playlist and preserves resp.url
+    const fetchOut = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/api/cine-media/playlist?f=1").then(async r => ({ text: await r.text(), url: r.url }))',
+      sandbox
+    );
+    assert.strictEqual(fetchOut.text, expected);
+    assert.strictEqual(fetchOut.url, 'https://streaming.cineverse.com/api/cine-media/playlist?f=1');
+
+    // non-playlist fetch stays untouched
+    const nonPlaylist = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/api/other").then(r => r.text())',
+      sandbox
+    );
+    assert.strictEqual(nonPlaylist, wrapped);
+
+    // real AES-128 key keeps #EXT-X-KEY:METHOD=NONE intact while still unwrapping URI
+    const encOut = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/encrypted.m3u8").then(r => r.text())',
+      sandbox
+    );
+    assert.ok(encOut.includes('#EXT-X-KEY:METHOD=NONE'));
+    assert.ok(encOut.includes(segUrl));
+    assert.ok(!encOut.includes('ssai.gumgum.com'));
+
+    // unsafe/looping gg.content targets are ignored cleanly
+    const unsafeOut = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/unsafe.m3u8").then(r => r.text())',
+      sandbox
+    );
+    assert.strictEqual(unsafeOut, unsafeWrapped);
+
+    // XHR reuse across open() clears prior response overrides
+    sandbox.wrappedBody = wrapped;
+    sandbox.plainBody = '#EXTM3U\n#EXTINF:10,\nhttps://cdn.example/a.ts';
+    const reused = plain(vm.runInContext(`(() => {
+      const x = new XMLHttpRequest();
+      x.open('GET', '/api/cine-media/playlist?f=gumgum');
+      x.send(wrappedBody);
+      const first = x.responseText;
+      x.open('GET', '/api/other');
+      x.send(plainBody);
+      return { first, second: x.responseText };
+    })()`, sandbox));
+    assert.strictEqual(reused.first, expected);
+    assert.strictEqual(reused.second, '#EXTM3U\n#EXTINF:10,\nhttps://cdn.example/a.ts');
   });
 
   await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {

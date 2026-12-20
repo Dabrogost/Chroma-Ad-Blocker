@@ -484,7 +484,7 @@ async function slingFixture(browser, hostname) {
   }
 }
 
-async function midnightPulpFixture(browser, hostname) {
+async function cineverseFamilyFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
   const playDetails = {
@@ -500,31 +500,57 @@ async function midnightPulpFixture(browser, hostname) {
     bumper_url: [{ url: 'https://cdn.matchpoint.tv/bumper.m3u8' }],
     details: { item_id: '1000000047253', title: 'Jekyll' }
   };
+  const seg35 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000035.ts';
+  const wrappedPlaylist = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:4',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXTINF:10.01,',
+    'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000034.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-KEY:METHOD=NONE',
+    '#EXTINF:10.01,',
+    `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(seg35)}`,
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:10.01,',
+    'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts'
+  ].join('\n');
   const html = `<!doctype html><html><head><script>
     const parsed = JSON.parse(${JSON.stringify(JSON.stringify(playDetails))});
-    window.__midnightPulpResult = {
-      title: parsed.title,
-      url: parsed.url,
-      duration: parsed.duration,
-      hasCuepoints: Object.prototype.hasOwnProperty.call(parsed, 'cuepoints'),
-      hasPreRoll: Object.prototype.hasOwnProperty.call(parsed, 'pre_roll_url'),
-      hasMidRoll: Object.prototype.hasOwnProperty.call(parsed, 'mid_roll_url'),
-      hasBumper: Object.prototype.hasOwnProperty.call(parsed, 'bumper_url')
-    };
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/api/cine-media/playlist?f=gumgum');
+    xhr.addEventListener('load', () => {
+      const text = xhr.responseText || '';
+      const lines = text.split(/\\r?\\n/);
+      window.__cineverseResult = {
+        title: parsed.title,
+        url: parsed.url,
+        duration: parsed.duration,
+        hasCuepoints: Object.prototype.hasOwnProperty.call(parsed, 'cuepoints'),
+        hasPreRoll: Object.prototype.hasOwnProperty.call(parsed, 'pre_roll_url'),
+        hasMidRoll: Object.prototype.hasOwnProperty.call(parsed, 'mid_roll_url'),
+        hasBumper: Object.prototype.hasOwnProperty.call(parsed, 'bumper_url'),
+        unwrappedSegment35: lines.some(l => l.trim() === ${JSON.stringify(seg35)}),
+        hasGumgumUrl: text.includes('ssai.gumgum.com'),
+        discontinuityCount: lines.filter(l => l.trim() === '#EXT-X-DISCONTINUITY').length
+      };
+    });
+    xhr.send();
   </script></head><body></body></html>`;
   const removeListener = cdp.on('Fetch.requestPaused', event => {
+    const isDocument = event.resourceType === 'Document';
     cdp.send('Fetch.fulfillRequest', {
       requestId: event.requestId,
       responseCode: 200,
-      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
-      body: Buffer.from(html).toString('base64')
+      responseHeaders: [{ name: 'content-type', value: isDocument ? 'text/html' : 'application/vnd.apple.mpegurl' }],
+      body: Buffer.from(isDocument ? html : wrappedPlaylist).toString('base64')
     }, page.sessionId).catch(() => {});
   }, page.sessionId);
   try {
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
-    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-midnightpulp-fixture` }, page.sessionId);
-    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__midnightPulpResult'), 'midnight pulp fixture result');
-    return await evaluate(cdp, page.sessionId, 'window.__midnightPulpResult');
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-cineverse-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__cineverseResult'), 'cineverse family fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__cineverseResult');
   } finally {
     removeListener();
     await closeTarget(cdp, page.targetId);
@@ -591,6 +617,87 @@ async function filmzieFixture(browser, hostname, expectGptHidden = false) {
   }
 }
 
+async function justwatchFixture(browser, hostname, expectMrrHidden = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const sraPayload = {
+    data: { sendSraBid: { __typename: 'SendSraBidPayload', ad: { bidId: 'b1', campaign: { name: 'CAMP' } } } }
+  };
+  const getAdPayload = {
+    data: { getAd: { bidID: 'b2', ads: [{ bidId: 'b2', campaign: { name: 'CAMP' } }] } }
+  };
+  const playInfoPayload = {
+    data: {
+      getPlayInformation: {
+        playbackId: 'pb1',
+        vastTag: 'https://pubads.g.doubleclick.net/gampad/ads?iu=/123',
+        availableAdBreaks: [900],
+        adBreaks: [{ breakIndex: 1, start: 900.9, duration: 15, placement: 'jwtv_midroll' }],
+        streams: [{
+          manifestContent: '#EXTM3U\n#EXT-X-VERSION:3',
+          manifestUrlDash: 'https://apis.justwatch.com/jwtv/manifest/dash.mpd',
+          manifestUrlSignedVariants: 'https://apis.justwatch.com/jwtv/manifest/hls.m3u8',
+          secureStreamPaths: [{ Path: 'https://video.justwatch.com/p', SignedCookie: 'c=1' }]
+        }]
+      }
+    }
+  };
+  const html = `<!doctype html><html><head></head><body>
+    <div id="organic-layout" class="layout-container"><p>Movie details</p></div>
+    <div id="mrr-wrapper" class="layout-container"><a class="mrr-banner-link" href="/us/justwatch-tv"><div class="mrr-banner">Watch Free Now</div></a><div class="removal-container"><button>Remove ads</button></div></div>
+    <div id="jw-ad-unit" class="ad-unit">Remove ads</div>
+    <script>
+      (async () => {
+        const sra = JSON.parse(${JSON.stringify(JSON.stringify(sraPayload))});
+        const getAd = JSON.parse(${JSON.stringify(JSON.stringify(getAdPayload))});
+        const playInfo = await new Response(${JSON.stringify(JSON.stringify(playInfoPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        const readDom = () => ({
+          mrrHidden: isHidden(document.getElementById('mrr-wrapper')),
+          adUnitHidden: isHidden(document.getElementById('jw-ad-unit')),
+          organicHidden: isHidden(document.getElementById('organic-layout'))
+        });
+        window.__jwData = {
+          hasSraPrerollAd: Object.prototype.hasOwnProperty.call(sra.data.sendSraBid, 'ad'),
+          hasGetAdList: Object.prototype.hasOwnProperty.call(getAd.data.getAd, 'ads'),
+          hasVastTag: Object.prototype.hasOwnProperty.call(playInfo.data.getPlayInformation, 'vastTag'),
+          hasAvailableAdBreaks: Object.prototype.hasOwnProperty.call(playInfo.data.getPlayInformation, 'availableAdBreaks'),
+          hasAdBreaks: Object.prototype.hasOwnProperty.call(playInfo.data.getPlayInformation, 'adBreaks'),
+          hasSignedVariants: Object.prototype.hasOwnProperty.call(playInfo.data.getPlayInformation.streams[0], 'manifestUrlSignedVariants'),
+          hasManifestContent: !!playInfo.data.getPlayInformation.streams[0].manifestContent,
+          hasManifestDash: !!playInfo.data.getPlayInformation.streams[0].manifestUrlDash,
+          hasSecurePaths: Array.isArray(playInfo.data.getPlayInformation.streams[0].secureStreamPaths)
+        };
+        window.__jwReadDom = readDom;
+      })();
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-justwatch-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__jwReadDom === "function"'), 'justwatch fixture ready');
+    if (expectMrrHidden) {
+      await waitFor(() => evaluate(cdp, page.sessionId, 'window.__jwReadDom().mrrHidden === true'), 'justwatch MrrBanner hidden');
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, '({ ...window.__jwData, ...window.__jwReadDom() })');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -624,6 +731,15 @@ test('bundled site rules in Chrome', async (t) => {
   const scripts = () => evaluate(browser.cdp, browser.workerSession, 'chrome.userScripts.getScripts()');
   await evaluate(browser.cdp, browser.workerSession,
     `chrome.storage.local.set({ whitelist: [] })`);
+  // Wait for onInstalled refreshAllStale() to settle so a background list refresh
+  // cannot unregister/re-register chrome.userScripts mid-test.
+  await waitFor(async () => {
+    const { subscriptions = [] } = await evaluate(browser.cdp, browser.workerSession,
+      `chrome.storage.local.get('subscriptions')`);
+    return subscriptions.length > 0 && subscriptions.every(
+      sub => !sub.enabled || sub.pendingRemoval === true || (sub.lastUpdated || 0) > 0 || !!sub.lastError
+    );
+  }, 'initial subscription refresh settled', 30000);
   // The permission may just have been enabled after the worker initialized.
   // Cycle protection through the normal UI messages to await registration.
   for (const enabled of [false, true]) {
@@ -819,9 +935,9 @@ test('bundled site rules in Chrome', async (t) => {
     }
   });
 
-  await t.test('Midnight Pulp prunes CSAI ad cuepoints, ad tag URLs, and bumpers while preserving playback metadata', async () => {
-    for (const host of ['www.midnightpulp.com', 'midnightpulp.com']) {
-      const result = await midnightPulpFixture(browser, host);
+  await t.test('Cineverse / Matchpoint family prunes CSAI ad fields and unwraps GumGum SSAI HLS segments', async () => {
+    for (const host of ['www.midnightpulp.com', 'streaming.cineverse.com', 'www.asiancrush.com', 'www.retrocrush.tv', 'www.dovechannel.com', 'www.fandor.com', 'www.screambox.com']) {
+      const result = await cineverseFamilyFixture(browser, host);
       assert.deepEqual(result, {
         title: 'Jekyll',
         url: '/api/cine-media/master?mdid=abc',
@@ -829,11 +945,14 @@ test('bundled site rules in Chrome', async (t) => {
         hasCuepoints: false,
         hasPreRoll: false,
         hasMidRoll: false,
-        hasBumper: false
+        hasBumper: false,
+        unwrappedSegment35: true,
+        hasGumgumUrl: false,
+        discontinuityCount: 0
       }, host);
     }
-    for (const host of ['www.midnightpulp.com.example', 'notmidnightpulp.com']) {
-      const result = await midnightPulpFixture(browser, host);
+    for (const host of ['streaming.cineverse.com.example', 'notasiancrush.com']) {
+      const result = await cineverseFamilyFixture(browser, host);
       assert.deepEqual(result, {
         title: 'Jekyll',
         url: '/api/cine-media/master?mdid=abc',
@@ -841,7 +960,10 @@ test('bundled site rules in Chrome', async (t) => {
         hasCuepoints: true,
         hasPreRoll: true,
         hasMidRoll: true,
-        hasBumper: true
+        hasBumper: true,
+        unwrappedSegment35: false,
+        hasGumgumUrl: true,
+        discontinuityCount: 2
       }, host);
     }
   });
@@ -890,6 +1012,57 @@ test('bundled site rules in Chrome', async (t) => {
     assert.ok(
       !nuloadOther.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
       'expected Filmzie-scoped nuload.net rule not to block unrelated initiator'
+    );
+  });
+
+  await t.test('JustWatch prunes SRA/player ad payloads, hides MrrBanner without hiding organic containers, and scopes sr-assets2 block', async () => {
+    for (const host of ['www.justwatch.com', 'justwatch.com']) {
+      const result = await justwatchFixture(browser, host, true);
+      assert.deepEqual(result, {
+        hasSraPrerollAd: false,
+        hasGetAdList: false,
+        hasVastTag: false,
+        hasAvailableAdBreaks: false,
+        hasAdBreaks: false,
+        hasSignedVariants: false,
+        hasManifestContent: true,
+        hasManifestDash: true,
+        hasSecurePaths: true,
+        mrrHidden: true,
+        adUnitHidden: true,
+        organicHidden: false
+      }, host);
+    }
+
+    const control = await justwatchFixture(browser, 'justwatch.com.example', false);
+    assert.equal(control.hasSraPrerollAd, true);
+    assert.equal(control.hasGetAdList, true);
+    assert.equal(control.hasVastTag, true);
+    assert.equal(control.hasAvailableAdBreaks, true);
+    assert.equal(control.hasAdBreaks, true);
+    assert.equal(control.hasSignedVariants, true);
+    assert.equal(control.mrrHidden, false);
+    assert.equal(control.organicHidden, false);
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    const srAssetsBlocked = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://sr-assets2.justwatch.com/jw-assets/ad.mp4', type: 'media',
+      initiator: 'https://www.justwatch.com', tabId: -1
+    })`);
+    assert.ok(
+      srAssetsBlocked.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+      'expected sr-assets2.justwatch.com blocked on justwatch.com'
+    );
+
+    const srAssetsOther = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://sr-assets2.justwatch.com/jw-assets/ad.mp4', type: 'media',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.ok(
+      !srAssetsOther.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+      'expected sr-assets2.justwatch.com rule not to block unrelated initiator'
     );
   });
 
