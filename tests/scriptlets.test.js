@@ -623,6 +623,42 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Midnight Pulp rule prunes CSAI ad cuepoints, ad tag URLs, and bumpers while preserving playback metadata', () => {
+    const playDetails = {
+      title: 'Jekyll',
+      type: 'vod',
+      url: '/api/cine-media/master?mdid=abc',
+      duration: 5400,
+      pause_time: 0,
+      bif_url: 'https://cdn.matchpoint.tv/bifs/SD.bif',
+      cuepoints: '0,680,1420',
+      pre_roll_url: 'https://s.indq.net/?position=preroll',
+      mid_roll_url: 'https://s.indq.net/?position=midroll',
+      bumper_url: [{ url: 'https://cdn.matchpoint.tv/bumper.m3u8' }],
+      details: { item_id: '1000000047253', title: 'Jekyll' }
+    };
+    const expectedPruned = {
+      title: 'Jekyll',
+      type: 'vod',
+      url: '/api/cine-media/master?mdid=abc',
+      duration: 5400,
+      pause_time: 0,
+      bif_url: 'https://cdn.matchpoint.tv/bifs/SD.bif',
+      details: { item_id: '1000000047253', title: 'Jekyll' }
+    };
+
+    for (const host of ['www.midnightpulp.com', 'midnightpulp.com', 'notmidnightpulp.com', 'www.midnightpulp.com.example']) {
+      const shouldPrune = host === 'www.midnightpulp.com' || host === 'midnightpulp.com';
+      const { sandbox } = page(host);
+      sandbox.input = JSON.stringify(playDetails);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPrune ? expectedPruned : playDetails,
+        host
+      );
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

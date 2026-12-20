@@ -107,3 +107,9 @@ athome.fandango.com,vudu.com##+js(json-prune, advertContent.[].midRollSpotSecond
 ! Sling TV: disable VOD SSAI ad insertion and pause ads on /stream/auth
 ! responses while leaving Live TV and DVR streams untouched.
 sling.com##+js(sling-vod-ssai)
+
+! Midnight Pulp: prune CSAI ad cuepoints, ad tag URLs, and bumper pre-rolls
+! from decrypted playback metadata (parsed via JSON.parse) so the player skips
+! videojs-ima / videojs-contrib-ads (which hangs when ima3.js is blocked) and
+! plays the HLS stream directly.
+midnightpulp.com##+js(json-prune, cuepoints pre_roll_url mid_roll_url bumper_url)

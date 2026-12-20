@@ -484,6 +484,53 @@ async function slingFixture(browser, hostname) {
   }
 }
 
+async function midnightPulpFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const playDetails = {
+    title: 'Jekyll',
+    type: 'vod',
+    url: '/api/cine-media/master?mdid=abc',
+    duration: 5400,
+    pause_time: 0,
+    bif_url: 'https://cdn.matchpoint.tv/bifs/SD.bif',
+    cuepoints: '0,680,1420',
+    pre_roll_url: 'https://s.indq.net/?position=preroll',
+    mid_roll_url: 'https://s.indq.net/?position=midroll',
+    bumper_url: [{ url: 'https://cdn.matchpoint.tv/bumper.m3u8' }],
+    details: { item_id: '1000000047253', title: 'Jekyll' }
+  };
+  const html = `<!doctype html><html><head><script>
+    const parsed = JSON.parse(${JSON.stringify(JSON.stringify(playDetails))});
+    window.__midnightPulpResult = {
+      title: parsed.title,
+      url: parsed.url,
+      duration: parsed.duration,
+      hasCuepoints: Object.prototype.hasOwnProperty.call(parsed, 'cuepoints'),
+      hasPreRoll: Object.prototype.hasOwnProperty.call(parsed, 'pre_roll_url'),
+      hasMidRoll: Object.prototype.hasOwnProperty.call(parsed, 'mid_roll_url'),
+      hasBumper: Object.prototype.hasOwnProperty.call(parsed, 'bumper_url')
+    };
+  </script></head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-midnightpulp-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__midnightPulpResult'), 'midnight pulp fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__midnightPulpResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -708,6 +755,33 @@ test('bundled site rules in Chrome', async (t) => {
         liveHasSlotTemplate: true,
         liveHasAdManifest: true,
         liveHasAdInfo: true
+      }, host);
+    }
+  });
+
+  await t.test('Midnight Pulp prunes CSAI ad cuepoints, ad tag URLs, and bumpers while preserving playback metadata', async () => {
+    for (const host of ['www.midnightpulp.com', 'midnightpulp.com']) {
+      const result = await midnightPulpFixture(browser, host);
+      assert.deepEqual(result, {
+        title: 'Jekyll',
+        url: '/api/cine-media/master?mdid=abc',
+        duration: 5400,
+        hasCuepoints: false,
+        hasPreRoll: false,
+        hasMidRoll: false,
+        hasBumper: false
+      }, host);
+    }
+    for (const host of ['www.midnightpulp.com.example', 'notmidnightpulp.com']) {
+      const result = await midnightPulpFixture(browser, host);
+      assert.deepEqual(result, {
+        title: 'Jekyll',
+        url: '/api/cine-media/master?mdid=abc',
+        duration: 5400,
+        hasCuepoints: true,
+        hasPreRoll: true,
+        hasMidRoll: true,
+        hasBumper: true
       }, host);
     }
   });
