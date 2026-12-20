@@ -285,45 +285,80 @@ const ChromaApp = (() => {
   }
 
   let reduceMotion = false;
+  let animatedBorderGlow = false;
 
   function scrollBehavior(behavior = 'smooth') {
     return reduceMotion || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : behavior;
   }
 
-  async function initMotionPreference() {
-    const toggle = $('toggleReduceMotion');
-    const feedback = toggle ? controlFeedback('toggleReduceMotion') : null;
-    const apply = value => {
+  async function initAppearancePreferences() {
+    const motionToggle = $('toggleReduceMotion');
+    const motionFeedback = motionToggle ? controlFeedback('toggleReduceMotion') : null;
+    const borderGlowToggle = $('toggleAnimatedBorderGlow');
+    const borderGlowFeedback = borderGlowToggle ? controlFeedback('toggleAnimatedBorderGlow') : null;
+
+    const applyMotion = value => {
       reduceMotion = value === true;
       document.documentElement.classList.toggle('reduce-motion', reduceMotion);
-      if (toggle) toggle.checked = reduceMotion;
+      if (motionToggle) motionToggle.checked = reduceMotion;
     };
+
+    const applyBorderGlow = value => {
+      animatedBorderGlow = value === true;
+      document.documentElement.classList.toggle('animated-border-glow', animatedBorderGlow);
+      if (borderGlowToggle) borderGlowToggle.checked = animatedBorderGlow;
+    };
+
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes.uiReduceMotion) apply(changes.uiReduceMotion.newValue);
+      if (area !== 'local') return;
+      if (changes.uiReduceMotion) applyMotion(changes.uiReduceMotion.newValue);
+      if (changes.uiAnimatedBorderGlow) applyBorderGlow(changes.uiAnimatedBorderGlow.newValue);
     });
-    if (toggle) toggle.disabled = true;
+
+    if (motionToggle) motionToggle.disabled = true;
+    if (borderGlowToggle) borderGlowToggle.disabled = true;
     try {
-      const stored = await chrome.storage.local.get('uiReduceMotion');
-      apply(stored.uiReduceMotion);
+      const stored = await chrome.storage.local.get(['uiReduceMotion', 'uiAnimatedBorderGlow']);
+      applyMotion(stored.uiReduceMotion);
+      applyBorderGlow(stored.uiAnimatedBorderGlow);
     } catch (error) {
-      if (feedback) feedback.textContent = 'Could not load the motion preference. Choose it again to retry.';
-      console.error('Chroma motion preference could not be loaded:', error);
+      if (motionFeedback) motionFeedback.textContent = 'Could not load the motion preference. Choose it again to retry.';
+      if (borderGlowFeedback) borderGlowFeedback.textContent = 'Could not load the border glow preference. Choose it again to retry.';
+      console.error('Chroma appearance preferences could not be loaded:', error);
     } finally {
-      if (toggle) toggle.disabled = false;
+      if (motionToggle) motionToggle.disabled = false;
+      if (borderGlowToggle) borderGlowToggle.disabled = false;
     }
-    toggle?.addEventListener('change', async () => {
+
+    motionToggle?.addEventListener('change', async () => {
       const previous = reduceMotion;
-      apply(toggle.checked);
-      toggle.disabled = true;
-      if (feedback) feedback.textContent = '';
+      applyMotion(motionToggle.checked);
+      motionToggle.disabled = true;
+      if (motionFeedback) motionFeedback.textContent = '';
       try {
         await chrome.storage.local.set({ uiReduceMotion: reduceMotion });
       } catch (error) {
-        apply(previous);
-        if (feedback) feedback.textContent = 'Could not save the motion preference. Please try again.';
+        applyMotion(previous);
+        if (motionFeedback) motionFeedback.textContent = 'Could not save the motion preference. Please try again.';
         console.error('Chroma motion preference could not be saved:', error);
       } finally {
-        toggle.disabled = false;
+        motionToggle.disabled = false;
+      }
+    });
+
+    borderGlowToggle?.addEventListener('change', async () => {
+      const previous = animatedBorderGlow;
+      applyBorderGlow(borderGlowToggle.checked);
+      borderGlowToggle.disabled = true;
+      if (borderGlowFeedback) borderGlowFeedback.textContent = '';
+      try {
+        await chrome.storage.local.set({ uiAnimatedBorderGlow: animatedBorderGlow });
+      } catch (error) {
+        applyBorderGlow(previous);
+        if (borderGlowFeedback) borderGlowFeedback.textContent = 'Could not save the border glow preference. Please try again.';
+        console.error('Chroma border glow preference could not be saved:', error);
+      } finally {
+        borderGlowToggle.disabled = false;
       }
     });
   }
@@ -598,7 +633,7 @@ const ChromaApp = (() => {
     document.addEventListener('keydown', event => {
       if (event.key === 'Tab') document.documentElement.classList.remove('pointer-navigation');
     }, true);
-    safeHydrateSection('motion preference', initMotionPreference);
+    safeHydrateSection('appearance preferences', initAppearancePreferences);
 
     let config = {};
     let configReady = false;

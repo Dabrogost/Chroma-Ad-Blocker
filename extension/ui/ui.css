@@ -3538,6 +3538,21 @@ label.toggle-info {
 
 }
 
+html:not(.animated-border-glow) :is(
+  .pill-nav-inner,
+  .stat-card,
+  .settings-nav,
+  .protection-list,
+  .settings-page footer,
+  .updater-reload-dialog
+) {
+  animation: none;
+}
+
+html:not(.animated-border-glow) .protection-list.hydration-fade-in {
+  animation: hydration-fade-in 0.18s ease-out;
+}
+
 html.reduce-motion,
 .reduce-motion *,
 .reduce-motion *::before,

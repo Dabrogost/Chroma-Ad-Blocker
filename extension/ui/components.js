@@ -373,6 +373,11 @@ const ChromaComponents = (() => {
           name: 'Reduce motion',
           desc: 'Turn off animated borders, moving backgrounds, and smooth scrolling. Your system’s reduced-motion preference is also respected.'
         })}
+        ${renderToggleRow({
+          inputId: 'toggleAnimatedBorderGlow',
+          name: 'Animated border glow',
+          desc: 'Cycle the Chroma neon border glow around popup and settings panels. Automatically paused when Reduce motion is on.'
+        })}
       </div>
     `;
   }

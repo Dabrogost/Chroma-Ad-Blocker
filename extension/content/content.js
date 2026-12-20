@@ -80,6 +80,40 @@
   }
 
   const currentHostname = normalizeHostname(window.location.hostname);
+
+  // Include HTTP(S) ancestor frame hostnames so cross-origin subframes inside a
+  // whitelisted top-level site also stay inactive for cosmetics, warning
+  // suppression, and Quiet Console (matching DNR's allowAllRequests tree scope).
+  function getFrameHostnames() {
+    const hosts = new Set();
+    if (currentHostname) hosts.add(currentHostname);
+    try {
+      const ancestors = window.location && window.location.ancestorOrigins;
+      if (ancestors && typeof ancestors.length === 'number') {
+        for (let i = 0; i < ancestors.length; i++) {
+          const origin = ancestors[i];
+          if (typeof origin !== 'string' || !origin || origin === 'null') continue;
+          try {
+            const parsed = new URL(origin);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+            const host = normalizeHostname(parsed.hostname);
+            if (host) hosts.add(host);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return Array.from(hosts);
+  }
+
+  const frameHostnames = getFrameHostnames();
+
+  function isFrameWhitelisted(whitelist) {
+    if (!Array.isArray(whitelist) || whitelist.length === 0) return false;
+    return whitelist.some(domain =>
+      frameHostnames.some(hostname => isHostOrSubdomain(hostname, domain))
+    );
+  }
+
   const isYouTube = isHostOrSubdomain(currentHostname, 'youtube.com');
   const isTwitch  = isHostOrSubdomain(currentHostname, 'twitch.tv');
   // Dailymotion measures generic ad bait. Keep site-specific and user-picked
@@ -919,7 +953,7 @@
       if (changes.whitelist) {
         liveWhitelistUpdated = true;
         const whitelist = Array.isArray(changes.whitelist.newValue) ? changes.whitelist.newValue : [];
-        const nextWhitelisted = whitelist.some(domain => isHostOrSubdomain(currentHostname, domain));
+        const nextWhitelisted = isFrameWhitelisted(whitelist);
         if (nextWhitelisted !== IS_WHITELISTED) {
           IS_WHITELISTED = nextWhitelisted;
           whitelistStateChanged = true;
@@ -1002,7 +1036,7 @@
       }
 
       if (!liveWhitelistUpdated) {
-        IS_WHITELISTED = whitelist.some(domain => isHostOrSubdomain(currentHostname, domain));
+        IS_WHITELISTED = isFrameWhitelisted(whitelist);
       }
       statsConfigReady = true;
       const startupEvents = pendingScriptletStats;

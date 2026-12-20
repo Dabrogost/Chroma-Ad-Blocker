@@ -4007,6 +4007,35 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.match(toggle.closest('.toggle-row').textContent, /Could not save the motion preference/);
   });
 
+  await t.test('animated border glow preference defaults off, persists, synchronizes, and rolls back failed saves', async () => {
+    const harness = createSettingsHarness();
+    await harness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    const toggle = doc.querySelector('#toggleAnimatedBorderGlow');
+    assert.ok(toggle);
+    assert.strictEqual(toggle.checked, false);
+    assert.strictEqual(doc.documentElement.classList.contains('animated-border-glow'), false);
+
+    toggle.click();
+    await settleDomAsyncWork();
+    assert.strictEqual(harness.storageState.uiAnimatedBorderGlow, true);
+    assert.strictEqual(doc.documentElement.classList.contains('animated-border-glow'), true);
+
+    await harness.emitStorageChange({ uiAnimatedBorderGlow: { newValue: false } });
+    assert.strictEqual(toggle.checked, false);
+    assert.strictEqual(doc.documentElement.classList.contains('animated-border-glow'), false);
+
+    harness.sandbox.chrome.storage.local.set = async () => { throw new Error('Save failed'); };
+    toggle.click();
+    await settleDomAsyncWork();
+    assert.strictEqual(toggle.checked, false);
+    assert.strictEqual(toggle.disabled, false);
+    assert.strictEqual(doc.documentElement.classList.contains('animated-border-glow'), false);
+    assert.match(toggle.closest('.toggle-row').textContent, /Could not save the border glow preference/);
+  });
+
   await t.test('reduced-motion navigation avoids animated scrolling', async () => {
     const harness = createSettingsHarness({ url: 'chrome-extension://test/ui/settings.html#proxy' });
     harness.sandbox.matchMedia = () => ({ matches: true });
