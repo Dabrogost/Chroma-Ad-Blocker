@@ -190,6 +190,92 @@ async function plexFixture(browser, hostname) {
   }
 }
 
+async function plutoFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const vodMpd = [
+    '<MPD type="static" mediaPresentationDuration="PT255.000S">',
+    '<Period id="movie-1" duration="PT120.000S" start="PT0S"><BaseURL>https://siloh-ns1.plutotv.net/528_pluto/clip/movie/dash/</BaseURL></Period>',
+    '<Period id="ad-1" duration="PT30.000S" start="PT120.000S"><BaseURL>https://siloh-ns1.plutotv.net/mp4/v1/id3(p=clik,id=ad1)/</BaseURL></Period>',
+    '<Period id="ad-2" duration="PT15.000S" start="PT150.000S"><BaseURL>https://siloh-ns1.plutotv.net/v1/jit/p(7_ad%2Fcreative%2Fad2%2F)/</BaseURL></Period>',
+    '<Period id="movie-2" duration="PT80.000S" start="PT165.000S"><BaseURL>https://siloh-ns1.plutotv.net/528_pluto/clip/movie/dash/</BaseURL></Period>',
+    '<Period id="bumper" duration="PT10.000S" start="PT245.000S"><BaseURL>https://siloh-ns1.plutotv.net/v1/jit/p(ptv_ad_bumper_15)/</BaseURL></Period>',
+    '</MPD>'
+  ].join('');
+  const liveMpd = [
+    '<MPD type="dynamic" minimumUpdatePeriod="PT300.000S">',
+    '<Period id="live-ad" duration="PT30.000S" start="PT100.000S"><BaseURL>https://siloh-ns1.plutotv.net/mp4/v1/id3(p=clik,id=live1)/</BaseURL></Period>',
+    '</MPD>'
+  ].join('');
+  const vodSession = {
+    streamStartTime: '2026-12-20T02:27:32.000Z',
+    streamInfo: { streamType: 'episode', streamID: 'ep1' },
+    adBreaks: [{ startTime: '2026-12-20T02:29:32.000Z', adBreakDuration: 45000 }],
+    clips: [
+      { type: 'clip', clipID: 'movie1', name: 'Bad Santa', startTime: '2026-12-20T02:27:32.000Z', endTime: '2026-12-20T02:29:32.000Z' },
+      { type: 'creative', clipID: 'ad1', name: 'Bad Santa', startTime: '2026-12-20T02:29:32.000Z', endTime: '2026-12-20T02:30:17.000Z' },
+      { type: 'clip', clipID: 'movie1', name: 'Bad Santa', startTime: '2026-12-20T02:30:17.000Z', endTime: '2026-12-20T02:31:37.000Z' },
+      { type: 'clip', clipID: 'promo1', name: 'Dancing Astronaut 15s v1 - Promo', startTime: '2026-12-20T02:31:37.000Z', endTime: '2026-12-20T02:31:47.000Z' }
+    ]
+  };
+  const html = `<!doctype html><html><head></head><body><script>
+    (async () => {
+      try {
+        const vodUrl = location.origin + '/v2/stitch/dash/episode/ep1/main.mpd';
+        const vodResp = await fetch(vodUrl);
+        const vodText = new TextDecoder().decode(await vodResp.arrayBuffer());
+        const liveResp = await fetch(location.origin + '/v2/stitch/dash/channel/ch1/stream.mpd');
+        const liveText = new TextDecoder().decode(await liveResp.arrayBuffer());
+        const session = await fetch(location.origin + '/v3/session.json').then(r => r.json());
+        window.__plutoResult = {
+          vodUrlPreserved: vodResp.url === vodUrl,
+          vodHasTotal200: vodText.includes('mediaPresentationDuration="PT200.000S"'),
+          vodHasMovie1Retimed: vodText.includes('id="movie-1" duration="PT120.000S" start="PT0S"'),
+          vodHasMovie2Retimed: vodText.includes('id="movie-2" duration="PT80.000S" start="PT120.000S"'),
+          vodRemovedAds: !vodText.includes('id="ad-1"') && !vodText.includes('id="ad-2"') && !vodText.includes('id="bumper"'),
+          liveUntouched: liveText.includes('id="live-ad"'),
+          adBreaksCount: session.adBreaks.length,
+          clipsCount: session.clips.length,
+          clip2Start: session.clips[1]?.startTime || null,
+          clip2End: session.clips[1]?.endTime || null
+        };
+      } catch (err) {
+        window.__plutoResult = { error: String(err) };
+      }
+    })();
+  </script></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    const reqUrl = event.request.url;
+    let contentType = 'text/html';
+    let body = html;
+    if (reqUrl.includes('/episode/ep1/main.mpd')) {
+      contentType = 'application/dash+xml';
+      body = vodMpd;
+    } else if (reqUrl.includes('/channel/ch1/stream.mpd')) {
+      contentType = 'application/dash+xml';
+      body = liveMpd;
+    } else if (reqUrl.includes('/v3/session.json')) {
+      contentType = 'application/json';
+      body = JSON.stringify(vodSession);
+    }
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: contentType }],
+      body: Buffer.from(body).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-pluto-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__plutoResult'), 'pluto fixture response');
+    return await evaluate(cdp, page.sessionId, 'window.__plutoResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -285,6 +371,35 @@ test('bundled site rules in Chrome', async (t) => {
     assert.deepEqual(plex, { hasAd: false, hasMedia: true, playQueueID: 'pq-fixture' });
     const control = await plexFixture(browser, 'plex.tv.example');
     assert.deepEqual(control, { hasAd: true, hasMedia: true, playQueueID: 'pq-fixture' });
+  });
+
+  await t.test('Pluto TV prunes VOD DASH periods via arrayBuffer and syncs session.json without touching Live TV', async () => {
+    const pluto = await plutoFixture(browser, 'pluto.tv');
+    assert.deepEqual(pluto, {
+      vodUrlPreserved: true,
+      vodHasTotal200: true,
+      vodHasMovie1Retimed: true,
+      vodHasMovie2Retimed: true,
+      vodRemovedAds: true,
+      liveUntouched: true,
+      adBreaksCount: 0,
+      clipsCount: 2,
+      clip2Start: '2026-12-20T02:29:32.000Z',
+      clip2End: '2026-12-20T02:30:52.000Z'
+    });
+    const control = await plutoFixture(browser, 'pluto.tv.example');
+    assert.deepEqual(control, {
+      vodUrlPreserved: true,
+      vodHasTotal200: false,
+      vodHasMovie1Retimed: true,
+      vodHasMovie2Retimed: false,
+      vodRemovedAds: false,
+      liveUntouched: true,
+      adBreaksCount: 1,
+      clipsCount: 4,
+      clip2Start: '2026-12-20T02:29:32.000Z',
+      clip2End: '2026-12-20T02:30:17.000Z'
+    });
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {

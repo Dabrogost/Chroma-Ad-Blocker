@@ -265,6 +265,95 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Pluto TV rules prune VOD DASH ad periods and session adBreaks without touching Live TV or lookalikes', async () => {
+    const vodMpd = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<MPD type="static" mediaPresentationDuration="PT255.000S">',
+      '<Period id="movie-1" duration="PT120.000S" start="PT0S"><BaseURL>https://siloh-ns1.plutotv.net/528_pluto/clip/movie/dash/</BaseURL></Period>',
+      '<Period id="ad-1" duration="PT30.000S" start="PT120.000S"><BaseURL>https://siloh-ns1.plutotv.net/mp4/v1/id3(p=clik,id=ad1)/</BaseURL></Period>',
+      '<Period id="ad-2" duration="PT15.000S" start="PT150.000S"><BaseURL>https://siloh-ns1.plutotv.net/v1/jit/p(7_ad%2Fcreative%2Fad2%2F)/</BaseURL></Period>',
+      '<Period id="movie-2" duration="PT80.000S" start="PT165.000S"><BaseURL>https://siloh-ns1.plutotv.net/528_pluto/clip/movie/dash/</BaseURL></Period>',
+      '<Period id="bumper" duration="PT10.000S" start="PT245.000S"><BaseURL>https://siloh-ns1.plutotv.net/v1/jit/p(ptv_ad_bumper_15)/</BaseURL></Period>',
+      '</MPD>'
+    ].join('');
+    const liveMpd = [
+      '<MPD type="dynamic" minimumUpdatePeriod="PT300.000S">',
+      '<Period id="live-ad" duration="PT30.000S" start="PT100.000S"><BaseURL>https://siloh-ns1.plutotv.net/mp4/v1/id3(p=clik,id=live1)/</BaseURL></Period>',
+      '<Period id="live-1" duration="PT300.000S" start="PT130.000S"><BaseURL>https://siloh-ns1.plutotv.net/573_pluto/clip/live/dash/</BaseURL></Period>',
+      '</MPD>'
+    ].join('');
+    const vodSession = {
+      streamStartTime: '2026-12-20T02:27:32.000Z',
+      streamInfo: { streamType: 'episode', streamID: 'ep1' },
+      adBreaks: [{ startTime: '2026-12-20T02:29:32.000Z', adBreakDuration: 45000 }],
+      clips: [
+        { type: 'clip', clipID: 'movie1', name: 'Bad Santa', startTime: '2026-12-20T02:27:32.000Z', endTime: '2026-12-20T02:29:32.000Z', thumbnails: [{ width: 320 }] },
+        { type: 'creative', clipID: 'ad1', name: 'Bad Santa', startTime: '2026-12-20T02:29:32.000Z', endTime: '2026-12-20T02:30:17.000Z' },
+        { type: 'clip', clipID: 'movie1', name: 'Bad Santa', startTime: '2026-12-20T02:30:17.000Z', endTime: '2026-12-20T02:31:37.000Z' },
+        { type: 'clip', clipID: 'promo1', name: 'Dancing Astronaut 15s v1 - Promo', startTime: '2026-12-20T02:31:37.000Z', endTime: '2026-12-20T02:31:47.000Z' }
+      ]
+    };
+    const liveSession = {
+      streamStartTime: '2026-12-20T02:27:23.000Z',
+      streamInfo: { streamType: 'channel', streamID: 'ch1' },
+      adBreaks: [{ startTime: '2026-12-20T02:33:53.000Z', adBreakDuration: 180000 }],
+      clips: [{ type: 'clip', clipID: 'live1', name: 'Catch Me If You Can', startTime: '2026-12-20T02:21:44.000Z', endTime: '2026-12-20T02:33:53.000Z' }]
+    };
+
+    for (const host of ['pluto.tv', 'www.pluto.tv', 'notpluto.tv', 'pluto.tv.example']) {
+      const shouldPatch = host === 'pluto.tv' || host === 'www.pluto.tv';
+      class MockResponse {
+        constructor(body, init = {}) {
+          this._body = String(body);
+          this.status = init.status || 200;
+          this.statusText = init.statusText || 'OK';
+          this.ok = this.status >= 200 && this.status < 300;
+          this.headers = init.headers;
+          this.url = init.url || '';
+        }
+        clone() { return new MockResponse(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+        text() { return Promise.resolve(this._body); }
+        json() { return Promise.resolve(JSON.parse(this._body)); }
+      }
+      const { sandbox } = page(host, {
+        Response: MockResponse,
+        Headers,
+        fetch: async (url) => {
+          const u = String(url);
+          const body = u.includes('episode/ep1/main.mpd') ? vodMpd
+            : u.includes('channel/ch1/stream.mpd') ? liveMpd
+            : u.includes('session-vod') ? JSON.stringify(vodSession)
+            : JSON.stringify(liveSession);
+          return new MockResponse(body, { status: 200, url: u, headers: { 'content-type': 'application/dash+xml', 'content-length': String(body.length) } });
+        }
+      });
+
+      const gotVodMpd = await vm.runInContext('window.fetch("https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/episode/ep1/main.mpd?x=1").then(async r => ({ text: await r.text(), url: r.url }))', sandbox);
+      const gotLiveMpd = await vm.runInContext('window.fetch("https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/channel/ch1/stream.mpd?x=1").then(r => r.text())', sandbox);
+      const gotVodSession = plain(await vm.runInContext('window.fetch("https://ipv4.pluto.tv/session-vod").then(r => r.json())', sandbox));
+      const gotLiveSession = plain(await vm.runInContext('window.fetch("https://ipv4.pluto.tv/session-live").then(r => r.json())', sandbox));
+
+      if (shouldPatch) {
+        assert.ok(gotVodMpd.text.includes('mediaPresentationDuration="PT200.000S"'), host);
+        assert.ok(gotVodMpd.text.includes('id="movie-1" duration="PT120.000S" start="PT0S"'), host);
+        assert.ok(gotVodMpd.text.includes('id="movie-2" duration="PT80.000S" start="PT120.000S"'), host);
+        assert.ok(!gotVodMpd.text.includes('id="ad-1"') && !gotVodMpd.text.includes('id="ad-2"') && !gotVodMpd.text.includes('id="bumper"'), host);
+        assert.strictEqual(gotVodMpd.url, 'https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/episode/ep1/main.mpd?x=1');
+        assert.deepStrictEqual(gotVodSession.adBreaks, [], host);
+        assert.strictEqual(gotVodSession.clips.length, 2, host);
+        assert.strictEqual(gotVodSession.clips[0].startTime, '2026-12-20T02:27:32.000Z');
+        assert.strictEqual(gotVodSession.clips[0].endTime, '2026-12-20T02:29:32.000Z');
+        assert.strictEqual(gotVodSession.clips[1].startTime, '2026-12-20T02:29:32.000Z');
+        assert.strictEqual(gotVodSession.clips[1].endTime, '2026-12-20T02:30:52.000Z');
+      } else {
+        assert.strictEqual(gotVodMpd.text, vodMpd, host);
+        assert.deepStrictEqual(gotVodSession, vodSession, host);
+      }
+      assert.strictEqual(gotLiveMpd, liveMpd, host);
+      assert.deepStrictEqual(gotLiveSession, liveSession, host);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -1301,6 +1390,137 @@ test('scriptlet native wrapper camouflage', async (t) => {
       sandbox
     );
     assert.strictEqual(pruned, '#EXTM3U\n#EXTINF:5,\ncontent-1.ts');
+  });
+
+  await t.test('mpd-prune handles static multi-period DASH manifests, guards, headers, and metadata', async () => {
+    class FakeResponse {
+      constructor(body, init = {}) {
+        this._body = String(body);
+        this.status = init.status || 200;
+        this.statusText = init.statusText || 'OK';
+        this.ok = this.status >= 200 && this.status < 300;
+        this.headers = init.headers;
+        this.url = init.url || '';
+      }
+      clone() {
+        return new FakeResponse(this._body, {
+          status: this.status, statusText: this.statusText, headers: this.headers, url: this.url
+        });
+      }
+      text() { return Promise.resolve(this._body); }
+    }
+
+    const staticMpd = [
+      '<MPD type="static" mediaPresentationDuration="PT95.000S">',
+      '<Period id="c1" duration="PT50.000S" start="PT0S"><BaseURL>clip/1/</BaseURL></Period>',
+      '<Period id="a1" duration="PT15.000S" start="PT50.000S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period>',
+      '<Period id="a2" duration="PT10.000S" start="PT65.000S"><BaseURL>ad%2Fcreative%2F2</BaseURL></Period>',
+      '<Period id="c2" duration="PT20.000S"><BaseURL>clip/2/</BaseURL></Period>',
+      '</MPD>'
+    ].join('');
+    const dynamicMpd = '<MPD type="dynamic"><Period id="a1" duration="PT15.000S" start="PT0S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period></MPD>';
+    const allAdMpd = '<MPD type="static" mediaPresentationDuration="PT15.000S"><Period id="a1" duration="PT15.000S" start="PT0S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period></MPD>';
+    const noDurMpd = '<MPD type="static" mediaPresentationDuration="PT45.000S"><Period id="c1" start="PT0S"><BaseURL>clip/1/</BaseURL></Period><Period id="a1" duration="PT15.000S" start="PT30.000S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period></MPD>';
+
+    const map = {
+      'https://example.com/vod/main.mpd': { body: staticMpd, status: 200 },
+      'https://example.com/live/main.mpd': { body: dynamicMpd, status: 200 },
+      'https://example.com/all-ad/main.mpd': { body: allAdMpd, status: 200 },
+      'https://example.com/no-dur/main.mpd': { body: noDurMpd, status: 200 },
+      'https://example.com/err/main.mpd': { body: staticMpd, status: 500 }
+    };
+
+    const origFetch = async function fetch(url) {
+      const entry = map[String(url)];
+      return new FakeResponse(entry.body, {
+        status: entry.status,
+        url: String(url),
+        headers: { 'content-type': 'application/dash+xml', 'content-length': String(entry.body.length), 'content-encoding': 'gzip' }
+      });
+    };
+    const origFetchToString = origFetch.toString();
+
+    const sandbox = runScriptlet('mpdPrune', ['/id3\\(p=clik\\b|ad%2Fcreative%2F/gi', '/\\.mpd(?:\\?|$)/gy'], {
+      Response: FakeResponse,
+      Headers,
+      fetch: origFetch
+    });
+    assert.strictEqual(vm.runInContext('window.fetch.name', sandbox), 'fetch');
+    assert.strictEqual(vm.runInContext('window.fetch.toString()', sandbox), origFetchToString);
+
+    const vodRes1 = await vm.runInContext('window.fetch("https://example.com/vod/main.mpd").then(async r => ({ text: await r.text(), url: r.url, cl: r.headers.get("content-length"), ce: r.headers.get("content-encoding"), ct: r.headers.get("content-type") }))', sandbox);
+    const vodRes2 = await vm.runInContext('window.fetch("https://example.com/vod/main.mpd").then(r => r.text())', sandbox);
+    assert.ok(vodRes1.text.includes('mediaPresentationDuration="PT70.000S"'));
+    assert.ok(vodRes1.text.includes('<Period id="c1" duration="PT50.000S" start="PT0S">'));
+    assert.ok(vodRes1.text.includes('<Period id="c2" duration="PT20.000S" start="PT50.000S">'));
+    assert.ok(!vodRes1.text.includes('id="a1"') && !vodRes1.text.includes('id="a2"'));
+    assert.strictEqual(vodRes1.url, 'https://example.com/vod/main.mpd');
+    assert.strictEqual(vodRes1.cl, null);
+    assert.strictEqual(vodRes1.ce, null);
+    assert.strictEqual(vodRes1.ct, 'application/dash+xml');
+    assert.strictEqual(vodRes2, vodRes1.text);
+
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/vod/main.mpd", { method: "HEAD" }).then(r => r.text())', sandbox), staticMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/live/main.mpd").then(r => r.text())', sandbox), dynamicMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/all-ad/main.mpd").then(r => r.text())', sandbox), allAdMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/no-dur/main.mpd").then(r => r.text())', sandbox), noDurMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/err/main.mpd").then(r => r.text())', sandbox), staticMpd);
+
+    const noopWin = makeWindow();
+    const untouchedFetch = noopWin.fetch;
+    const badSandbox = runScriptlet('mpdPrune', ['clik', '/bad[/'], noopWin);
+    assert.strictEqual(badSandbox.window.fetch, untouchedFetch);
+  });
+
+  await t.test('pluto-vod-session clears episode adBreaks, removes creative/promo clips, and preserves live sessions and errors', async () => {
+    class MockResponse {
+      constructor(value, err) { this._value = value; this._err = err; }
+      json() {
+        if (this._err) return Promise.reject(this._err);
+        return Promise.resolve(this._value);
+      }
+    }
+    const origToString = MockResponse.prototype.json.toString();
+    const sandbox = runScriptlet('plutoVodSession', [], { Response: MockResponse });
+    assert.strictEqual(vm.runInContext('Response.prototype.json.name', sandbox), 'json');
+    assert.strictEqual(vm.runInContext('Response.prototype.json.toString()', sandbox), origToString);
+
+    sandbox.vod = {
+      streamStartTime: '2026-12-20T01:00:00.000Z',
+      streamInfo: { streamType: 'episode' },
+      adBreaks: [{ adBreakDuration: 30000 }],
+      clips: [
+        { type: 'clip', clipID: 'main', name: 'Feature', startTime: '2026-12-20T01:00:00.000Z', endTime: '2026-12-20T01:02:00.000Z', thumbnails: [{ width: 240 }] },
+        { type: 'creative', clipID: 'ad1', name: 'Feature', startTime: '2026-12-20T01:02:00.000Z', endTime: '2026-12-20T01:02:30.000Z' },
+        { type: 'clip', clipID: 'main', name: 'Feature', startTime: '2026-12-20T01:02:30.000Z', endTime: '2026-12-20T01:04:00.000Z' },
+        { type: 'clip', clipID: 'bumper', name: 'Show Bumper 15s', startTime: '2026-12-20T01:04:00.000Z', endTime: '2026-12-20T01:04:15.000Z' }
+      ]
+    };
+    const cleanedVod = plain(await vm.runInContext('new Response(vod).json()', sandbox));
+    assert.deepStrictEqual(cleanedVod.adBreaks, []);
+    assert.strictEqual(cleanedVod.clips.length, 2);
+    assert.deepStrictEqual(cleanedVod.clips[0].thumbnails, [{ width: 240 }]);
+    assert.strictEqual(cleanedVod.clips[0].startTime, '2026-12-20T01:00:00.000Z');
+    assert.strictEqual(cleanedVod.clips[0].endTime, '2026-12-20T01:02:00.000Z');
+    assert.strictEqual(cleanedVod.clips[1].startTime, '2026-12-20T01:02:00.000Z');
+    assert.strictEqual(cleanedVod.clips[1].endTime, '2026-12-20T01:03:30.000Z');
+
+    const live = {
+      streamInfo: { streamType: 'channel' },
+      adBreaks: [{ adBreakDuration: 180000 }],
+      clips: [{ type: 'clip', clipID: 'live1', name: 'Live Channel' }]
+    };
+    sandbox.live = plain(live);
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(live).json()', sandbox)), live);
+
+    sandbox.other = { hello: 'world' };
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(other).json()', sandbox)), { hello: 'world' });
+
+    sandbox.badErr = new SyntaxError('Unexpected end of JSON');
+    await assert.rejects(
+      () => vm.runInContext('new Response(null, badErr).json()', sandbox),
+      { name: 'SyntaxError', message: 'Unexpected end of JSON' }
+    );
   });
 
   await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {

@@ -1922,6 +1922,289 @@ export function m3uPrune(args) {
   Object.defineProperty(window, 'XMLHttpRequest', { value: PatchedXHR, writable: true, configurable: true });
 }
 
+/**
+ * Removes matching <Period> elements from static multi-period MPEG-DASH (.mpd)
+ * manifests fetched via window.fetch, retiming surviving periods contiguously
+ * from PT0S and updating MPD mediaPresentationDuration. Leaves dynamic live
+ * manifests untouched.
+ * args[0]: period match pattern — string or /regex/
+ * args[1]: (optional) manifest URL pattern — string or /regex/ (defaults to /\.mpd(?:\?|$)/i)
+ */
+export function mpdPrune(args) {
+  const needle = args && args[0];
+  const urlPattern = args && args[1];
+  if (!needle) return;
+
+  const parseRegexLiteral = (p) => {
+    if (typeof p !== 'string' || p.length < 2 || p[0] !== '/') return null;
+    let esc = false;
+    let inClass = false;
+    let unclosedBracket = false;
+    let closeIdx = -1;
+    for (let i = 1; i < p.length; i++) {
+      const ch = p[i];
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (inClass) { if (ch === ']') inClass = false; continue; }
+      if (ch === '[' && !unclosedBracket) {
+        let e2 = false;
+        let hasClose = false;
+        for (let j = i + 1; j < p.length; j++) {
+          if (e2) { e2 = false; continue; }
+          if (p[j] === '\\') { e2 = true; continue; }
+          if (p[j] === ']') { hasClose = true; break; }
+        }
+        if (hasClose) { inClass = true; continue; }
+        unclosedBracket = true;
+      }
+      if (ch === '/') { closeIdx = i; break; }
+    }
+    if (closeIdx <= 1 || closeIdx !== p.lastIndexOf('/')) return null;
+    const body = p.slice(1, closeIdx);
+    const flags = p.slice(closeIdx + 1);
+    if (!/^[dgimsuvy]*$/.test(flags)) return null;
+    if (flags && /^[A-Za-z0-9_-]+$/.test(body) && !/^(?:i|g|gi|ig)$/.test(flags)) return null;
+    return [body, flags];
+  };
+
+  const compile = (p) => {
+    if (!p) return null;
+    const regexParts = parseRegexLiteral(p);
+    if (regexParts) {
+      try { return new RegExp(regexParts[0], regexParts[1].replace(/[gy]/g, '')); } catch (e) { return null; }
+    }
+    return new RegExp(String(p).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  };
+
+  const needleRe = compile(needle);
+  const urlRe = urlPattern ? compile(urlPattern) : null;
+  if (!needleRe || (urlPattern && !urlRe)) return;
+
+  const isMpdUrl = (url) => {
+    const u = String(url || '');
+    if (urlRe) return urlRe.test(u);
+    return /\.mpd(?:\?|$)/i.test(u);
+  };
+
+  const parseIsoDuration = (str) => {
+    if (typeof str !== 'string') return null;
+    const m = /^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(str.trim());
+    if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return null;
+    const total = (m[1] ? Number(m[1]) * 3600 : 0) +
+                  (m[2] ? Number(m[2]) * 60 : 0) +
+                  (m[3] ? Number(m[3]) : 0);
+    return Number.isFinite(total) && total >= 0 ? total : null;
+  };
+
+  const formatIsoDuration = (sec) => sec === 0 ? 'PT0S' : 'PT' + sec.toFixed(3) + 'S';
+
+  const pruneMpd = (text) => {
+    if (typeof text !== 'string' || !text.includes('<MPD')) return text;
+    const mpdOpenMatch = /<MPD\b[^>]*>/i.exec(text);
+    if (!mpdOpenMatch || !/\btype\s*=\s*["']static["']/i.test(mpdOpenMatch[0])) return text;
+
+    const periodRe = /<Period\b[^>]*>[\s\S]*?<\/Period>/gi;
+    const matches = [];
+    let match;
+    while ((match = periodRe.exec(text)) !== null) {
+      matches.push({ start: match.index, end: match.index + match[0].length, xml: match[0] });
+    }
+    if (matches.length === 0) return text;
+
+    let removedCount = 0;
+    let keptCount = 0;
+    const replacements = [];
+    let cursor = 0;
+
+    for (let i = 0; i < matches.length; i++) {
+      const item = matches[i];
+      if (needleRe.test(item.xml)) {
+        removedCount++;
+        replacements.push({ start: item.start, end: item.end, xml: '' });
+        continue;
+      }
+      const openMatch = /^<Period\b[^>]*>/i.exec(item.xml);
+      if (!openMatch) return text;
+      const openTag = openMatch[0];
+      const durMatch = /\bduration\s*=\s*["']([^"']+)["']/i.exec(openTag);
+      const dur = durMatch ? parseIsoDuration(durMatch[1]) : null;
+      if (dur === null) return text;
+
+      const startAttrValue = formatIsoDuration(cursor);
+      const updatedOpenTag = /\bstart\s*=\s*["'][^"']*["']/i.test(openTag)
+        ? openTag.replace(/\bstart\s*=\s*["'][^"']*["']/i, 'start="' + startAttrValue + '"')
+        : openTag.slice(0, -1) + ' start="' + startAttrValue + '">';
+
+      replacements.push({
+        start: item.start,
+        end: item.end,
+        xml: updatedOpenTag + item.xml.slice(openTag.length)
+      });
+      cursor += dur;
+      keptCount++;
+    }
+
+    if (removedCount === 0 || keptCount === 0) return text;
+
+    let out = '';
+    let pos = 0;
+    for (let i = 0; i < replacements.length; i++) {
+      const rep = replacements[i];
+      out += text.slice(pos, rep.start) + rep.xml;
+      pos = rep.end;
+    }
+    out += text.slice(pos);
+
+    const nextTotal = formatIsoDuration(cursor);
+    out = out.replace(/<MPD\b[^>]*>/i, (mpdTag) => {
+      if (/\bmediaPresentationDuration\s*=\s*["'][^"']*["']/i.test(mpdTag)) {
+        return mpdTag.replace(
+          /\bmediaPresentationDuration\s*=\s*["'][^"']*["']/i,
+          'mediaPresentationDuration="' + nextTotal + '"'
+        );
+      }
+      return mpdTag;
+    });
+
+    return out;
+  };
+
+  const origFetch = window.fetch;
+  if (typeof origFetch !== 'function') return;
+
+  const wrappedFetch = function(input, init) {
+    const url = typeof input === 'string'
+      ? input
+      : (input && typeof input.url === 'string'
+          ? input.url
+          : (input && typeof input.href === 'string' ? input.href : ''));
+    const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    const promise = origFetch.apply(this, arguments);
+    if (method !== 'GET' || !isMpdUrl(url)) return promise;
+    return promise.then((resp) => {
+      try {
+        if (!resp || resp.ok === false || typeof resp.clone !== 'function') return resp;
+        return resp.clone().text().then((text) => {
+          const pruned = pruneMpd(text);
+          if (pruned === text) return resp;
+          let headers = resp.headers;
+          if (typeof Headers === 'function' && resp.headers) {
+            try {
+              const clonedHeaders = new Headers(resp.headers);
+              clonedHeaders.delete('content-length');
+              clonedHeaders.delete('content-encoding');
+              headers = clonedHeaders;
+            } catch (_) {}
+          }
+          const next = new Response(pruned, {
+            status: resp.status,
+            statusText: resp.statusText,
+            headers
+          });
+          if (resp.url) {
+            try { Object.defineProperty(next, 'url', { value: resp.url, configurable: true }); } catch (_) {}
+          }
+          return next;
+        }).catch(() => resp);
+      } catch (e) { return resp; }
+    });
+  };
+  try { Object.defineProperty(wrappedFetch, 'name', { value: origFetch.name || 'fetch', configurable: true }); } catch (e) {}
+  if (typeof origFetch.length === 'number') {
+    try { Object.defineProperty(wrappedFetch, 'length', { value: origFetch.length, configurable: true }); } catch (e) {}
+  }
+  try { wrappedFetch.toString = () => origFetch.toString(); } catch (e) {}
+  window.fetch = wrappedFetch;
+}
+
+/**
+ * Synchronizes Pluto TV VOD v3/session.json responses after ad periods are pruned
+ * from the static DASH manifest. Clears adBreaks, removes creative and trailing
+ * promo/bumper clips, and re-chains surviving content clips contiguously from
+ * streamStartTime. Leaves Live TV (streamType === 'channel') untouched.
+ */
+export function plutoVodSession() {
+  if (typeof Response !== 'function' || !Response.prototype || typeof Response.prototype.json !== 'function') {
+    return;
+  }
+
+  const cleanSession = (result) => {
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      Array.isArray(result) ||
+      !result.streamInfo ||
+      result.streamInfo.streamType !== 'episode' ||
+      !Array.isArray(result.adBreaks)
+    ) {
+      return result;
+    }
+
+    try {
+      result.adBreaks = [];
+      if (Array.isArray(result.clips) && result.clips.length > 0) {
+        const primary = result.clips.find(c => c && c.type === 'clip');
+        const primaryClipId = primary && primary.clipID ? primary.clipID : null;
+        const filtered = result.clips.filter(clip => {
+          if (!clip || typeof clip !== 'object') return false;
+          if (clip.type === 'creative') return false;
+          if (
+            primaryClipId &&
+            clip.clipID &&
+            clip.clipID !== primaryClipId &&
+            /(?:promo|bumper)/i.test(String(clip.name || ''))
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (filtered.length > 0) {
+          result.clips = filtered;
+          const baseMs = typeof result.streamStartTime === 'string' ? Date.parse(result.streamStartTime) : NaN;
+          if (Number.isFinite(baseMs)) {
+            let cursor = baseMs;
+            for (let i = 0; i < result.clips.length; i++) {
+              const clip = result.clips[i];
+              const origStart = Date.parse(clip.startTime);
+              const origEnd = Date.parse(clip.endTime);
+              if (Number.isFinite(origStart) && Number.isFinite(origEnd) && origEnd >= origStart) {
+                const dur = origEnd - origStart;
+                clip.startTime = new Date(cursor).toISOString();
+                clip.endTime = new Date(cursor + dur).toISOString();
+                cursor += dur;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return result;
+  };
+
+  const origResponseJson = Response.prototype.json;
+  const wrappedJson = function() {
+    const result = origResponseJson.apply(this, arguments);
+    return result && typeof result.then === 'function'
+      ? result.then(cleanSession)
+      : cleanSession(result);
+  };
+  try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+  if (typeof origResponseJson.length === 'number') {
+    try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+  }
+  try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+  try {
+    Object.defineProperty(Response.prototype, 'json', {
+      value: wrappedJson,
+      writable: true,
+      configurable: true
+    });
+  } catch (_) {
+    try { Response.prototype.json = wrappedJson; } catch (__) {}
+  }
+}
+
 
 /**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
@@ -2330,6 +2613,8 @@ export const SCRIPTLET_MAP = new Map([
   ['acis',                    abortCurrentScript], // uBlock alias
   ['prevent-element-src-loading', preventElementSrcLoading],
   ['m3u-prune',               m3uPrune],
+  ['mpd-prune',               mpdPrune],
+  ['pluto-vod-session',       plutoVodSession],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

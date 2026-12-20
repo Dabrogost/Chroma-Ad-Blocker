@@ -81,3 +81,9 @@ bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thek
 ! skips IMA ad breaks and does not trigger the ad-blocker gate when ima3.js
 ! or doubleclick.com are blocked.
 plex.tv##+js(json-prune, MediaContainer.Metadata.[].Ad)
+
+! Pluto TV: prune stitched VOD ad periods from static multi-period DASH manifests
+! and clear VOD adBreaks/creative clips from v3/session.json so playback, scrub bar,
+! and seeking stay synchronized without touching Live TV dynamic streams.
+pluto.tv##+js(mpd-prune, /id3\(p=clik\b|ad(?:%2F|[/])creative(?:%2F|[/])|_ad_bumper_/i, /[/]stitch[/]dash[/].*\.mpd(?:\?|$)/i)
+pluto.tv##+js(pluto-vod-session)
