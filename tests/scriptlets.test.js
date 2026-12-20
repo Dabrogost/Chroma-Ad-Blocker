@@ -429,6 +429,110 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Fandango at Home rules prune AVOD mid-roll spots while preserving pre-roll advertStreamingSessions and contentSearch definitions', () => {
+    const stripSecure = text => text.startsWith('/*-secure-') ? text.slice(10, -2) : text;
+    const advertResponse = {
+      _type: 'advertContentResponse',
+      advertContent: [{
+        _type: 'advertContent',
+        advertContentDefinitionId: ['78940'],
+        advertContentId: ['3'],
+        advertStreamingSessions: [{
+          _type: 'advertStreamingSessionList',
+          advertStreamingSession: [{
+            advertId: ['1235102'],
+            advertType: ['preRoll']
+          }]
+        }],
+        contentId: ['2302740'],
+        maxVideoQuality: ['hdx'],
+        midRollSpotSecond: ['681', '1553', '2409'],
+        state: ['created']
+      }],
+      status: ['success']
+    };
+    const expectedAdvertResponse = {
+      _type: 'advertContentResponse',
+      advertContent: [{
+        _type: 'advertContent',
+        advertContentDefinitionId: ['78940'],
+        advertContentId: ['3'],
+        advertStreamingSessions: [{
+          _type: 'advertStreamingSessionList',
+          advertStreamingSession: [{
+            advertId: ['1235102'],
+            advertType: ['preRoll']
+          }]
+        }],
+        contentId: ['2302740'],
+        maxVideoQuality: ['hdx'],
+        state: ['created']
+      }],
+      status: ['success']
+    };
+    const midRollResponse = {
+      _type: 'advertContent',
+      advertContentId: ['3'],
+      contentId: ['2302740'],
+      advertStreamingSessions: [{
+        _type: 'advertStreamingSessionList',
+        advertStreamingSession: [{ advertId: ['999999'], advertType: ['midRoll'] }]
+      }],
+      midRollSpotSecond: ['681', '1553']
+    };
+    const expectedMidRollResponse = {
+      _type: 'advertContent',
+      advertContentId: ['3'],
+      contentId: ['2302740'],
+      advertStreamingSessions: [{
+        _type: 'advertStreamingSessionList',
+        advertStreamingSession: [{ advertId: ['999999'], advertType: ['midRoll'] }]
+      }]
+    };
+    const contentSearchResponse = {
+      _type: 'contentList',
+      content: [{
+        _type: 'content',
+        contentId: ['2302740'],
+        advertContentDefinitions: [{
+          _type: 'advertContentDefinitionList',
+          advertContentDefinition: [{
+            _type: 'advertContentDefinition',
+            advertContentDefinitionId: ['78940'],
+            midRollSpotSecond: ['681', '1553', '2409'],
+            preRollEnabled: ['true']
+          }]
+        }]
+      }]
+    };
+
+    for (const host of ['athome.fandango.com', 'www.vudu.com', 'www.fandango.com', 'athome.fandango.com.example', 'notvudu.com']) {
+      const shouldPrune = host === 'athome.fandango.com' || host === 'www.vudu.com';
+      const { sandbox } = page(host);
+
+      sandbox.input = stripSecure(`/*-secure-${JSON.stringify(advertResponse)}*/`);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPrune ? expectedAdvertResponse : advertResponse,
+        `${host} advertContentResponse`
+      );
+
+      sandbox.input = stripSecure(`/*-secure-${JSON.stringify(midRollResponse)}*/`);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPrune ? expectedMidRollResponse : midRollResponse,
+        `${host} advertContentMidRollGet`
+      );
+
+      sandbox.input = stripSecure(`/*-secure-${JSON.stringify(contentSearchResponse)}*/`);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        contentSearchResponse,
+        `${host} contentSearch`
+      );
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

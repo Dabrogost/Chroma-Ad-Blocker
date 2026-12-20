@@ -97,3 +97,9 @@ primevideo.com,amazon.com,amazon.co.uk,amazon.de,amazon.ca,amazon.co.jp,amazon.f
 ||amazon.de/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.de
 ||amazon.co.jp/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.co.jp
 ||regolith.prime-video.amazon.dev/getAds$xhr,domain=primevideo.com|amazon.com|amazon.co.uk|amazon.de|amazon.ca|amazon.co.jp|amazon.fr|amazon.it|amazon.es|amazon.com.au
+
+! Fandango at Home (Vudu): prune AVOD midRollSpotSecond schedules from
+! advertContentResponse / advertContentMidRollGet JSON payloads while
+! preserving pre-roll advertStreamingSessions (enforced server-side via DRM
+! license entitlement) and contentSearch definitions.
+athome.fandango.com,vudu.com##+js(json-prune, advertContent.[].midRollSpotSecond midRollSpotSecond)

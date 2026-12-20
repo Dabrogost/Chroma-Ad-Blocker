@@ -339,6 +339,88 @@ async function primeVideoFixture(browser, hostname) {
   }
 }
 
+async function fandangoFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const advertResponse = {
+    _type: 'advertContentResponse',
+    advertContent: [{
+      _type: 'advertContent',
+      advertContentDefinitionId: ['78940'],
+      advertContentId: ['3'],
+      advertStreamingSessions: [{
+        _type: 'advertStreamingSessionList',
+        advertStreamingSession: [{ advertId: ['1235102'], advertType: ['preRoll'] }]
+      }],
+      contentId: ['2302740'],
+      midRollSpotSecond: ['681', '1553'],
+      state: ['created']
+    }],
+    status: ['success']
+  };
+  const midRollResponse = {
+    _type: 'advertContent',
+    advertContentId: ['3'],
+    contentId: ['2302740'],
+    advertStreamingSessions: [{
+      _type: 'advertStreamingSessionList',
+      advertStreamingSession: [{ advertId: ['999999'], advertType: ['midRoll'] }]
+    }],
+    midRollSpotSecond: ['681', '1553']
+  };
+  const contentSearchResponse = {
+    _type: 'contentList',
+    content: [{
+      _type: 'content',
+      contentId: ['2302740'],
+      advertContentDefinitions: [{
+        _type: 'advertContentDefinitionList',
+        advertContentDefinition: [{
+          _type: 'advertContentDefinition',
+          advertContentDefinitionId: ['78940'],
+          midRollSpotSecond: ['681', '1553']
+        }]
+      }]
+    }]
+  };
+  const html = `<!doctype html><html><head><script>
+    const stripSecure = s => s.startsWith('/*-secure-') ? s.slice(10, -2) : s;
+    const advertResp = JSON.parse(stripSecure(${JSON.stringify(`/*-secure-${JSON.stringify(advertResponse)}*/`)}));
+    const midRollResp = JSON.parse(stripSecure(${JSON.stringify(`/*-secure-${JSON.stringify(midRollResponse)}*/`)}));
+    const contentResp = JSON.parse(stripSecure(${JSON.stringify(`/*-secure-${JSON.stringify(contentSearchResponse)}*/`)}));
+    const ac = advertResp.advertContent[0];
+    const def = contentResp.content[0].advertContentDefinitions[0].advertContentDefinition[0];
+    window.__fandangoResult = {
+      status: advertResp.status[0],
+      advertId: ac.advertContentId[0],
+      hasAdvertSessions: Object.prototype.hasOwnProperty.call(ac, 'advertStreamingSessions'),
+      hasAdvertMidRolls: Object.prototype.hasOwnProperty.call(ac, 'midRollSpotSecond'),
+      midRollAdvertId: midRollResp.advertContentId[0],
+      hasMidRollSessions: Object.prototype.hasOwnProperty.call(midRollResp, 'advertStreamingSessions'),
+      hasMidRollSpots: Object.prototype.hasOwnProperty.call(midRollResp, 'midRollSpotSecond'),
+      hasContentDefId: def.advertContentDefinitionId[0] === '78940',
+      contentDefMidRollCount: def.midRollSpotSecond.length
+    };
+  </script></head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-fandango-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__fandangoResult'), 'fandango fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__fandangoResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -504,6 +586,37 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: ${JSON.stringify(initiator)}, tabId: -1
       })`);
       assert.equal(result.matchedRules.length, 0, `expected allow for ${url} from ${initiator}`);
+    }
+  });
+
+  await t.test('Fandango at Home prunes AVOD mid-roll spots while preserving pre-roll sessions and definitions', async () => {
+    for (const host of ['athome.fandango.com', 'www.vudu.com']) {
+      const result = await fandangoFixture(browser, host);
+      assert.deepEqual(result, {
+        status: 'success',
+        advertId: '3',
+        hasAdvertSessions: true,
+        hasAdvertMidRolls: false,
+        midRollAdvertId: '3',
+        hasMidRollSessions: true,
+        hasMidRollSpots: false,
+        hasContentDefId: true,
+        contentDefMidRollCount: 2
+      }, host);
+    }
+    for (const host of ['www.fandango.com', 'athome.fandango.com.example']) {
+      const result = await fandangoFixture(browser, host);
+      assert.deepEqual(result, {
+        status: 'success',
+        advertId: '3',
+        hasAdvertSessions: true,
+        hasAdvertMidRolls: true,
+        midRollAdvertId: '3',
+        hasMidRollSessions: true,
+        hasMidRollSpots: true,
+        hasContentDefId: true,
+        contentDefMidRollCount: 2
+      }, host);
     }
   });
 
