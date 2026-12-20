@@ -2288,6 +2288,223 @@ export function slingVodSsai() {
 
 
 /**
+ * Provides a minimal Google IMA SDK stub when ima3.js is blocked so players
+ * like videojs-ima initialize cleanly, receive an AdsManager, and immediately
+ * exit preroll via AD_ERROR without throwing ReferenceError: google is not
+ * defined or hanging videojs-contrib-ads.
+ */
+export function googleIma() {
+  const google = (window.google && typeof window.google === 'object')
+    ? window.google
+    : (window.google = {});
+  if (google.ima && typeof google.ima.AdsLoader === 'function') return;
+
+  const noop = () => {};
+
+  class ImaSdkSettings {
+    setLocale() {}
+    setVpaidMode() {}
+    setDisableFlashAds() {}
+    setDisableCustomPlaybackForIOS10Plus() {}
+    setPpid() {}
+    setFeatureFlags() {}
+    setNumRedirects() {}
+    setPlayerType() {}
+    setPlayerVersion() {}
+    setAutoPlayAdBreaks() {}
+    setCompanionBackfill() {}
+    setCookiesEnabled() {}
+    setSessionId() {}
+    getLocale() { return 'en'; }
+    getVpaidMode() { return ImaSdkSettings.VpaidMode.ENABLED; }
+    getCompanionBackfill() { return ImaSdkSettings.CompanionBackfillMode.ALWAYS; }
+    isCookiesEnabled() { return false; }
+  }
+  ImaSdkSettings.VpaidMode = { DISABLED: 0, ENABLED: 1, INSECURE: 2 };
+  ImaSdkSettings.CompanionBackfillMode = { ALWAYS: 'always', ON_MASTER_AD: 'on_master_ad' };
+
+  const settings = new ImaSdkSettings();
+  const ViewMode = { NORMAL: 'normal', FULLSCREEN: 'fullscreen' };
+
+  class AdError {
+    constructor(type, code, vastCode, message) {
+      this._type = type;
+      this._code = code;
+      this._vastCode = vastCode;
+      this._message = message;
+    }
+    getType() { return this._type; }
+    getErrorCode() { return this._code; }
+    getVastErrorCode() { return this._vastCode; }
+    getMessage() { return this._message; }
+    toString() { return `AdError ${this._code}: ${this._message}`; }
+  }
+
+  class AdErrorEvent {
+    constructor(error, userRequestContext) {
+      this._error = error;
+      this._userRequestContext = userRequestContext;
+    }
+    getError() { return this._error; }
+    getUserRequestContext() { return this._userRequestContext; }
+  }
+  AdErrorEvent.Type = { AD_ERROR: 'adError' };
+
+  const AdEvent = {
+    Type: {
+      LOADED: 'loaded',
+      STARTED: 'start',
+      COMPLETE: 'complete',
+      ALL_ADS_COMPLETED: 'allAdsCompleted',
+      CONTENT_PAUSE_REQUESTED: 'contentPauseRequested',
+      CONTENT_RESUME_REQUESTED: 'contentResumeRequested',
+      SKIPPED: 'skip',
+      AD_BREAK_READY: 'adBreakReady',
+      CLICK: 'click',
+      FIRST_QUARTILE: 'firstQuartile',
+      MIDPOINT: 'midpoint',
+      THIRD_QUARTILE: 'thirdQuartile',
+      PAUSED: 'pause',
+      RESUMED: 'resume',
+      USER_CLOSE: 'userClose',
+      VOLUME_CHANGED: 'volumeChange',
+      VOLUME_MUTED: 'mute',
+      AD_BUFFERING: 'adBuffering',
+      AD_PROGRESS: 'adProgress',
+      DURATION_CHANGE: 'durationChange',
+      IMPRESSION: 'impression',
+      LINEAR_CHANGED: 'linearChanged',
+      LOG: 'log',
+      SKIPPABLE_STATE_CHANGED: 'skippableStateChanged'
+    }
+  };
+
+  class AdDisplayContainer {
+    initialize() {}
+    destroy() {}
+  }
+
+  class AdsRequest {}
+  class AdsRenderingSettings {}
+
+  const dispatch = (listeners, type, evt) => {
+    const set = listeners.get(type);
+    if (!set) return false;
+    let called = false;
+    for (const fn of Array.from(set)) {
+      if (typeof fn !== 'function') continue;
+      called = true;
+      try { fn(evt); } catch (_) {}
+    }
+    return called;
+  };
+
+  const addListener = (listeners, type, fn) => {
+    if (typeof fn !== 'function') return;
+    let set = listeners.get(type);
+    if (!set) {
+      set = new Set();
+      listeners.set(type, set);
+    }
+    set.add(fn);
+  };
+
+  const removeListener = (listeners, type, fn) => {
+    const set = listeners.get(type);
+    if (set) set.delete(fn);
+  };
+
+  class AdsManager {
+    constructor() {
+      this._listeners = new Map();
+      this._volume = 1;
+    }
+    addEventListener(type, fn) { addListener(this._listeners, type, fn); }
+    removeEventListener(type, fn) { removeListener(this._listeners, type, fn); }
+    init() {}
+    stop() {}
+    pause() {}
+    resume() {}
+    skip() {}
+    discardAdBreak() {}
+    collapse() {}
+    resize() {}
+    destroy() {}
+    updateAdsRenderingSettings() {}
+    setVolume(v) { this._volume = v; }
+    getVolume() { return this._volume; }
+    getRemainingTime() { return 0; }
+    getCuePoints() { return []; }
+    isCustomClickTrackingUsed() { return false; }
+    isCustomPlaybackUsed() { return false; }
+    start() {
+      const evt = new AdErrorEvent(
+        new AdError('adPlayError', 1009, 1009, 'Ad playback skipped'),
+        {}
+      );
+      dispatch(this._listeners, AdErrorEvent.Type.AD_ERROR, evt);
+    }
+  }
+
+  class AdsManagerLoadedEvent {
+    constructor(adsManager, userRequestContext) {
+      this._adsManager = adsManager;
+      this._userRequestContext = userRequestContext;
+    }
+    getAdsManager() { return this._adsManager; }
+    getUserRequestContext() { return this._userRequestContext; }
+  }
+  AdsManagerLoadedEvent.Type = { ADS_MANAGER_LOADED: 'adsManagerLoaded' };
+
+  class AdsLoader {
+    constructor() {
+      this._listeners = new Map();
+    }
+    getSettings() { return settings; }
+    addEventListener(type, fn) { addListener(this._listeners, type, fn); }
+    removeEventListener(type, fn) { removeListener(this._listeners, type, fn); }
+    contentComplete() {}
+    destroy() {}
+    requestAds(_adsRequest, userRequestContext) {
+      const ctx = userRequestContext || {};
+      Promise.resolve().then(() => {
+        const loaded = new AdsManagerLoadedEvent(new AdsManager(), ctx);
+        const handled = dispatch(
+          this._listeners,
+          AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED,
+          loaded
+        );
+        if (!handled) {
+          const errEvt = new AdErrorEvent(
+            new AdError('adLoadError', 1009, 1009, 'Ad playback skipped'),
+            ctx
+          );
+          dispatch(this._listeners, AdErrorEvent.Type.AD_ERROR, errEvt);
+        }
+      });
+    }
+  }
+
+  noop();
+  google.ima = {
+    VERSION: '3.600.0',
+    settings,
+    ImaSdkSettings,
+    AdDisplayContainer,
+    AdsLoader,
+    AdsRequest,
+    AdsRenderingSettings,
+    AdsManager,
+    AdsManagerLoadedEvent,
+    AdErrorEvent,
+    AdError,
+    AdEvent,
+    ViewMode
+  };
+}
+
+
+/**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
  * wasn't already at the desired value. Used to push consent walls into
  * their dismissed state on first visit.
@@ -2697,6 +2914,7 @@ export const SCRIPTLET_MAP = new Map([
   ['mpd-prune',               mpdPrune],
   ['pluto-vod-session',       plutoVodSession],
   ['sling-vod-ssai',          slingVodSsai],
+  ['google-ima',              googleIma],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

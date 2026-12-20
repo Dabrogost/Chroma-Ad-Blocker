@@ -531,6 +531,66 @@ async function midnightPulpFixture(browser, hostname) {
   }
 }
 
+async function filmzieFixture(browser, hostname, expectGptHidden = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div id="chroma-bait" class="pub300x250 pub300x250m pub728x90 text-ad textAd textad textads text-ads text-ad-links" style="width: 1000px !important; height: 1000px !important; position: absolute !important; left: -10000px !important; top: -1000px !important; display: block !important"></div>
+    <div id="div-gpt-leaderboard-top" style="width: 728px; height: 90px"></div>
+    <script>
+      (async () => {
+        const readState = () => {
+          const bait = document.getElementById('chroma-bait');
+          const gpt = document.getElementById('div-gpt-leaderboard-top');
+          return {
+            baitHidden: !bait || getComputedStyle(bait).display === 'none' || getComputedStyle(bait).visibility === 'hidden' || bait.offsetHeight === 0,
+            gptHidden: !gpt || getComputedStyle(gpt).display === 'none'
+          };
+        };
+        let imaStub = false;
+        if (window.google && window.google.ima && typeof window.google.ima.AdsLoader === 'function') {
+          imaStub = await new Promise((resolve) => {
+            const ima = window.google.ima;
+            const loader = new ima.AdsLoader(new ima.AdDisplayContainer({}, {}));
+            loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, (evt) => {
+              const mgr = evt.getAdsManager({}, new ima.AdsRenderingSettings());
+              mgr.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, () => resolve(true));
+              mgr.init(640, 360);
+              mgr.start();
+            });
+            loader.requestAds(new ima.AdsRequest(), {});
+            setTimeout(() => resolve(false), 1000);
+          });
+        }
+        window.__filmzieRead = readState;
+        window.__filmzieImaStub = imaStub;
+      })();
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-filmzie-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__filmzieRead === "function"'), 'filmzie fixture ready');
+    if (expectGptHidden) {
+      await waitFor(() => evaluate(cdp, page.sessionId, 'window.__filmzieRead().gptHidden === true'), 'filmzie GPT slot hidden');
+    } else {
+      await waitFor(() => evaluate(cdp, page.sessionId, 'window.__filmzieRead().baitHidden === true'), 'control bait hidden by generic cosmetics');
+    }
+    return await evaluate(cdp, page.sessionId, '({ ...window.__filmzieRead(), imaStub: window.__filmzieImaStub })');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -784,6 +844,53 @@ test('bundled site rules in Chrome', async (t) => {
         hasBumper: true
       }, host);
     }
+  });
+
+  await t.test('Filmzie preserves DetectAdblock bait, stubs Google IMA, hides GPT slots, and scopes network rules', async () => {
+    for (const host of ['filmzie.com', 'www.filmzie.com']) {
+      const result = await filmzieFixture(browser, host, true);
+      assert.deepEqual(result, {
+        baitHidden: false,
+        gptHidden: true,
+        imaStub: true
+      }, host);
+    }
+    const control = await filmzieFixture(browser, 'filmzie.com.example');
+    assert.equal(control.imaStub, false);
+    assert.equal(control.baitHidden, true);
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    const nuloadBlocked = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://www.nuload.net/filmzie/ad.js', type: 'script',
+      initiator: 'https://filmzie.com', tabId: -1
+    })`);
+    assert.ok(nuloadBlocked.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'), 'expected nuload.net blocked on filmzie.com');
+
+    const vmapBlocked = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://filmzie.com/api/v1/video/stream/abc/ad/vmap?platform=web', type: 'xmlhttprequest',
+      initiator: 'https://filmzie.com', tabId: -1
+    })`);
+    assert.ok(vmapBlocked.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'), 'expected VMAP endpoint blocked on filmzie.com');
+
+    const probeOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://filmzie.com/js/ads.js', type: 'script',
+      initiator: 'https://filmzie.com', tabId: -1
+    })`);
+    assert.ok(
+      probeOutcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'allow'),
+      'expected /js/ads.js probe to match allow rule on filmzie.com'
+    );
+
+    const nuloadOther = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://www.nuload.net/filmzie/ad.js', type: 'script',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.ok(
+      !nuloadOther.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+      'expected Filmzie-scoped nuload.net rule not to block unrelated initiator'
+    );
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {

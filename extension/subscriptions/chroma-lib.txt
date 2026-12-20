@@ -113,3 +113,12 @@ sling.com##+js(sling-vod-ssai)
 ! videojs-ima / videojs-contrib-ads (which hangs when ima3.js is blocked) and
 ! plays the HLS stream directly.
 midnightpulp.com##+js(json-prune, cuepoints pre_roll_url mid_roll_url bumper_url)
+
+! Filmzie: allow first-party DetectAdblock /js/ads.js probe, stub Google IMA
+! so videojs-ima exits preroll cleanly when ima3.js is blocked, block the
+! nuload.net ad wrapper and Filmzie VMAP ad endpoint, and hide empty GPT slots.
+@@||filmzie.com/js/ads.js$script,domain=filmzie.com
+||nuload.net^$domain=filmzie.com
+||filmzie.com/api/v1/video/stream/*/ad/vmap$xhr,domain=filmzie.com
+filmzie.com##[id^="div-gpt-"]
+filmzie.com##+js(google-ima)

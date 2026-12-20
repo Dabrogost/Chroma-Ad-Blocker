@@ -659,6 +659,66 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Filmzie rules stub Google IMA, allow /js/ads.js, block nuload/VMAP, and hide GPT slots', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const allowProbe = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||filmzie.com/js/ads.js');
+    assert.ok(allowProbe, 'must allow /js/ads.js probe');
+    assert.strictEqual(allowProbe.action?.type, 'allow');
+    assert.deepStrictEqual(plain(allowProbe.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(allowProbe.condition?.initiatorDomains), ['filmzie.com']);
+
+    const blockNuload = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||nuload.net^');
+    assert.ok(blockNuload, 'must block nuload.net');
+    assert.strictEqual(blockNuload.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockNuload.condition?.initiatorDomains), ['filmzie.com']);
+
+    const blockVmap = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||filmzie.com/api/v1/video/stream/*/ad/vmap');
+    assert.ok(blockVmap, 'must block Filmzie VMAP endpoint');
+    assert.strictEqual(blockVmap.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockVmap.condition?.resourceTypes), ['xmlhttprequest']);
+    assert.deepStrictEqual(plain(blockVmap.condition?.initiatorDomains), ['filmzie.com']);
+
+    const gptCosmetic = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '[id^="div-gpt-"]' && rule.domains?.includes('filmzie.com') && !rule.isException
+    );
+    assert.ok(gptCosmetic, 'must hide GPT slots on filmzie.com');
+
+    for (const host of ['filmzie.com', 'www.filmzie.com', 'notfilmzie.com', 'filmzie.com.example']) {
+      const shouldStub = host === 'filmzie.com' || host === 'www.filmzie.com';
+      const { sandbox } = page(host, { google: { cast: { ok: true } } });
+      assert.strictEqual(vm.runInContext('window.google.cast.ok', sandbox), true, host);
+      if (!shouldStub) {
+        assert.strictEqual(vm.runInContext('window.google.ima', sandbox), undefined, host);
+        continue;
+      }
+
+      const result = await vm.runInContext(`new Promise((resolve) => {
+        const ima = window.google.ima;
+        const container = new ima.AdDisplayContainer({}, {});
+        container.initialize();
+        const loader = new ima.AdsLoader(container);
+        const errors = [];
+        let cuePoints = null;
+        loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, (evt) => {
+          const mgr = evt.getAdsManager({}, new ima.AdsRenderingSettings());
+          cuePoints = mgr.getCuePoints();
+          mgr.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, (e) => {
+            errors.push(e.getError().getErrorCode());
+          });
+          mgr.init(640, 360);
+          mgr.start();
+          mgr.destroy();
+          mgr.start();
+          resolve({ cuePoints, errors });
+        });
+        loader.requestAds(new ima.AdsRequest(), {});
+      })`, sandbox);
+      assert.deepStrictEqual(plain(result), { cuePoints: [], errors: [1009, 1009] }, host);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -1917,6 +1977,61 @@ test('scriptlet native wrapper camouflage', async (t) => {
       () => vm.runInContext('new Response(null, badErr).json()', sandbox),
       { name: 'SyntaxError', message: 'Unexpected token' }
     );
+  });
+
+  await t.test('google-ima preserves existing google namespace, respects existing AdsLoader, and dispatches clean AD_ERROR flows', async () => {
+    // Existing google.ima.AdsLoader must not be overwritten.
+    const existingLoader = function ExistingLoader() {};
+    const existingSandbox = runScriptlet('googleIma', [], {
+      google: { cast: { ok: true }, ima: { AdsLoader: existingLoader } }
+    });
+    assert.strictEqual(existingSandbox.google.ima.AdsLoader, existingLoader);
+    assert.strictEqual(existingSandbox.google.cast.ok, true);
+
+    const sandbox = runScriptlet('googleIma', [], { google: { cast: { ok: true } } });
+    assert.strictEqual(sandbox.google.cast.ok, true);
+
+    const mgrResult = await vm.runInContext(`new Promise((resolve) => {
+      const ima = window.google.ima;
+      const loader = new ima.AdsLoader(new ima.AdDisplayContainer({}, {}));
+      const events = [];
+      const ignored = () => events.push('should-not-fire');
+      loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, ignored);
+      loader.removeEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, ignored);
+      loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, (evt) => {
+        const mgr = evt.getAdsManager();
+        mgr.setVolume(0.25);
+        mgr.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, (errEvt) => {
+          events.push(errEvt.getError().getErrorCode());
+          resolve({
+            volume: mgr.getVolume(),
+            cuePoints: mgr.getCuePoints(),
+            remaining: mgr.getRemainingTime(),
+            events
+          });
+        });
+        mgr.init(640, 360);
+        mgr.start();
+      });
+      loader.requestAds(new ima.AdsRequest(), {});
+    })`, sandbox);
+    assert.deepStrictEqual(plain(mgrResult), {
+      volume: 0.25,
+      cuePoints: [],
+      remaining: 0,
+      events: [1009]
+    });
+
+    // Fallback AD_ERROR when no ADS_MANAGER_LOADED listener is registered.
+    const fallbackCode = await vm.runInContext(`new Promise((resolve) => {
+      const ima = window.google.ima;
+      const loader = new ima.AdsLoader(new ima.AdDisplayContainer({}, {}));
+      loader.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, (errEvt) => {
+        resolve(errEvt.getError().getErrorCode());
+      });
+      loader.requestAds(new ima.AdsRequest(), {});
+    })`, sandbox);
+    assert.strictEqual(fallbackCode, 1009);
   });
 
   await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {
