@@ -906,6 +906,212 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Hulu VOD rules prune DASH SSAI ad periods over XHR and clear v6/playlist breaks and pause ads without touching Live TV or lookalikes', async () => {
+    const vodMpd = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:hulu="urn:com:hulu:schema:mpd:2015" type="static" mediaPresentationDuration="PT1593.842S">',
+      '<Period id="ad-bumper-0-0-0" duration="PT5.005S" start="PT0.000S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="bumper"></hulu:SegmentType></Period>',
+      '<Period id="ad-1-0-0" duration="PT30.030S" start="PT5.005S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+      '<Period id="content-0" duration="PT836.836S" start="PT35.035S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+      '<Period id="ad-2-0-0" duration="PT30.030S" start="PT871.871S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+      '<Period id="content-1" duration="PT691.941S" start="PT901.901S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+      '</MPD>'
+    ].join('');
+    const liveMpd = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:hulu="urn:com:hulu:schema:mpd:2015" type="dynamic">',
+      '<Period id="ad-1-0-0" duration="PT30.030S" start="PT0.000S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+      '<Period id="content-0" duration="PT836.836S" start="PT30.030S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+      '</MPD>'
+    ].join('');
+
+    const playlistPayload = {
+      asset_playback_type: 'VOD',
+      use_manifest_breaks: false,
+      stream_url: 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc',
+      wv_server: 'https://hulu.playback.edge.bamgrid.com/widevine-hulu/v1/hulu/vod/obtain-license/500686788',
+      video_metadata: { length: 1528777 },
+      breaks: [
+        { pod: 0, type: 'AdBreakInfo', pos: 0, duration: 30030 },
+        { pod: 1, type: 'AdBreakInfo', pos: 836836, duration: 30030 }
+      ],
+      custom_breaks_data: [{ asset_id: '1', pod: 1, type: 'AD' }],
+      pause_ads: { minSecondsBetweenAds: 300, creatives: [{ id: 'p1' }] },
+      sauron_id: 'sid'
+    };
+    const expectedPrunedPlaylist = {
+      asset_playback_type: 'VOD',
+      use_manifest_breaks: false,
+      stream_url: 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc',
+      wv_server: 'https://hulu.playback.edge.bamgrid.com/widevine-hulu/v1/hulu/vod/obtain-license/500686788',
+      video_metadata: { length: 1528777 },
+      breaks: [],
+      custom_breaks_data: [],
+      sauron_id: 'sid'
+    };
+
+    class MockXHR {
+      constructor() { this.readyState = 0; this.status = 200; this.responseType = 'text'; this._ls = []; }
+      open(method, url) { this._method = method; this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {
+        const body = this._url.includes('/live/dash/') ? liveMpd : vodMpd;
+        this.readyState = 4;
+        this.responseText = body;
+        this.response = body;
+        for (const fn of this._ls) fn();
+      }
+    }
+
+    for (const host of ['www.hulu.com', 'hulu.com', 'nothulu.com', 'hulu.com.example']) {
+      const shouldPatch = host === 'www.hulu.com' || host === 'hulu.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { XMLHttpRequest: MockXHR, Response: MockResponse });
+
+      const vodOut = vm.runInContext(`(() => {
+        const x = new window.XMLHttpRequest();
+        x.open('GET', 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc');
+        x.responseType = 'text';
+        x.send();
+        return x.responseText;
+      })()`, sandbox);
+      if (shouldPatch) {
+        assert.ok(!vodOut.includes('id="ad-bumper-0-0-0"') && !vodOut.includes('id="ad-1-0-0"') && !vodOut.includes('id="ad-2-0-0"'), `${host} ad and bumper periods removed`);
+        assert.ok(vodOut.includes('<Period id="content-0" duration="PT836.836S" start="PT0S">'), `${host} content-0 retimed`);
+        assert.ok(vodOut.includes('<Period id="content-1" duration="PT691.941S" start="PT836.836S">'), `${host} content-1 retimed`);
+        assert.ok(vodOut.includes('mediaPresentationDuration="PT1528.777S"'), `${host} duration updated`);
+      } else {
+        assert.strictEqual(vodOut, vodMpd, `${host} VOD MPD untouched`);
+      }
+
+      const liveOut = vm.runInContext(`(() => {
+        const x = new window.XMLHttpRequest();
+        x.open('GET', 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/live/dash/chan1/manifest.mpd');
+        x.responseType = 'text';
+        x.send();
+        return x.responseText;
+      })()`, sandbox);
+      assert.strictEqual(liveOut, liveMpd, `${host} live URL untouched`);
+
+      const dynamicOnVodUrl = vm.runInContext(`(() => {
+        const x = new window.XMLHttpRequest();
+        x.open('GET', 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/live-style/manifest.mpd');
+        x.responseType = 'text';
+        const origSend = x.send.bind(x);
+        x.send = () => { x.readyState = 4; x.responseText = ${JSON.stringify(liveMpd)}; x.response = ${JSON.stringify(liveMpd)}; for (const fn of x._ls) fn(); };
+        x.send();
+        return x.responseText;
+      })()`, sandbox);
+      assert.strictEqual(dynamicOnVodUrl, liveMpd, `${host} dynamic MPD untouched`);
+
+      sandbox.input = JSON.stringify(playlistPayload);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPatch ? expectedPrunedPlaylist : playlistPayload,
+        `${host} JSON.parse playlist`
+      );
+      sandbox.rawPayload = playlistPayload;
+      assert.deepStrictEqual(
+        plain(await vm.runInContext('new Response(rawPayload).json()', sandbox)),
+        shouldPatch ? expectedPrunedPlaylist : playlistPayload,
+        `${host} Response.json playlist`
+      );
+    }
+  });
+
+  await t.test('Disney+ rules prune SGAI adSession, insertion points, and break enforcement while preserving stream.insertion and playback metadata', async () => {
+    const ctrRegular = {
+      stream: {
+        streamingType: 'VOD',
+        sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/main.m3u8' } }],
+        editorial: [{ label: 'up_next', offsetMillis: 5523208 }],
+        playbackRights: { contentType: 'vod' },
+        adsQos: { subscriptionType: 'ADS_REQUIRED', assetInsertionStrategy: 'SGAI' },
+        insertion: {
+          mode: 'SGAI',
+          adSession: {
+            id: 's1',
+            getPodUrl: 'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/s1/vod',
+            getPauseUrl: 'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/s1/pause'
+          },
+          points: [
+            {
+              id: 'INT-0',
+              offset: 0,
+              placement: 'PREROLL',
+              content: [
+                { type: 'AD_SERVICE_CONTENT', playoutRequired: true },
+                { type: 'AUXILIARY_CONTENT', subtype: 'BRAND_BUMPER' }
+              ]
+            },
+            {
+              id: 'INT-2',
+              offset: 1361000,
+              placement: 'MIDROLL',
+              content: [{ type: 'AD_SERVICE_CONTENT', playoutRequired: true, midrollIndex: 1 }]
+            }
+          ],
+          breaks: [
+            { content: 'PASSTHROUGH_ADS', seekEnforcementRequired: true },
+            { content: 'SLATE', seekEnforcementRequired: true }
+          ],
+          seekEnforcementBehaviors: { default: { playoutRequired: false } }
+        }
+      }
+    };
+    const expectedPruned = {
+      stream: {
+        streamingType: 'VOD',
+        sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/main.m3u8' } }],
+        editorial: [{ label: 'up_next', offsetMillis: 5523208 }],
+        playbackRights: { contentType: 'vod' },
+        adsQos: { subscriptionType: 'ADS_REQUIRED', assetInsertionStrategy: 'SGAI' },
+        insertion: {
+          mode: 'SGAI',
+          points: [],
+          breaks: [],
+          seekEnforcementBehaviors: { default: { playoutRequired: false } }
+        }
+      }
+    };
+    const adFreePayload = {
+      stream: {
+        sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/adfree.m3u8' } }],
+        adsQos: { subscriptionType: 'NO_ADS_REQUIRED', assetInsertionStrategy: 'NONE' }
+      }
+    };
+
+    for (const host of ['www.disneyplus.com', 'disneyplus.com', 'notdisneyplus.com', 'disneyplus.com.example']) {
+      const shouldPrune = host === 'www.disneyplus.com' || host === 'disneyplus.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      for (const [label, before, after] of [
+        ['ctr-regular', ctrRegular, expectedPruned],
+        ['ad-free', adFreePayload, adFreePayload]
+      ]) {
+        sandbox.input = JSON.stringify(before);
+        assert.deepStrictEqual(
+          plain(vm.runInContext('JSON.parse(input)', sandbox)),
+          shouldPrune ? after : before,
+          `${host} JSON.parse ${label}`
+        );
+        sandbox.rawPayload = before;
+        assert.deepStrictEqual(
+          plain(await vm.runInContext('new Response(rawPayload).json()', sandbox)),
+          shouldPrune ? after : before,
+          `${host} Response.json ${label}`
+        );
+      }
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -2022,6 +2228,68 @@ test('scriptlet native wrapper camouflage', async (t) => {
     const untouchedFetch = noopWin.fetch;
     const badSandbox = runScriptlet('mpdPrune', ['clik', '/bad[/'], noopWin);
     assert.strictEqual(badSandbox.window.fetch, untouchedFetch);
+
+    class MockXHR {
+      static UNSENT = 0;
+      static OPENED = 1;
+      static HEADERS_RECEIVED = 2;
+      static LOADING = 3;
+      static DONE = 4;
+      constructor() { this.readyState = 0; this.status = 200; this.responseType = ''; this._ls = []; }
+      open(method, url) { this._method = method; this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {
+        this.readyState = 4;
+        const body = map[this._url].body;
+        if (this.responseType === 'arraybuffer') {
+          this.response = new TextEncoder().encode(body).buffer;
+        } else {
+          this.responseText = body;
+          this.response = body;
+        }
+        for (const fn of this._ls) fn();
+      }
+    }
+    const xhrSandbox = runScriptlet('mpdPrune', ['/id3\\(p=clik\\b|ad%2Fcreative%2F/gi', '/\\.mpd(?:\\?|$)/gy'], {
+      XMLHttpRequest: MockXHR,
+      TextDecoder,
+      TextEncoder
+    });
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.name', xhrSandbox), 'MockXHR');
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.DONE', xhrSandbox), 4);
+
+    const xhrText = vm.runInContext(`(() => {
+      const x = new window.XMLHttpRequest();
+      x.open('GET', 'https://example.com/vod/main.mpd');
+      x.responseType = 'text';
+      x.send();
+      const first = x.responseText;
+      x.open('GET', 'https://example.com/live/main.mpd');
+      x.send();
+      return { first, reused: x.responseText };
+    })()`, xhrSandbox);
+    assert.ok(xhrText.first.includes('mediaPresentationDuration="PT70.000S"'));
+    assert.ok(!xhrText.first.includes('id="a1"'));
+    assert.strictEqual(xhrText.reused, dynamicMpd);
+
+    const xhrBypass = vm.runInContext(`(() => {
+      const x = new window.XMLHttpRequest();
+      x.open('POST', 'https://example.com/vod/main.mpd');
+      x.responseType = 'text';
+      x.send();
+      return x.responseText;
+    })()`, xhrSandbox);
+    assert.strictEqual(xhrBypass, staticMpd);
+
+    const xhrBuf = vm.runInContext(`(() => {
+      const x = new window.XMLHttpRequest();
+      x.open('GET', 'https://example.com/vod/main.mpd');
+      x.responseType = 'arraybuffer';
+      x.send();
+      return new TextDecoder('utf-8').decode(x.response);
+    })()`, xhrSandbox);
+    assert.ok(xhrBuf.includes('mediaPresentationDuration="PT70.000S"'));
+    assert.ok(!xhrBuf.includes('id="a1"') && !xhrBuf.includes('id="a2"'));
   });
 
   await t.test('pluto-vod-session clears episode adBreaks, removes creative/promo clips, and preserves live sessions and errors', async () => {

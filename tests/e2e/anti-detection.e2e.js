@@ -698,6 +698,168 @@ async function justwatchFixture(browser, hostname, expectMrrHidden = false) {
   }
 }
 
+async function huluFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const vodMpd = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:hulu="urn:com:hulu:schema:mpd:2015" type="static" mediaPresentationDuration="PT1593.842S">',
+    '<Period id="ad-bumper-0-0-0" duration="PT5.005S" start="PT0.000S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="bumper"></hulu:SegmentType></Period>',
+    '<Period id="ad-1-0-0" duration="PT30.030S" start="PT5.005S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+    '<Period id="content-0" duration="PT836.836S" start="PT35.035S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+    '<Period id="ad-2-0-0" duration="PT30.030S" start="PT871.871S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+    '<Period id="content-1" duration="PT691.941S" start="PT901.901S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+    '</MPD>'
+  ].join('');
+  const liveMpd = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:hulu="urn:com:hulu:schema:mpd:2015" type="dynamic">',
+    '<Period id="ad-1-0-0" duration="PT30.030S" start="PT0.000S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+    '<Period id="content-0" duration="PT836.836S" start="PT30.030S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+    '</MPD>'
+  ].join('');
+  const playlistPayload = {
+    asset_playback_type: 'VOD',
+    use_manifest_breaks: false,
+    stream_url: 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc',
+    wv_server: 'https://hulu.playback.edge.bamgrid.com/widevine-hulu/v1/hulu/vod/obtain-license/500686788',
+    breaks: [
+      { pod: 0, type: 'AdBreakInfo', pos: 0, duration: 30030 },
+      { pod: 1, type: 'AdBreakInfo', pos: 836836, duration: 30030 }
+    ],
+    custom_breaks_data: [{ asset_id: '1', pod: 1, type: 'AD' }],
+    pause_ads: { minSecondsBetweenAds: 300, creatives: [{ id: 'p1' }] }
+  };
+  const html = `<!doctype html><html><head><script>
+    (async () => {
+      const fetchXhr = (url) => new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', url);
+        xhr.responseType = 'text';
+        xhr.addEventListener('load', () => resolve(xhr.responseText || ''));
+        xhr.send();
+      });
+      const vod = await fetchXhr('/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc');
+      const live = await fetchXhr('/hulu/v2/live/dash/chan1/manifest.mpd');
+      const pl = await new Response(${JSON.stringify(JSON.stringify(playlistPayload))}, {
+        headers: { 'content-type': 'application/json' }
+      }).json();
+      const durMatch = /mediaPresentationDuration="([^"]+)"/.exec(vod);
+      window.__huluResult = {
+        vodHasBumperPeriod: vod.includes('value="bumper"'),
+        vodHasAdPeriod: vod.includes('value="ad"'),
+        vodHasContent0AtZero: vod.includes('<Period id="content-0" duration="PT836.836S" start="PT0S">'),
+        vodHasContent1Retimed: vod.includes('<Period id="content-1" duration="PT691.941S" start="PT836.836S">'),
+        vodTotalDuration: durMatch ? durMatch[1] : null,
+        liveHasAdPeriod: live.includes('value="ad"'),
+        breaksLength: Array.isArray(pl.breaks) ? pl.breaks.length : -1,
+        customBreaksLength: Array.isArray(pl.custom_breaks_data) ? pl.custom_breaks_data.length : -1,
+        hasPauseAds: Object.prototype.hasOwnProperty.call(pl, 'pause_ads'),
+        hasStreamUrl: !!pl.stream_url,
+        hasWvServer: !!pl.wv_server
+      };
+    })();
+  </script></head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    const isDocument = event.resourceType === 'Document';
+    const isLive = event.request.url.includes('/live/dash/');
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: isDocument ? 'text/html' : 'application/dash+xml' }],
+      body: Buffer.from(isDocument ? html : (isLive ? liveMpd : vodMpd)).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-hulu-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__huluResult'), 'hulu fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__huluResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function disneyPlusFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const ctrRegular = {
+    stream: {
+      streamingType: 'VOD',
+      sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/main.m3u8' } }],
+      editorial: [{ label: 'up_next', offsetMillis: 5523208 }],
+      playbackRights: { contentType: 'vod' },
+      adsQos: { subscriptionType: 'ADS_REQUIRED', assetInsertionStrategy: 'SGAI' },
+      insertion: {
+        mode: 'SGAI',
+        adSession: {
+          id: 's1',
+          getPodUrl: 'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/s1/vod',
+          getPauseUrl: 'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/s1/pause'
+        },
+        points: [
+          {
+            id: 'INT-0',
+            offset: 0,
+            placement: 'PREROLL',
+            content: [{ type: 'AD_SERVICE_CONTENT', playoutRequired: true }]
+          },
+          {
+            id: 'INT-2',
+            offset: 1361000,
+            placement: 'MIDROLL',
+            content: [{ type: 'AD_SERVICE_CONTENT', playoutRequired: true, midrollIndex: 1 }]
+          }
+        ],
+        breaks: [
+          { content: 'PASSTHROUGH_ADS', seekEnforcementRequired: true },
+          { content: 'SLATE', seekEnforcementRequired: true }
+        ],
+        seekEnforcementBehaviors: { default: { playoutRequired: false } }
+      }
+    }
+  };
+  const html = `<!doctype html><html><head><script>
+    (async () => {
+      const parsed = JSON.parse(${JSON.stringify(JSON.stringify(ctrRegular))});
+      const viaResp = await new Response(${JSON.stringify(JSON.stringify(ctrRegular))}, {
+        headers: { 'content-type': 'application/json' }
+      }).json();
+      const ins = parsed.stream && parsed.stream.insertion;
+      const rIns = viaResp.stream && viaResp.stream.insertion;
+      window.__dpResult = {
+        hasInsertionObject: !!ins && typeof ins === 'object',
+        mode: ins ? ins.mode : null,
+        hasAdSession: !!ins && Object.prototype.hasOwnProperty.call(ins, 'adSession'),
+        pointsLength: ins && Array.isArray(ins.points) ? ins.points.length : -1,
+        breaksLength: ins && Array.isArray(ins.breaks) ? ins.breaks.length : -1,
+        hasSources: Array.isArray(parsed.stream.sources) && parsed.stream.sources.length === 1,
+        hasEditorial: Array.isArray(parsed.stream.editorial) && parsed.stream.editorial.length === 1,
+        viaResponsePointsLength: rIns && Array.isArray(rIns.points) ? rIns.points.length : -1,
+        viaResponseHasAdSession: !!rIns && Object.prototype.hasOwnProperty.call(rIns, 'adSession')
+      };
+    })();
+  </script></head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-disneyplus-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__dpResult'), 'disneyplus fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__dpResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -1064,6 +1226,83 @@ test('bundled site rules in Chrome', async (t) => {
       !srAssetsOther.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
       'expected sr-assets2.justwatch.com rule not to block unrelated initiator'
     );
+  });
+
+  await t.test('Hulu VOD prunes DASH SSAI ad periods over XHR and clears v6/playlist breaks and pause ads without touching Live TV', async () => {
+    for (const host of ['www.hulu.com', 'hulu.com']) {
+      const result = await huluFixture(browser, host);
+      assert.deepEqual(result, {
+        vodHasBumperPeriod: false,
+        vodHasAdPeriod: false,
+        vodHasContent0AtZero: true,
+        vodHasContent1Retimed: true,
+        vodTotalDuration: 'PT1528.777S',
+        liveHasAdPeriod: true,
+        breaksLength: 0,
+        customBreaksLength: 0,
+        hasPauseAds: false,
+        hasStreamUrl: true,
+        hasWvServer: true
+      }, host);
+    }
+    for (const host of ['hulu.com.example', 'nothulu.com']) {
+      const result = await huluFixture(browser, host);
+      assert.deepEqual(result, {
+        vodHasBumperPeriod: true,
+        vodHasAdPeriod: true,
+        vodHasContent0AtZero: false,
+        vodHasContent1Retimed: false,
+        vodTotalDuration: 'PT1593.842S',
+        liveHasAdPeriod: true,
+        breaksLength: 2,
+        customBreaksLength: 1,
+        hasPauseAds: true,
+        hasStreamUrl: true,
+        hasWvServer: true
+      }, host);
+    }
+  });
+
+  await t.test('Disney+ prunes SGAI adSession, insertion points, and break enforcement while keeping stream.insertion intact', async () => {
+    for (const host of ['www.disneyplus.com', 'disneyplus.com']) {
+      const result = await disneyPlusFixture(browser, host);
+      assert.deepEqual(result, {
+        hasInsertionObject: true,
+        mode: 'SGAI',
+        hasAdSession: false,
+        pointsLength: 0,
+        breaksLength: 0,
+        hasSources: true,
+        hasEditorial: true,
+        viaResponsePointsLength: 0,
+        viaResponseHasAdSession: false
+      }, host);
+    }
+    for (const host of ['disneyplus.com.example', 'notdisneyplus.com']) {
+      const result = await disneyPlusFixture(browser, host);
+      assert.deepEqual(result, {
+        hasInsertionObject: true,
+        mode: 'SGAI',
+        hasAdSession: true,
+        pointsLength: 2,
+        breaksLength: 2,
+        hasSources: true,
+        hasEditorial: true,
+        viaResponsePointsLength: 2,
+        viaResponseHasAdSession: true
+      }, host);
+    }
+
+    for (const url of [
+      'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/abc/vod',
+      'https://eu-central-1.ads.digital.disneyadvertising.com/v2.11/sessions/abc/vod'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://www.disneyplus.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block for ${url}`);
+    }
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {

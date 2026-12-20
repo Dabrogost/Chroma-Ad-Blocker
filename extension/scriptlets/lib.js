@@ -1924,9 +1924,9 @@ export function m3uPrune(args) {
 
 /**
  * Removes matching <Period> elements from static multi-period MPEG-DASH (.mpd)
- * manifests fetched via window.fetch, retiming surviving periods contiguously
- * from PT0S and updating MPD mediaPresentationDuration. Leaves dynamic live
- * manifests untouched.
+ * manifests fetched via window.fetch or XMLHttpRequest, retiming surviving
+ * periods contiguously from PT0S and updating MPD mediaPresentationDuration.
+ * Leaves dynamic live manifests untouched.
  * args[0]: period match pattern — string or /regex/
  * args[1]: (optional) manifest URL pattern — string or /regex/ (defaults to /\.mpd(?:\?|$)/i)
  */
@@ -2070,51 +2070,117 @@ export function mpdPrune(args) {
   };
 
   const origFetch = window.fetch;
-  if (typeof origFetch !== 'function') return;
-
-  const wrappedFetch = function(input, init) {
-    const url = typeof input === 'string'
-      ? input
-      : (input && typeof input.url === 'string'
-          ? input.url
-          : (input && typeof input.href === 'string' ? input.href : ''));
-    const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-    const promise = origFetch.apply(this, arguments);
-    if (method !== 'GET' || !isMpdUrl(url)) return promise;
-    return promise.then((resp) => {
-      try {
-        if (!resp || resp.ok === false || typeof resp.clone !== 'function') return resp;
-        return resp.clone().text().then((text) => {
-          const pruned = pruneMpd(text);
-          if (pruned === text) return resp;
-          let headers = resp.headers;
-          if (typeof Headers === 'function' && resp.headers) {
-            try {
-              const clonedHeaders = new Headers(resp.headers);
-              clonedHeaders.delete('content-length');
-              clonedHeaders.delete('content-encoding');
-              headers = clonedHeaders;
-            } catch (_) {}
-          }
-          const next = new Response(pruned, {
-            status: resp.status,
-            statusText: resp.statusText,
-            headers
-          });
-          if (resp.url) {
-            try { Object.defineProperty(next, 'url', { value: resp.url, configurable: true }); } catch (_) {}
-          }
-          return next;
-        }).catch(() => resp);
-      } catch (e) { return resp; }
-    });
-  };
-  try { Object.defineProperty(wrappedFetch, 'name', { value: origFetch.name || 'fetch', configurable: true }); } catch (e) {}
-  if (typeof origFetch.length === 'number') {
-    try { Object.defineProperty(wrappedFetch, 'length', { value: origFetch.length, configurable: true }); } catch (e) {}
+  if (typeof origFetch === 'function') {
+    const wrappedFetch = function(input, init) {
+      const url = typeof input === 'string'
+        ? input
+        : (input && typeof input.url === 'string'
+            ? input.url
+            : (input && typeof input.href === 'string' ? input.href : ''));
+      const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      const promise = origFetch.apply(this, arguments);
+      if (method !== 'GET' || !isMpdUrl(url)) return promise;
+      return promise.then((resp) => {
+        try {
+          if (!resp || resp.ok === false || typeof resp.clone !== 'function') return resp;
+          return resp.clone().text().then((text) => {
+            const pruned = pruneMpd(text);
+            if (pruned === text) return resp;
+            let headers = resp.headers;
+            if (typeof Headers === 'function' && resp.headers) {
+              try {
+                const clonedHeaders = new Headers(resp.headers);
+                clonedHeaders.delete('content-length');
+                clonedHeaders.delete('content-encoding');
+                headers = clonedHeaders;
+              } catch (_) {}
+            }
+            const next = new Response(pruned, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers
+            });
+            if (resp.url) {
+              try { Object.defineProperty(next, 'url', { value: resp.url, configurable: true }); } catch (_) {}
+            }
+            return next;
+          }).catch(() => resp);
+        } catch (e) { return resp; }
+      });
+    };
+    try { Object.defineProperty(wrappedFetch, 'name', { value: origFetch.name || 'fetch', configurable: true }); } catch (e) {}
+    if (typeof origFetch.length === 'number') {
+      try { Object.defineProperty(wrappedFetch, 'length', { value: origFetch.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedFetch.toString = () => origFetch.toString(); } catch (e) {}
+    window.fetch = wrappedFetch;
   }
-  try { wrappedFetch.toString = () => origFetch.toString(); } catch (e) {}
-  window.fetch = wrappedFetch;
+
+  const OrigXHR = window.XMLHttpRequest;
+  if (typeof OrigXHR === 'function') {
+    function PatchedXHR() {
+      const xhr = new OrigXHR();
+      let watchedMethod = 'GET';
+      let watchedUrl = '';
+      let responseOverridden = false;
+      const nativeOpen = xhr.open;
+      const origOpen = nativeOpen.bind(xhr);
+      xhr.open = function(method, url) {
+        if (responseOverridden) {
+          delete xhr.responseText;
+          delete xhr.response;
+          responseOverridden = false;
+        }
+        watchedMethod = String(method || 'GET').toUpperCase();
+        watchedUrl = String(url || '');
+        return origOpen.apply(xhr, arguments);
+      };
+      try { Object.defineProperty(xhr.open, 'name', { value: nativeOpen.name || 'open', configurable: true }); } catch (e) {}
+      xhr.open.toString = () => nativeOpen.toString();
+      xhr.addEventListener('readystatechange', function() {
+        if (xhr.readyState !== 4 || watchedMethod !== 'GET' || !isMpdUrl(watchedUrl)) return;
+        if (typeof xhr.status === 'number' && xhr.status !== 0 && (xhr.status < 200 || xhr.status >= 300)) return;
+        try {
+          if (!xhr.responseType || xhr.responseType === 'text') {
+            const text = xhr.responseText;
+            const pruned = pruneMpd(text);
+            if (pruned === text) return;
+            responseOverridden = true;
+            Object.defineProperty(xhr, 'responseText', { value: pruned, configurable: true });
+            Object.defineProperty(xhr, 'response',     { value: pruned, configurable: true });
+          } else if (xhr.responseType === 'arraybuffer') {
+            const buf = xhr.response;
+            const isAb = buf instanceof ArrayBuffer || Object.prototype.toString.call(buf) === '[object ArrayBuffer]';
+            if (!isAb || typeof TextDecoder !== 'function' || typeof TextEncoder !== 'function') return;
+            const text = new TextDecoder('utf-8').decode(buf);
+            const pruned = pruneMpd(text);
+            if (pruned === text) return;
+            const encodedBuf = new TextEncoder().encode(pruned).buffer;
+            responseOverridden = true;
+            Object.defineProperty(xhr, 'response', { value: encodedBuf, configurable: true });
+          }
+        } catch (e) {}
+      });
+      return xhr;
+    }
+    PatchedXHR.prototype = OrigXHR.prototype;
+    try { Object.setPrototypeOf(PatchedXHR, OrigXHR); } catch (e) {}
+    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
+      if (key in OrigXHR) {
+        try {
+          Object.defineProperty(PatchedXHR, key, {
+            value: OrigXHR[key],
+            writable: false,
+            enumerable: true,
+            configurable: true
+          });
+        } catch (e) {}
+      }
+    }
+    try { Object.defineProperty(PatchedXHR, 'name', { value: OrigXHR.name || 'XMLHttpRequest', configurable: true }); } catch (e) {}
+    PatchedXHR.toString = () => OrigXHR.toString();
+    Object.defineProperty(window, 'XMLHttpRequest', { value: PatchedXHR, writable: true, configurable: true });
+  }
 }
 
 /**

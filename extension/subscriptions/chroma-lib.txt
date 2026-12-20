@@ -134,3 +134,17 @@ justwatch.com##+js(json-prune, data.sendSraBid.ad data.getAd.ads data.getPlayInf
 ||sr-assets2.justwatch.com^$domain=justwatch.com
 justwatch.com##.layout-container:has(> .mrr-banner-link)
 justwatch.com##.ad-unit
+
+! Hulu VOD: prune SSAI ad and bumper periods from static multi-period DASH
+! manifests (hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/.../manifest.mpd)
+! and strip podded ad breaks and pause ads from play.hulu.com/v6/playlist while
+! leaving Live TV (dynamic manifests) and content periods intact.
+hulu.com##+js(mpd-prune, /<hulu:SegmentType\b[^>]*\bvalue=["'](?:ad|bumper)["']/i, /[/]vod[/]dash[/].*[/]manifest\.mpd(?:\?|$)/i)
+hulu.com##+js(json-prune, breaks.[-].pod custom_breaks_data.[-].pod pause_ads)
+
+! Disney+ VOD: prune SGAI ad session (getPodUrl/getPauseUrl), interstitial ad
+! points (including scrub-bar ad indicators and brand bumpers), and forced ad
+! seek-enforcement breaks from ctr-regular playback responses while preserving
+! stream.insertion as an object (avoiding HivePlayer null-dereference) and
+! keeping playback sources, editorial markers, and DRM intact.
+disneyplus.com##+js(json-prune, stream.insertion.adSession stream.insertion.points.[-].id stream.insertion.breaks.[-].content)
