@@ -148,3 +148,12 @@ hulu.com##+js(json-prune, breaks.[-].pod custom_breaks_data.[-].pod pause_ads)
 ! stream.insertion as an object (avoiding HivePlayer null-dereference) and
 ! keeping playback sources, editorial markers, and DRM intact.
 disneyplus.com##+js(json-prune, stream.insertion.adSession stream.insertion.points.[-].id stream.insertion.breaks.[-].content)
+
+! BuzzFeed TV (formerly LocalNow): block VMAP ad schedules for VOD movies/shows
+! (/vmap/) and MyMix clips (/Advertising/GetPreRoll) plus the MediaTailor
+! Hybrid_Web ad-pod fallback, and signal nopreroll/nopostroll to Video.js
+! contrib-ads so playback starts immediately without the 5-second adtimeout wait.
+||data-store-trans-cdn.api.cms.amdvids.com/vmap/$xhr,domain=buzzfeedtv.com|localnow.com
+||prod.localnowapi.com/vod/api/v2/Advertising/GetPreRoll$xhr,domain=buzzfeedtv.com|localnow.com
+||mediatailor.us-east-1.amazonaws.com/v1/master/*/Hybrid_Web/$xhr,domain=buzzfeedtv.com|localnow.com
+buzzfeedtv.com,localnow.com##+js(videojs-no-ads)

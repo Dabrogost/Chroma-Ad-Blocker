@@ -860,6 +860,82 @@ async function disneyPlusFixture(browser, hostname) {
   }
 }
 
+async function buzzfeedTvFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <video-js id="vjs-host"><video id="vjs-video"></video></video-js>
+    <script>
+      (() => {
+        const host = document.getElementById('vjs-host');
+        const video = document.getElementById('vjs-video');
+        const handlers = {};
+        const triggers = [];
+        const player = {
+          ads: {
+            settings: { timeout: 5000 },
+            nopreroll_: false,
+            nopostroll_: false,
+            inAdBreak: () => false,
+            isContentResuming: () => false
+          },
+          on(type, fn) {
+            if (!handlers[type]) handlers[type] = [];
+            handlers[type].push(fn);
+          },
+          trigger(type) {
+            triggers.push(type);
+            if (type === 'nopreroll') this.ads.nopreroll_ = true;
+            if (type === 'nopostroll') this.ads.nopostroll_ = true;
+            if (type === 'contentchanged') {
+              this.ads.nopreroll_ = false;
+              this.ads.nopostroll_ = false;
+            }
+            for (const fn of handlers[type] || []) fn();
+          }
+        };
+        host.player = player;
+        video.dispatchEvent(new Event('loadstart'));
+        const afterLoad = {
+          prerollTimeout: player.ads.settings.prerollTimeout,
+          postrollTimeout: player.ads.settings.postrollTimeout,
+          timeout: player.ads.settings.timeout,
+          nopreroll: player.ads.nopreroll_,
+          nopostroll: player.ads.nopostroll_
+        };
+        player.trigger('contentchanged');
+        Promise.resolve().then(() => {
+          window.__bfResult = {
+            afterLoad,
+            afterContentChanged: {
+              nopreroll: player.ads.nopreroll_,
+              nopostroll: player.ads.nopostroll_,
+              contentChangedHooks: (handlers.contentchanged || []).length
+            }
+          };
+        });
+      })();
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-buzzfeedtv-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__bfResult'), 'buzzfeedtv fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__bfResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -1302,6 +1378,79 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://www.disneyplus.com', tabId: -1
       })`);
       assert.ok(outcome.matchedRules.length > 0, `expected block for ${url}`);
+    }
+  });
+
+  await t.test('BuzzFeed TV blocks VMAP and Hybrid_Web ad pods, leaves clean streams allowed, and skips contrib-ads waits', async () => {
+    for (const host of ['buzzfeedtv.com', 'www.buzzfeedtv.com', 'localnow.com']) {
+      const result = await buzzfeedTvFixture(browser, host);
+      assert.deepEqual(result, {
+        afterLoad: {
+          prerollTimeout: 0,
+          postrollTimeout: 0,
+          timeout: 5000,
+          nopreroll: true,
+          nopostroll: true
+        },
+        afterContentChanged: {
+          nopreroll: true,
+          nopostroll: true,
+          contentChangedHooks: 1
+        }
+      }, host);
+    }
+    for (const host of ['buzzfeedtv.com.example', 'notbuzzfeedtv.com']) {
+      const result = await buzzfeedTvFixture(browser, host);
+      assert.deepEqual(result, {
+        afterLoad: {
+          timeout: 5000,
+          nopreroll: false,
+          nopostroll: false
+        },
+        afterContentChanged: {
+          nopreroll: false,
+          nopostroll: false,
+          contentChangedHooks: 0
+        }
+      }, host);
+    }
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    const blockedUrls = [
+      'https://data-store-trans-cdn.api.cms.amdvids.com/vmap/8E755AC0-83A5-4571-9CB7-CB8733296E7B/1920/1080?app_bundle=web.localnow',
+      'https://prod.localnowapi.com/vod/api/v2/Advertising/GetPreRoll?Video_Id=abc',
+      'https://f4ec0529ae9f4a69b66bcf8f18b0db41.mediatailor.us-east-1.amazonaws.com/v1/master/385c85a93929f94966d0fb186fc33b431e6f1eb9/Hybrid_Web/master.m3u8?ads.pos=preroll'
+    ];
+    for (const initiator of ['https://buzzfeedtv.com', 'https://localnow.com']) {
+      for (const url of blockedUrls) {
+        const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+          url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+          initiator: ${JSON.stringify(initiator)}, tabId: -1
+        })`);
+        assert.ok(
+          outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+          `expected block for ${url} from ${initiator}`
+        );
+      }
+    }
+
+    const allowedChecks = [
+      ['https://data-store-trans-cdn.api.cms.amdvids.com/video/play/8E755AC0-83A5-4571-9CB7-CB8733296E7B/1920/1080?app_bundle=web.localnow', 'https://buzzfeedtv.com'],
+      ['https://prod.localnowapi.com/vod/api/v2/Video/GetPlayback?AssetId=ilChicago_WeatherToday', 'https://buzzfeedtv.com'],
+      ['https://streaming-orig-mcdn.api.cms.amdvids.com/content/pubcontent/vol/8E755AC0/index.m3u8', 'https://buzzfeedtv.com'],
+      ...blockedUrls.map(url => [url, 'https://example.com'])
+    ];
+    for (const [url, initiator] of allowedChecks) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.ok(
+        !outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected allow for ${url} from ${initiator}`
+      );
     }
   });
 

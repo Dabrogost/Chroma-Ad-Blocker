@@ -2763,6 +2763,78 @@ export function gumgumHlsUnwrap() {
 
 
 /**
+ * Signals videojs-contrib-ads to skip preroll/postroll waits immediately
+ * (and zeros prerollTimeout/postrollTimeout) when ad schedules are blocked,
+ * without touching players that do not have contrib-ads initialized.
+ */
+export function videojsNoAds() {
+  if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
+
+  const hookedPlayers = new WeakSet();
+
+  const getPlayer = (target) => {
+    if (!target || typeof target !== 'object') return null;
+    try {
+      if (target.player && typeof target.player === 'object') return target.player;
+    } catch (e) {}
+    try {
+      if (typeof target.closest === 'function') {
+        const host = target.closest('video-js, .video-js');
+        if (host && host.player && typeof host.player === 'object') return host.player;
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const skipContribAds = (player) => {
+    if (!player || typeof player !== 'object') return;
+    let ads;
+    try { ads = player.ads; } catch (e) { return; }
+    if (!ads || typeof ads !== 'object') return;
+
+    try {
+      if (ads.settings && typeof ads.settings === 'object') {
+        ads.settings.prerollTimeout = 0;
+        ads.settings.postrollTimeout = 0;
+      }
+    } catch (e) {}
+
+    let inBreak = false;
+    let resuming = false;
+    try { inBreak = typeof ads.inAdBreak === 'function' && !!ads.inAdBreak(); } catch (e) {}
+    try { resuming = typeof ads.isContentResuming === 'function' && !!ads.isContentResuming(); } catch (e) {}
+
+    if (!inBreak && !resuming && typeof player.trigger === 'function') {
+      try {
+        if (!ads.nopreroll_) player.trigger('nopreroll');
+      } catch (e) {}
+      try {
+        if (!ads.nopostroll_) player.trigger('nopostroll');
+      } catch (e) {}
+    }
+
+    if (!hookedPlayers.has(player) && typeof player.on === 'function') {
+      hookedPlayers.add(player);
+      try {
+        player.on('contentchanged', () => {
+          skipContribAds(player);
+          Promise.resolve().then(() => skipContribAds(player));
+        });
+      } catch (e) {}
+    }
+  };
+
+  const onMediaEvent = (event) => {
+    const player = getPlayer(event && event.target);
+    if (player) skipContribAds(player);
+  };
+
+  document.addEventListener('loadstart', onMediaEvent, true);
+  document.addEventListener('play', onMediaEvent, true);
+  document.addEventListener('ended', onMediaEvent, true);
+}
+
+/**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
  * wasn't already at the desired value. Used to push consent walls into
  * their dismissed state on first visit.
@@ -3174,6 +3246,7 @@ export const SCRIPTLET_MAP = new Map([
   ['sling-vod-ssai',          slingVodSsai],
   ['google-ima',              googleIma],
   ['gumgum-hls-unwrap',       gumgumHlsUnwrap],
+  ['videojs-no-ads',          videojsNoAds],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

@@ -1112,6 +1112,83 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('BuzzFeed TV rules block VMAP and Hybrid_Web ad pods and skip videojs-contrib-ads waits on target hosts only', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const expectedFilters = [
+      '||data-store-trans-cdn.api.cms.amdvids.com/vmap/',
+      '||prod.localnowapi.com/vod/api/v2/Advertising/GetPreRoll',
+      '||mediatailor.us-east-1.amazonaws.com/v1/master/*/Hybrid_Web/'
+    ];
+    for (const urlFilter of expectedFilters) {
+      const rule = parsedList.networkRules.find(r => r.condition?.urlFilter === urlFilter);
+      assert.ok(rule, `must block ${urlFilter}`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.resourceTypes), ['xmlhttprequest']);
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['buzzfeedtv.com', 'localnow.com']);
+    }
+
+    assert.ok(
+      !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes('/video/play/')),
+      'must not block /video/play/ metadata endpoint'
+    );
+    assert.ok(
+      !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes('GetPlayback')),
+      'must not block GetPlayback metadata endpoint'
+    );
+    assert.ok(
+      !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes('streaming-orig-mcdn.api.cms.amdvids.com')),
+      'must not block clean origin HLS CDN'
+    );
+
+    for (const host of ['buzzfeedtv.com', 'www.buzzfeedtv.com', 'localnow.com', 'www.localnow.com', 'notbuzzfeedtv.com', 'buzzfeedtv.com.example']) {
+      const shouldSkip = ['buzzfeedtv.com', 'www.buzzfeedtv.com', 'localnow.com', 'www.localnow.com'].includes(host);
+      const listeners = new Map();
+      const doc = {
+        addEventListener(type, fn, capture) {
+          assert.strictEqual(capture, true, `${host} listener for ${type} should use capture phase`);
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        dispatch(type, target) {
+          for (const fn of listeners.get(type) || []) fn({ target });
+        }
+      };
+      page(host, { document: doc });
+
+      const triggers = [];
+      const eventHandlers = new Map();
+      const player = {
+        ads: {
+          settings: { timeout: 5000 },
+          nopreroll_: false,
+          nopostroll_: false,
+          inAdBreak: () => false,
+          isContentResuming: () => false
+        },
+        on(type, fn) {
+          if (!eventHandlers.has(type)) eventHandlers.set(type, []);
+          eventHandlers.get(type).push(fn);
+        },
+        trigger(type) {
+          triggers.push(type);
+          if (type === 'nopreroll') this.ads.nopreroll_ = true;
+          if (type === 'nopostroll') this.ads.nopostroll_ = true;
+          for (const fn of eventHandlers.get(type) || []) fn();
+        }
+      };
+      const videoEl = { closest: (sel) => (sel.includes('video-js') ? { player } : null) };
+      doc.dispatch('loadstart', videoEl);
+
+      assert.strictEqual(player.ads.nopreroll_, shouldSkip, `${host} nopreroll_`);
+      assert.strictEqual(player.ads.nopostroll_, shouldSkip, `${host} nopostroll_`);
+      assert.strictEqual(player.ads.settings.prerollTimeout, shouldSkip ? 0 : undefined, `${host} prerollTimeout`);
+      assert.strictEqual(player.ads.settings.postrollTimeout, shouldSkip ? 0 : undefined, `${host} postrollTimeout`);
+      assert.deepStrictEqual(triggers, shouldSkip ? ['nopreroll', 'nopostroll'] : [], `${host} triggers`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -2613,6 +2690,105 @@ test('scriptlet native wrapper camouflage', async (t) => {
     })()`, sandbox));
     assert.strictEqual(reused.first, expected);
     assert.strictEqual(reused.second, '#EXTM3U\n#EXTINF:10,\nhttps://cdn.example/a.ts');
+  });
+
+  await t.test('videojs-no-ads skips contrib-ads waits via direct or ancestor player and re-applies on contentchanged', async () => {
+    const listeners = new Map();
+    const doc = {
+      addEventListener(type, fn, capture) {
+        assert.strictEqual(capture, true, `listener for ${type} should be capture-phase`);
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, target) {
+        for (const fn of listeners.get(type) || []) fn({ target });
+      }
+    };
+    runScriptlet('videojsNoAds', [], { document: doc });
+
+    assert.deepStrictEqual([...listeners.keys()].sort(), ['ended', 'loadstart', 'play']);
+
+    const makeMockPlayer = (adsOverrides = {}) => {
+      const triggers = [];
+      const handlers = new Map();
+      const player = {
+        ads: {
+          settings: { timeout: 5000 },
+          nopreroll_: false,
+          nopostroll_: false,
+          inAdBreak: () => false,
+          isContentResuming: () => false,
+          ...adsOverrides
+        },
+        on(type, fn) {
+          if (!handlers.has(type)) handlers.set(type, []);
+          handlers.get(type).push(fn);
+        },
+        trigger(type) {
+          triggers.push(type);
+          if (type === 'nopreroll') this.ads.nopreroll_ = true;
+          if (type === 'nopostroll') this.ads.nopostroll_ = true;
+          if (type === 'contentchanged') {
+            this.ads.nopreroll_ = false;
+            this.ads.nopostroll_ = false;
+          }
+          for (const fn of handlers.get(type) || []) fn();
+        },
+        get triggers() { return triggers; },
+        get contentChangedListenerCount() { return (handlers.get('contentchanged') || []).length; }
+      };
+      return player;
+    };
+
+    // Direct target.player on loadstart, no duplicate triggers on play/ended when flags remain set
+    const directPlayer = makeMockPlayer();
+    const directVideo = { player: directPlayer };
+    doc.dispatch('loadstart', directVideo);
+    doc.dispatch('play', directVideo);
+    doc.dispatch('ended', directVideo);
+    assert.strictEqual(directPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(directPlayer.ads.settings.postrollTimeout, 0);
+    assert.strictEqual(directPlayer.ads.nopreroll_, true);
+    assert.strictEqual(directPlayer.ads.nopostroll_, true);
+    assert.deepStrictEqual(directPlayer.triggers, ['nopreroll', 'nopostroll']);
+    assert.strictEqual(directPlayer.contentChangedListenerCount, 1);
+
+    // contentchanged resets flags and re-applies cleanly without double-hooking
+    directPlayer.trigger('contentchanged');
+    await Promise.resolve();
+    assert.strictEqual(directPlayer.ads.nopreroll_, true);
+    assert.strictEqual(directPlayer.ads.nopostroll_, true);
+    assert.deepStrictEqual(directPlayer.triggers, [
+      'nopreroll', 'nopostroll', 'contentchanged', 'nopreroll', 'nopostroll'
+    ]);
+    assert.strictEqual(directPlayer.contentChangedListenerCount, 1);
+
+    // Ancestor <video-js> resolution via closest('video-js, .video-js')
+    const ancestorPlayer = makeMockPlayer();
+    const nestedVideo = { closest: (sel) => (sel === 'video-js, .video-js' ? { player: ancestorPlayer } : null) };
+    doc.dispatch('play', nestedVideo);
+    assert.strictEqual(ancestorPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(ancestorPlayer.ads.settings.postrollTimeout, 0);
+    assert.deepStrictEqual(ancestorPlayer.triggers, ['nopreroll', 'nopostroll']);
+
+    // Uninitialized contrib-ads plugin function and players without ads are untouched
+    const uninitPlayer = { ads() {}, trigger() { throw new Error('must not trigger'); }, on() { throw new Error('must not hook'); } };
+    const noAdsPlayer = { trigger() { throw new Error('must not trigger'); }, on() { throw new Error('must not hook'); } };
+    doc.dispatch('loadstart', { player: uninitPlayer });
+    doc.dispatch('loadstart', { player: noAdsPlayer });
+
+    // Does not trigger nopreroll/nopostroll while inAdBreak() or isContentResuming() is true
+    const inBreakPlayer = makeMockPlayer({ inAdBreak: () => true });
+    doc.dispatch('loadstart', { player: inBreakPlayer });
+    assert.deepStrictEqual(inBreakPlayer.triggers, []);
+    assert.strictEqual(inBreakPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(inBreakPlayer.ads.settings.postrollTimeout, 0);
+
+    const resumingPlayer = makeMockPlayer({ isContentResuming: () => true });
+    doc.dispatch('ended', { player: resumingPlayer });
+    assert.deepStrictEqual(resumingPlayer.triggers, []);
+    assert.strictEqual(resumingPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(resumingPlayer.ads.settings.postrollTimeout, 0);
   });
 
   await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {
