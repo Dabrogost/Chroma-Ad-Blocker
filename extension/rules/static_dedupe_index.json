@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "metadata": {"sourceDigest":"b64d199be8e5844594c8a0cb295c5564a532f03eb9f1ecb5379412a733782c08","sourceResourceCount":12,"sourceRuleCount":300000,"indexedRuleCount":300000,"uniqueKeyCount":299999,"domainBlockDomainCount":299921,"otherRuleKeyCount":78},
+  "metadata": {"sourceDigest":"7fba54063ed4148cd9b460ad9f457461493ed0cfa5fa109579ae25f7b443e325","sourceResourceCount":12,"sourceRuleCount":300000,"indexedRuleCount":300000,"uniqueKeyCount":299999,"domainBlockDomainCount":299921,"otherRuleKeyCount":78},
   "domainBlockDomains": [
 "0--4.com",
 "0-0-0apache-metric.supertms.com",
@@ -190098,6 +190098,7 @@
 "pbs-nets-global-prod.tt.omtrdc.net",
 "pbs-us-r1.getpublica.com",
 "pbs.dailyhunt.in",
+"pbs.getpublica.com",
 "pbs.inmobi.com",
 "pbs.meetup.com",
 "pbs.what3words.com",
@@ -237926,7 +237927,6 @@
 "ssl.google-analytics.com",
 "ssl.linyiccic.com",
 "ssl.login.skype.com.gohiding.com",
-"ssl.p.jwpcdn.com",
 "ssl.sinergycosmetics.com",
 "ssl.tokenvalidate.com",
 "ssl.widgets.webengage.com",

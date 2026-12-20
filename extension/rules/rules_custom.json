@@ -1914,7 +1914,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||ssl.p.jwpcdn.com^"
+      "urlFilter": "||pbs.getpublica.com^"
     }
   },
   {

@@ -122,4 +122,22 @@ test('Manifest-declared static DNR rulesets', async (t) => {
       });
     }
   });
+
+  await t.test('does not globally block JW Player core CDN and blocks Publica VAST endpoint', () => {
+    for (const resource of ruleResources) {
+      const rules = loadRules(resource);
+      const blockedJwpCdn = rules.find(
+        rule => rule.action?.type === 'block' && rule.condition?.urlFilter === '||ssl.p.jwpcdn.com^'
+      );
+      assert.strictEqual(blockedJwpCdn, undefined, `${resource.id} must not globally block ||ssl.p.jwpcdn.com^`);
+    }
+
+    const customResource = ruleResources.find(r => r.id === 'custom_static_rules');
+    assert.ok(customResource, 'custom_static_rules must be declared');
+    const customRules = loadRules(customResource);
+    const publicaRule = customRules.find(
+      rule => rule.action?.type === 'block' && rule.condition?.urlFilter === '||pbs.getpublica.com^'
+    );
+    assert.ok(publicaRule, 'custom_static_rules must block ||pbs.getpublica.com^');
+  });
 });
