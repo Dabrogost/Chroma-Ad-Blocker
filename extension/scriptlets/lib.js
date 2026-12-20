@@ -2242,19 +2242,46 @@ export function jsonPrune(args) {
     return true;
   };
 
-  const origParse = JSON.parse;
-  JSON.parse = function(text, reviver) {
-    const result = origParse.call(this, text, reviver);
+  const pruneObject = (result) => {
     if (!result || typeof result !== 'object') return result;
 
     for (const parts of paths) {
-      // A reviver may return frozen objects. Pruning must not break valid JSON.
+      // A reviver or caller may return frozen objects. Pruning must not break valid JSON.
       try { walk(result, parts, 0, true); } catch (_) {}
     }
     return result;
   };
+
+  const origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    return pruneObject(origParse.call(this, text, reviver));
+  };
   try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
   JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      return result && typeof result.then === 'function'
+        ? result.then(pruneObject)
+        : pruneObject(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
 }
 
 // ─── SCRIPTLET MAP ─────

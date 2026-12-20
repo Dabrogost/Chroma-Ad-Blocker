@@ -76,3 +76,8 @@ crack-streams.st,footy4u.st##a[href^="https://knowacaliforniafarmer.com/"]
 bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(protect-stylesheets)
 bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(prevent-innerhtml-clear)
 bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(release-scroll-lock)
+
+! Plex: prune VOD VMAP ad descriptors from playQueues responses so the player
+! skips IMA ad breaks and does not trigger the ad-blocker gate when ima3.js
+! or doubleclick.com are blocked.
+plex.tv##+js(json-prune, MediaContainer.Metadata.[].Ad)

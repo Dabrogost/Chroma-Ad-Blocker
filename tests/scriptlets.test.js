@@ -216,6 +216,55 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Plex rules prune VOD Ad arrays from fetch responses and JSON.parse without altering media streams', async () => {
+    const adPayload = {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [
+          {
+            ratingKey: '5d9f351368e4c8001fb5e61d',
+            Ad: [{ internal: true, type: 'vmap', url: 'https://vod.provider.plex.tv/vmap?x=1' }],
+            Media: [{ id: 1, Part: [{ key: '/library/parts/1.m3u8', Stream: [{ id: 'eng', streamType: 3 }] }] }],
+            Marker: [{ type: 'credits', startTimeOffset: 1000 }]
+          },
+          {
+            ratingKey: 'personal-item',
+            Media: [{ id: 2, Part: [{ key: '/library/parts/2.m3u8' }] }]
+          }
+        ]
+      }
+    };
+    const expectedPruned = {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [
+          {
+            ratingKey: '5d9f351368e4c8001fb5e61d',
+            Media: [{ id: 1, Part: [{ key: '/library/parts/1.m3u8', Stream: [{ id: 'eng', streamType: 3 }] }] }],
+            Marker: [{ type: 'credits', startTimeOffset: 1000 }]
+          },
+          {
+            ratingKey: 'personal-item',
+            Media: [{ id: 2, Part: [{ key: '/library/parts/2.m3u8' }] }]
+          }
+        ]
+      }
+    };
+    for (const host of ['watch.plex.tv', 'app.plex.tv', 'notplex.tv', 'plex.tv.example']) {
+      const shouldPrune = host === 'watch.plex.tv' || host === 'app.plex.tv';
+      class MockResponse {
+        constructor(raw) { this._raw = raw; }
+        json() { return Promise.resolve(JSON.parse(this._raw)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+      sandbox.input = JSON.stringify(adPayload);
+      const parsed = vm.runInContext('JSON.parse(input)', sandbox);
+      const fetched = await vm.runInContext('new Response(input).json()', sandbox);
+      assert.deepStrictEqual(plain(parsed), shouldPrune ? expectedPruned : adPayload, host);
+      assert.deepStrictEqual(plain(fetched), shouldPrune ? expectedPruned : adPayload, host);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -462,6 +511,57 @@ test('json-prune path operators', async (t) => {
     `, sandbox);
     assert.deepStrictEqual(plain(result), { items: [{ id: 1 }] });
     assert.strictEqual(vm.runInContext('Object.prototype.keep', sandbox), true);
+  });
+
+  await t.test('wraps Response.prototype.json with path pruning and preserves errors and metadata', async () => {
+    function createMockResponse(resolveValue, rejectError) {
+      class MockResponse {
+        constructor(value, err) { this._value = value; this._err = err; }
+        json() {
+          if (this._err) return Promise.reject(this._err);
+          return Promise.resolve(this._value);
+        }
+      }
+      return { MockResponse, origToString: MockResponse.prototype.json.toString() };
+    }
+
+    const { MockResponse, origToString } = createMockResponse();
+    const sandbox = runScriptlet('jsonPrune', ['MediaContainer.Metadata.[].Ad'], { Response: MockResponse });
+    assert.strictEqual(vm.runInContext('Response.prototype.json.name', sandbox), 'json');
+    assert.strictEqual(vm.runInContext('Response.prototype.json.toString()', sandbox), origToString);
+
+    sandbox.payload = {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [{ id: '1', Ad: [{ type: 'vmap' }], Media: [{ id: 'm1' }] }]
+      }
+    };
+    const pruned = await vm.runInContext('new Response(payload).json()', sandbox);
+    assert.deepStrictEqual(plain(pruned), {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [{ id: '1', Media: [{ id: 'm1' }] }]
+      }
+    });
+
+    for (const value of [null, 7, 'text', {}, { MediaContainer: { Metadata: 'wrong' } }]) {
+      sandbox.primitive = value;
+      assert.deepStrictEqual(await vm.runInContext('new Response(primitive).json()', sandbox), value);
+    }
+
+    const frozen = Object.freeze({ MediaContainer: Object.freeze({ Metadata: Object.freeze([Object.freeze({ Ad: [1], keep: true })]) }) });
+    sandbox.frozen = frozen;
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(frozen).json()', sandbox)), {
+      MediaContainer: { Metadata: [{ Ad: [1], keep: true }] }
+    });
+
+    sandbox.badErr = new SyntaxError('Unexpected token');
+    await assert.rejects(
+      () => vm.runInContext('new Response(null, badErr).json()', sandbox),
+      { name: 'SyntaxError', message: 'Unexpected token' }
+    );
+
+    assert.doesNotThrow(() => runScriptlet('jsonPrune', ['MediaContainer.Metadata.[].Ad'], { Response: undefined }));
   });
 });
 

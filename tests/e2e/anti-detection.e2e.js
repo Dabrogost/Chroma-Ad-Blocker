@@ -143,6 +143,53 @@ async function streamingFixture(browser, hostname) {
   }
 }
 
+async function plexFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const payload = {
+    MediaContainer: {
+      playQueueID: 'pq-fixture',
+      Metadata: [
+        {
+          ratingKey: '5d9f351368e4c8001fb5e61d',
+          Ad: [{ internal: true, type: 'vmap', url: 'https://vod.provider.plex.tv/vmap?fixture=1' }],
+          Media: [{ id: 1, Part: [{ key: '/library/parts/fixture.m3u8' }] }]
+        }
+      ]
+    }
+  };
+  const html = `<!doctype html><html><head></head><body><script>
+    fetch('/playQueues').then(r => r.json()).then(data => {
+      const item = data?.MediaContainer?.Metadata?.[0];
+      window.__plexResult = {
+        hasAd: !!(item && Object.prototype.hasOwnProperty.call(item, 'Ad')),
+        hasMedia: Array.isArray(item?.Media) && item.Media.length === 1,
+        playQueueID: data?.MediaContainer?.playQueueID || null
+      };
+    }).catch(err => {
+      window.__plexResult = { error: String(err) };
+    });
+  </script></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    const isDoc = event.resourceType === 'Document';
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: isDoc ? 'text/html' : 'application/json' }],
+      body: Buffer.from(isDoc ? html : JSON.stringify(payload)).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-plex-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__plexResult'), 'plex fixture response');
+    return await evaluate(cdp, page.sessionId, 'window.__plexResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -231,6 +278,13 @@ test('bundled site rules in Chrome', async (t) => {
       assert.deepEqual(await evaluate(browser.cdp, page.sessionId, '__laterPins.resource_response.data'),
         { results: [{ id: 'organic' }], bookmark: 'next' });
     } finally { await page.close(); }
+  });
+
+  await t.test('Plex prunes VOD Ad descriptors from fetch JSON responses without touching Media', async () => {
+    const plex = await plexFixture(browser, 'watch.plex.tv');
+    assert.deepEqual(plex, { hasAd: false, hasMedia: true, playQueueID: 'pq-fixture' });
+    const control = await plexFixture(browser, 'plex.tv.example');
+    assert.deepEqual(control, { hasAd: true, hasMedia: true, playQueueID: 'pq-fixture' });
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {
