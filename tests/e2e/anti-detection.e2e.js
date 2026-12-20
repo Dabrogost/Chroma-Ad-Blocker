@@ -421,6 +421,69 @@ async function fandangoFixture(browser, hostname) {
   }
 }
 
+async function slingFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const vodAuth = {
+    jwt: 'tok',
+    ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/25321eaa/widevine/master.m3u8?brand=sling&supports_slot_template=sltp&plan_type=freestream',
+    ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8?brand=sling',
+    qvt: {
+      playback_info: {
+        content_type: 'svod',
+        dai_vod_enable: true,
+        dai_linear_enable: true,
+        ad_info: { ads_service_url: 'https://p-adapt.movetv.com/fw' }
+      }
+    }
+  };
+  const liveAuth = {
+    jwt: 'tok',
+    ssai_manifest: 'https://p-dynaman.movetv.com/manifest/live/chan1/widevine/master.m3u8?supports_slot_template=sltp',
+    ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+    qvt: {
+      playback_info: {
+        content_type: 'linear',
+        dai_linear_enable: true,
+        ad_info: { channel_name: 'cnn' }
+      }
+    }
+  };
+  const html = `<!doctype html><html><head><script>
+    const vod = JSON.parse(${JSON.stringify(JSON.stringify(vodAuth))});
+    const live = JSON.parse(${JSON.stringify(JSON.stringify(liveAuth))});
+    const vodUrl = new URL(vod.ssai_manifest);
+    const liveUrl = new URL(live.ssai_manifest);
+    window.__slingResult = {
+      vodHasDaiFalse: vodUrl.searchParams.get('dai_vod_enable') === 'false',
+      vodHasSlotTemplate: vodUrl.searchParams.has('supports_slot_template'),
+      vodAdManifestIsNull: vod.ad_manifest === null,
+      vodDaiFlag: vod.qvt.playback_info.dai_vod_enable,
+      vodHasAdInfo: Object.prototype.hasOwnProperty.call(vod.qvt.playback_info, 'ad_info'),
+      liveHasSlotTemplate: liveUrl.searchParams.has('supports_slot_template'),
+      liveHasAdManifest: typeof live.ad_manifest === 'string',
+      liveHasAdInfo: Object.prototype.hasOwnProperty.call(live.qvt.playback_info, 'ad_info')
+    };
+  </script></head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-sling-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__slingResult'), 'sling fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__slingResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -616,6 +679,35 @@ test('bundled site rules in Chrome', async (t) => {
         hasMidRollSpots: true,
         hasContentDefId: true,
         contentDefMidRollCount: 2
+      }, host);
+    }
+  });
+
+  await t.test('Sling TV disables VOD SSAI and pause ads while leaving Live TV untouched', async () => {
+    for (const host of ['watch.sling.com', 'sling.com']) {
+      const result = await slingFixture(browser, host);
+      assert.deepEqual(result, {
+        vodHasDaiFalse: true,
+        vodHasSlotTemplate: false,
+        vodAdManifestIsNull: true,
+        vodDaiFlag: false,
+        vodHasAdInfo: false,
+        liveHasSlotTemplate: true,
+        liveHasAdManifest: true,
+        liveHasAdInfo: true
+      }, host);
+    }
+    for (const host of ['watch.sling.com.example', 'notsling.com']) {
+      const result = await slingFixture(browser, host);
+      assert.deepEqual(result, {
+        vodHasDaiFalse: false,
+        vodHasSlotTemplate: true,
+        vodAdManifestIsNull: false,
+        vodDaiFlag: true,
+        vodHasAdInfo: true,
+        liveHasSlotTemplate: true,
+        liveHasAdManifest: true,
+        liveHasAdInfo: true
       }, host);
     }
   });

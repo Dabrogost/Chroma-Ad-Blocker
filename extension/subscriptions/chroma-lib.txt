@@ -103,3 +103,7 @@ primevideo.com,amazon.com,amazon.co.uk,amazon.de,amazon.ca,amazon.co.jp,amazon.f
 ! preserving pre-roll advertStreamingSessions (enforced server-side via DRM
 ! license entitlement) and contentSearch definitions.
 athome.fandango.com,vudu.com##+js(json-prune, advertContent.[].midRollSpotSecond midRollSpotSecond)
+
+! Sling TV: disable VOD SSAI ad insertion and pause ads on /stream/auth
+! responses while leaving Live TV and DVR streams untouched.
+sling.com##+js(sling-vod-ssai)

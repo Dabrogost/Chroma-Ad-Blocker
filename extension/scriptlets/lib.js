@@ -2207,6 +2207,87 @@ export function plutoVodSession() {
 
 
 /**
+ * Disables VOD SSAI ad insertion and pause ads on Sling TV /stream/auth JSON
+ * responses by rewriting ssai_manifest to match ad-free VOD responses
+ * (dai_vod_enable=false, removing supports_slot_template), clearing
+ * ad_manifest, and disabling qvt.playback_info.dai_vod_enable / ad_info.
+ * Leaves Live TV and DVR streams untouched.
+ */
+export function slingVodSsai() {
+  const HOST_RE = /^(?:[a-z0-9-]+\.)*(?:movetv\.com|dishtech\.org)$/i;
+  const VOD_PATH_RE = /^\/manifest\/vod\//i;
+  const VOD_TYPE_RE = /^(?:svod|tvod|vod)$/i;
+
+  const cleanStreamAuth = (result) => {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+    if (typeof result.ssai_manifest !== 'string') return result;
+
+    try {
+      const url = new URL(result.ssai_manifest);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return result;
+      if (!HOST_RE.test(url.hostname)) return result;
+      if (!VOD_PATH_RE.test(url.pathname)) return result;
+
+      const qvt = result.qvt && typeof result.qvt === 'object' && !Array.isArray(result.qvt)
+        ? result.qvt
+        : null;
+      const playbackInfo = qvt && qvt.playback_info && typeof qvt.playback_info === 'object' && !Array.isArray(qvt.playback_info)
+        ? qvt.playback_info
+        : null;
+      if (playbackInfo && typeof playbackInfo.content_type === 'string' && !VOD_TYPE_RE.test(playbackInfo.content_type)) {
+        return result;
+      }
+
+      url.searchParams.delete('supports_slot_template');
+      url.searchParams.set('dai_vod_enable', 'false');
+      result.ssai_manifest = url.toString();
+
+      if (Object.prototype.hasOwnProperty.call(result, 'ad_manifest')) {
+        result.ad_manifest = null;
+      }
+      if (playbackInfo) {
+        playbackInfo.dai_vod_enable = false;
+        delete playbackInfo.ad_info;
+      }
+    } catch (_) {}
+
+    return result;
+  };
+
+  const origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    return cleanStreamAuth(origParse.call(this, text, reviver));
+  };
+  try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
+  JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      return result && typeof result.then === 'function'
+        ? result.then(cleanStreamAuth)
+        : cleanStreamAuth(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
+}
+
+
+/**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
  * wasn't already at the desired value. Used to push consent walls into
  * their dismissed state on first visit.
@@ -2615,6 +2696,7 @@ export const SCRIPTLET_MAP = new Map([
   ['m3u-prune',               m3uPrune],
   ['mpd-prune',               mpdPrune],
   ['pluto-vod-session',       plutoVodSession],
+  ['sling-vod-ssai',          slingVodSsai],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

@@ -533,6 +533,96 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Sling TV rule disables VOD SSAI and pause ads while leaving Live TV, DVR, and third-party manifests untouched', () => {
+    const vodAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/25321eaa/widevine/master.m3u8?brand=sling&supports_slot_template=sltp&plan_type=freestream',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8?brand=sling',
+      qvt: {
+        playback_info: {
+          content_type: 'svod',
+          dai_vod_enable: true,
+          dai_linear_enable: true,
+          ad_info: { ads_service_url: 'https://p-adapt.movetv.com/fw' }
+        }
+      }
+    };
+    const expectedVodAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/25321eaa/widevine/master.m3u8?brand=sling&plan_type=freestream&dai_vod_enable=false',
+      ad_manifest: null,
+      qvt: {
+        playback_info: {
+          content_type: 'svod',
+          dai_vod_enable: false,
+          dai_linear_enable: true
+        }
+      }
+    };
+    const liveAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/live/chan1/widevine/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'linear',
+          dai_linear_enable: true,
+          ad_info: { channel_name: 'cnn' }
+        }
+      }
+    };
+    const dvrAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/dvr/rec1/widevine/master.m3u8?supports_slot_template=sltp',
+      qvt: {
+        playback_info: {
+          content_type: 'recording',
+          dai_dvr_enable: true,
+          ad_info: { channel_name: 'dvr' }
+        }
+      }
+    };
+    const thirdPartyVodAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://evil.example/manifest/vod/123/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://evil.example/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'svod',
+          dai_vod_enable: true,
+          ad_info: { ads_service_url: 'https://evil.example/fw' }
+        }
+      }
+    };
+
+    for (const host of ['watch.sling.com', 'sling.com', 'notsling.com', 'watch.sling.com.example']) {
+      const shouldPatch = host === 'watch.sling.com' || host === 'sling.com';
+      const { sandbox } = page(host, { URL });
+
+      sandbox.input = JSON.stringify(vodAuth);
+      const gotVod = plain(vm.runInContext('JSON.parse(input)', sandbox));
+      if (shouldPatch) {
+        const parsedUrl = new URL(gotVod.ssai_manifest);
+        assert.strictEqual(parsedUrl.searchParams.get('dai_vod_enable'), 'false', host);
+        assert.strictEqual(parsedUrl.searchParams.has('supports_slot_template'), false, host);
+        assert.strictEqual(parsedUrl.searchParams.get('brand'), 'sling', host);
+        assert.strictEqual(parsedUrl.searchParams.get('plan_type'), 'freestream', host);
+        assert.deepStrictEqual(gotVod, expectedVodAuth, host);
+      } else {
+        assert.deepStrictEqual(gotVod, vodAuth, host);
+      }
+
+      sandbox.input = JSON.stringify(liveAuth);
+      assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), liveAuth, `${host} live`);
+
+      sandbox.input = JSON.stringify(dvrAuth);
+      assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), dvrAuth, `${host} dvr`);
+
+      sandbox.input = JSON.stringify(thirdPartyVodAuth);
+      assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), thirdPartyVodAuth, `${host} third-party`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -1699,6 +1789,97 @@ test('scriptlet native wrapper camouflage', async (t) => {
     await assert.rejects(
       () => vm.runInContext('new Response(null, badErr).json()', sandbox),
       { name: 'SyntaxError', message: 'Unexpected end of JSON' }
+    );
+  });
+
+  await t.test('sling-vod-ssai rewrites VOD manifests via JSON.parse and Response.json while preserving live, DVR, malformed, frozen, and error cases', async () => {
+    class MockResponse {
+      constructor(value, err) { this._value = value; this._err = err; }
+      json() {
+        if (this._err) return Promise.reject(this._err);
+        return Promise.resolve(this._value);
+      }
+    }
+    const origRespToString = MockResponse.prototype.json.toString();
+    const origParseToString = JSON.parse.toString();
+    const sandbox = runScriptlet('slingVodSsai', [], { Response: MockResponse, URL });
+    assert.strictEqual(vm.runInContext('JSON.parse.name', sandbox), 'parse');
+    assert.strictEqual(vm.runInContext('JSON.parse.toString()', sandbox), origParseToString);
+    assert.strictEqual(vm.runInContext('Response.prototype.json.name', sandbox), 'json');
+    assert.strictEqual(vm.runInContext('Response.prototype.json.toString()', sandbox), origRespToString);
+
+    const tvodPayload = {
+      ssai_manifest: 'https://dynaman-nv-4.slg.dishtech.org/manifest/vod/abc123/widevine/master.m3u8?supports_slot_template=sltp&brand=sling',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'tvod',
+          dai_vod_enable: true,
+          ad_info: { ads_service_url: 'https://p-adapt.movetv.com/fw' }
+        }
+      }
+    };
+    sandbox.input = JSON.stringify(tvodPayload);
+    const parsedTvod = plain(vm.runInContext('JSON.parse(input)', sandbox));
+    const tvodUrl = new URL(parsedTvod.ssai_manifest);
+    assert.strictEqual(tvodUrl.searchParams.get('dai_vod_enable'), 'false');
+    assert.strictEqual(tvodUrl.searchParams.has('supports_slot_template'), false);
+    assert.strictEqual(tvodUrl.searchParams.get('brand'), 'sling');
+    assert.strictEqual(parsedTvod.ad_manifest, null);
+    assert.strictEqual(parsedTvod.qvt.playback_info.dai_vod_enable, false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(parsedTvod.qvt.playback_info, 'ad_info'), false);
+
+    sandbox.vodResp = plain(tvodPayload);
+    const respTvod = plain(await vm.runInContext('new Response(vodResp).json()', sandbox));
+    assert.deepStrictEqual(respTvod, parsedTvod);
+
+    // Recording content_type must stay untouched even if URL path contains /manifest/vod/.
+    const recordingWithVodPath = {
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/rec1/widevine/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'recording',
+          dai_vod_enable: true,
+          ad_info: { channel_name: 'dvr' }
+        }
+      }
+    };
+    sandbox.input = JSON.stringify(recordingWithVodPath);
+    assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), recordingWithVodPath);
+
+    // Live TV and DVR paths stay untouched.
+    const livePayload = {
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/live/ch1/widevine/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: { playback_info: { content_type: 'linear', ad_info: { channel_name: 'live' } } }
+    };
+    sandbox.liveResp = plain(livePayload);
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(liveResp).json()', sandbox)), livePayload);
+
+    const dvrPayload = {
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/dvr/d1/widevine/master.m3u8?supports_slot_template=sltp',
+      qvt: { playback_info: { content_type: 'recording', ad_info: { channel_name: 'dvr' } } }
+    };
+    sandbox.input = JSON.stringify(dvrPayload);
+    assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), dvrPayload);
+
+    // Malformed ssai_manifest strings must not throw.
+    const malformed = { ssai_manifest: 'not-a-valid-url', ad_manifest: 'keep-me' };
+    sandbox.input = JSON.stringify(malformed);
+    assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), malformed);
+
+    // Frozen objects returned by a JSON.parse reviver must not throw.
+    sandbox.input = JSON.stringify(tvodPayload);
+    const frozenOut = plain(vm.runInContext('JSON.parse(input, (k, v) => (v && typeof v === "object" ? Object.freeze(v) : v))', sandbox));
+    assert.strictEqual(frozenOut.ssai_manifest, tvodPayload.ssai_manifest);
+    assert.strictEqual(frozenOut.ad_manifest, tvodPayload.ad_manifest);
+
+    // Rejected Response.prototype.json() promises must propagate.
+    sandbox.badErr = new SyntaxError('Unexpected token');
+    await assert.rejects(
+      () => vm.runInContext('new Response(null, badErr).json()', sandbox),
+      { name: 'SyntaxError', message: 'Unexpected token' }
     );
   });
 
