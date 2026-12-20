@@ -87,3 +87,13 @@ plex.tv##+js(json-prune, MediaContainer.Metadata.[].Ad)
 ! and seeking stay synchronized without touching Live TV dynamic streams.
 pluto.tv##+js(mpd-prune, /id3\(p=clik\b|ad(?:%2F|[/])creative(?:%2F|[/])|_ad_bumper_/i, /[/]stitch[/]dash[/].*\.mpd(?:\?|$)/i)
 pluto.tv##+js(pluto-vod-session)
+
+! Prime Video: prune Remote ad breaks and pause ads from GetVodPlaybackResources
+! responses (parsed via JSON.parse) and block Regolith ad endpoints as fallback.
+primevideo.com,amazon.com,amazon.co.uk,amazon.de,amazon.ca,amazon.co.jp,amazon.fr,amazon.it,amazon.es,amazon.com.au##+js(json-prune, vodPlaylistedPlaybackUrls.result.playbackUrls.intraTitlePlaylist.[-].urlsInPriorityOrder vodPlaylistedPlaybackUrls.result.playbackUrls.pauseAdsResolution vodPlaylistedPlaybackUrls.result.playbackUrls.pauseBehavior vodPlaybackUrls.result.playbackUrls.cuepoints)
+||primevideo.com/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.com|amazon.co.uk|amazon.de|amazon.ca|amazon.co.jp|amazon.fr|amazon.it|amazon.es|amazon.com.au
+||amazon.com/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.com
+||amazon.co.uk/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.co.uk
+||amazon.de/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.de
+||amazon.co.jp/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.co.jp
+||regolith.prime-video.amazon.dev/getAds$xhr,domain=primevideo.com|amazon.com|amazon.co.uk|amazon.de|amazon.ca|amazon.co.jp|amazon.fr|amazon.it|amazon.es|amazon.com.au

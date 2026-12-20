@@ -354,6 +354,81 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Prime Video rules prune Remote ad breaks, pause ads, and legacy cuepoints while preserving Main/Card items and transitionTimecodes', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+    const primePayload = {
+      transitionTimecodes: { result: { skipIntro: { startMs: 10000, endMs: 40000 } } },
+      vodPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            urlSets: { default: { urls: { manifest: { url: 'https://cdn.example/main.mpd' } } } },
+            cuepoints: { encodedManifest: 'abc', pauseBehavior: '{}' }
+          }
+        }
+      },
+      vodPlaylistedPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            fullTitleDurationMs: 3756006,
+            pauseBehavior: 'https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?format=PAUSE_ADS_STATIC',
+            pauseAdsResolution: {
+              pauseAdsResolutionUrl: 'https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?format=PAUSE_ADS_STATIC'
+            },
+            intraTitlePlaylist: [
+              { type: 'Remote', urlsInPriorityOrder: ['/cdp/getVideoAds?adMarkerId=0'], shouldShowOnScrubBar: true },
+              { type: 'Card', startMs: 0, endMs: 6006, contentMetadata: { contentSubType: 'Logo' } },
+              { type: 'Main', startMs: 0, endMs: 1458874, urls: [{ url: 'https://cdn.example/part1.mpd' }] },
+              { type: 'Remote', urlsInPriorityOrder: ['/cdp/getVideoAds?adMarkerId=1458874'], shouldShowOnScrubBar: true },
+              { type: 'Main', startMs: 1458874, endMs: 3750000, urls: [{ url: 'https://cdn.example/part2.mpd' }] }
+            ]
+          }
+        }
+      }
+    };
+    const expectedPruned = {
+      transitionTimecodes: { result: { skipIntro: { startMs: 10000, endMs: 40000 } } },
+      vodPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            urlSets: { default: { urls: { manifest: { url: 'https://cdn.example/main.mpd' } } } }
+          }
+        }
+      },
+      vodPlaylistedPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            fullTitleDurationMs: 3756006,
+            intraTitlePlaylist: [
+              { type: 'Card', startMs: 0, endMs: 6006, contentMetadata: { contentSubType: 'Logo' } },
+              { type: 'Main', startMs: 0, endMs: 1458874, urls: [{ url: 'https://cdn.example/part1.mpd' }] },
+              { type: 'Main', startMs: 1458874, endMs: 3750000, urls: [{ url: 'https://cdn.example/part2.mpd' }] }
+            ]
+          }
+        }
+      }
+    };
+
+    for (const host of ['www.primevideo.com', 'www.amazon.com', 'www.amazon.co.uk', 'notprimevideo.com', 'primevideo.com.example']) {
+      const shouldPrune = host === 'www.primevideo.com' || host === 'www.amazon.com' || host === 'www.amazon.co.uk';
+      const { sandbox } = page(host);
+      sandbox.input = JSON.stringify(primePayload);
+      const parsed = plain(vm.runInContext('JSON.parse(input)', sandbox));
+      assert.deepStrictEqual(parsed, shouldPrune ? expectedPruned : primePayload, host);
+    }
+
+    const primeNetworkRules = parsedList.networkRules.filter(rule =>
+      rule.condition?.urlFilter?.includes('/cdp/getVideoAds') ||
+      rule.condition?.urlFilter?.includes('regolith.prime-video.amazon.dev/getAds')
+    );
+    assert.strictEqual(primeNetworkRules.length, 6);
+    for (const rule of primeNetworkRules) {
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.resourceTypes), ['xmlhttprequest']);
+      assert.ok(Array.isArray(rule.condition?.initiatorDomains) && rule.condition.initiatorDomains.length > 0);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

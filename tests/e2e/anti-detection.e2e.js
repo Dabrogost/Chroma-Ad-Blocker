@@ -276,6 +276,69 @@ async function plutoFixture(browser, hostname) {
   }
 }
 
+async function primeVideoFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const payload = {
+    transitionTimecodes: { result: { skipIntro: { startMs: 10000, endMs: 40000 } } },
+    vodPlaybackUrls: {
+      result: {
+        playbackUrls: {
+          urlSets: { default: { urls: { manifest: { url: 'https://cdn.example/main.mpd' } } } },
+          cuepoints: { encodedManifest: 'abc', pauseBehavior: '{}' }
+        }
+      }
+    },
+    vodPlaylistedPlaybackUrls: {
+      result: {
+        playbackUrls: {
+          fullTitleDurationMs: 3756006,
+          pauseBehavior: 'https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?format=PAUSE_ADS_STATIC',
+          pauseAdsResolution: {
+            pauseAdsResolutionUrl: 'https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?format=PAUSE_ADS_STATIC'
+          },
+          intraTitlePlaylist: [
+            { type: 'Remote', urlsInPriorityOrder: ['/cdp/getVideoAds?adMarkerId=0'], shouldShowOnScrubBar: true },
+            { type: 'Card', startMs: 0, endMs: 6006, contentMetadata: { contentSubType: 'Logo' } },
+            { type: 'Main', startMs: 0, endMs: 1458874, urls: [{ url: 'https://cdn.example/part1.mpd' }] },
+            { type: 'Remote', urlsInPriorityOrder: ['/cdp/getVideoAds?adMarkerId=1458874'], shouldShowOnScrubBar: true },
+            { type: 'Main', startMs: 1458874, endMs: 3750000, urls: [{ url: 'https://cdn.example/part2.mpd' }] }
+          ]
+        }
+      }
+    }
+  };
+  const html = `<!doctype html><html><head><script>
+    const data = JSON.parse(${JSON.stringify(JSON.stringify(payload))});
+    const urls = data.vodPlaylistedPlaybackUrls.result.playbackUrls;
+    const legacyUrls = data.vodPlaybackUrls.result.playbackUrls;
+    window.__primeResult = {
+      itemTypes: urls.intraTitlePlaylist.map(item => item.type),
+      hasPauseAdsResolution: Object.prototype.hasOwnProperty.call(urls, 'pauseAdsResolution'),
+      hasPauseBehavior: Object.prototype.hasOwnProperty.call(urls, 'pauseBehavior'),
+      hasLegacyCuepoints: Object.prototype.hasOwnProperty.call(legacyUrls, 'cuepoints'),
+      hasTransitionTimecodes: !!data.transitionTimecodes?.result?.skipIntro
+    };
+  </script></head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-prime-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__primeResult'), 'prime video fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__primeResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -400,6 +463,48 @@ test('bundled site rules in Chrome', async (t) => {
       clip2Start: '2026-12-20T02:29:32.000Z',
       clip2End: '2026-12-20T02:30:17.000Z'
     });
+  });
+
+  await t.test('Prime Video prunes ad breaks and pause ads and blocks Regolith ad XHRs narrowly', async () => {
+    const prime = await primeVideoFixture(browser, 'www.primevideo.com');
+    assert.deepEqual(prime, {
+      itemTypes: ['Card', 'Main', 'Main'],
+      hasPauseAdsResolution: false,
+      hasPauseBehavior: false,
+      hasLegacyCuepoints: false,
+      hasTransitionTimecodes: true
+    });
+    const control = await primeVideoFixture(browser, 'primevideo.com.example');
+    assert.deepEqual(control, {
+      itemTypes: ['Remote', 'Card', 'Main', 'Remote', 'Main'],
+      hasPauseAdsResolution: true,
+      hasPauseBehavior: true,
+      hasLegacyCuepoints: true,
+      hasTransitionTimecodes: true
+    });
+
+    for (const [url, initiator] of [
+      ['https://atv-ps.primevideo.com/cdp/getVideoAds?version=v1', 'https://www.primevideo.com'],
+      ['https://atv-ps.amazon.com/cdp/getVideoAds?version=v1', 'https://www.amazon.com'],
+      ['https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?version=v1', 'https://www.primevideo.com']
+    ]) {
+      const result = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.ok(result.matchedRules.length > 0, `expected block for ${url} from ${initiator}`);
+    }
+
+    for (const [url, initiator] of [
+      ['https://atv-ps.primevideo.com/playback/prs/GetVodPlaybackResources', 'https://www.primevideo.com'],
+      ['https://atv-ps.primevideo.com/cdp/getVideoAds?version=v1', 'https://example.com']
+    ]) {
+      const result = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.equal(result.matchedRules.length, 0, `expected allow for ${url} from ${initiator}`);
+    }
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {

@@ -909,7 +909,7 @@
   }
 
   // ─── MESSAGE LISTENER ─────
-  // Hardcoded type string — messaging.js is only injected on YouTube/Amazon,
+  // Hardcoded type string — messaging.js is only injected on bridge-enabled sites,
   // but content.js runs on <all_urls>. Using window.MSG here would silently
   // drop config updates on all other sites.
   chrome.runtime.onMessage.addListener((msg) => {

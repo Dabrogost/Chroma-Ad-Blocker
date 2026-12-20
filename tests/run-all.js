@@ -16,7 +16,6 @@ const TIERS = {
     'message-types.test.js',
     'message-router.test.js',
     'popup.test.js',
-    'prm_handler.test.js',
     'protection.test.js',
     'proxy.test.js',
     'quiet_console.test.js',

@@ -187,8 +187,6 @@ Recipe behavior loads inert and activates only after the trusted bridge reports 
 
 Dynamic Ad Acceleration is an optional YouTube fallback. It ships off by default, detects active ads, and accelerates them at a configurable speed (`x4`, `x8`, `x12`, or `x16`, default `x8`) while synchronizing with a custom overlay to deliver a smoother transition. It may run alongside stripping and handle ads that still reach playback; it is not conditional on stripping being disabled.
 
-The source tree contains `prm_handler.js`, but the manifest does not register it or its supporting media bridge on Amazon or Prime Video pages. It is not an active release feature.
-
 Twitch uses server-side ad insertion and does not support this acceleration path.
 
 ### Layer 8: Browser Privacy & Fingerprint Hardening (browserPrivacy.js, fingerprintRandomization.js)
