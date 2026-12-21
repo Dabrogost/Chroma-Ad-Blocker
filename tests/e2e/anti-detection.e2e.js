@@ -1193,6 +1193,86 @@ async function weatherFixture(browser, hostname) {
   }
 }
 
+async function yahooFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      window.__benjiSSRContextRan = false;
+      window.__nextFRan = false;
+      window.__adShieldNextSRan = false;
+      window.__dynamicAdShieldFetchReached = false;
+      window.__dynamicAdShieldCreateReached = false;
+      window.__ordinaryFetchAndDomOk = false;
+    </script>
+    <script>(self.__next_s=self.__next_s||[]).push([0,{"children":"window.__benjiSSRContextRan = true;","id":"benji-ssr-context"}]);</script>
+    <script>(self.__next_s=self.__next_s||[]).push([0,{"children":"!function(){const o=window.fetch;window.__adShieldNextSRan=true;const s=document.createElement('script');s.src='https://s.yimg.com/du/site/ojomnvhcnyingtay.js';}()","id":"ad-shield-container"}]);</script>
+    <script>
+      self.__next_f = [];
+      self.__next_f.push([1, "rsc payload referencing ad-shield-container and s.yimg.com/du/site/"]);
+      window.__nextFRan = true;
+    </script>
+  </head><body>
+    <script>
+      const adShieldId = 'ad-shield' + '-container';
+      const duSite = 'https://s.yimg.com/' + 'du/site/ojomnvhcnyingtay.js';
+      const benjiTiming = '__benji' + 'AdblockTimings';
+      const queue = self['__next' + '_s'] || [];
+      const adShieldNextSCount = queue.filter(([, props]) => props && props.id === adShieldId).length;
+      for (const [, props] of queue) {
+        if (!props || !props.children) continue;
+        const s = document.createElement('script');
+        s.id = props.id || '';
+        s.textContent = props.children;
+        document.head.appendChild(s);
+      }
+
+      const dynFetch = document.createElement('script');
+      dynFetch.id = adShieldId;
+      dynFetch.textContent = '/* ' + benjiTiming + ' ' + duSite + ' */ const o = window.fetch; window.__dynamicAdShieldFetchReached = true;';
+      document.head.appendChild(dynFetch);
+
+      const dynCreate = document.createElement('script');
+      dynCreate.id = adShieldId;
+      dynCreate.textContent = '/* ' + benjiTiming + ' ' + duSite + ' */ const sc = document.createElement("script"); window.__dynamicAdShieldCreateReached = true;';
+      document.head.appendChild(dynCreate);
+
+      try {
+        const f = window.fetch;
+        const d = document.createElement('div');
+        window.__ordinaryFetchAndDomOk = typeof f === 'function' && d.tagName === 'DIV';
+      } catch (_) {}
+
+      window.__yahooResult = {
+        benjiSSRContextRan: window.__benjiSSRContextRan,
+        nextFRan: window.__nextFRan,
+        adShieldNextSCount,
+        adShieldNextSRan: window.__adShieldNextSRan,
+        dynamicAdShieldFetchReached: window.__dynamicAdShieldFetchReached,
+        dynamicAdShieldCreateReached: window.__dynamicAdShieldCreateReached,
+        ordinaryFetchAndDomOk: window.__ordinaryFetchAndDomOk
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-yahoo-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__yahooResult'), 'yahoo fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__yahooResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -2034,6 +2114,67 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://weather.com', tabId: -1
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://weather.com`);
+    }
+  });
+
+  await t.test('Yahoo rules neutralize Ad-Shield across subdomains without breaking Next.js bootstrap and block s.yimg.com/du/site/', async () => {
+    for (const host of ['sports.yahoo.com', 'finance.yahoo.com']) {
+      const result = await yahooFixture(browser, host);
+      assert.deepEqual(result, {
+        benjiSSRContextRan: true,
+        nextFRan: true,
+        adShieldNextSCount: 0,
+        adShieldNextSRan: false,
+        dynamicAdShieldFetchReached: false,
+        dynamicAdShieldCreateReached: false,
+        ordinaryFetchAndDomOk: true
+      }, host);
+    }
+
+    const control = await yahooFixture(browser, 'yahoo.com.example');
+    assert.deepEqual(control, {
+      benjiSSRContextRan: true,
+      nextFRan: true,
+      adShieldNextSCount: 1,
+      adShieldNextSRan: true,
+      dynamicAdShieldFetchReached: true,
+      dynamicAdShieldCreateReached: true,
+      ordinaryFetchAndDomOk: true
+    }, 'yahoo.com.example');
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    for (const initiator of ['https://sports.yahoo.com', 'https://www.yahoo.com']) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: 'https://s.yimg.com/du/site/ojomnvhcnyingtay.js', type: 'script',
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.ok(
+        outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for s.yimg.com/du/site/ from ${initiator}`
+      );
+    }
+
+    const otherOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://s.yimg.com/du/site/ojomnvhcnyingtay.js', type: 'script',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.ok(
+      !otherOutcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+      'expected no dynamic block for s.yimg.com/du/site/ from https://example.com'
+    );
+
+    for (const [url, type] of [
+      ['https://s.yimg.com/du/benji/benji-2.3.578.js', 'script'],
+      ['https://manifest.prod.boltdns.net/manifest/v1/hls/v5/clear/6415665815001/test/rendition.m3u8', 'xmlhttprequest'],
+      ['https://video-api.yql.yahoo.com/v1/video/sapi/streams/test', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://sports.yahoo.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://sports.yahoo.com`);
     }
   });
 

@@ -1573,6 +1573,69 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Yahoo rules stop Ad-Shield across subdomains without touching Next.js RSC/benjiSSRContext chunks and block s.yimg.com/du/site/', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const duSiteRule = parsedList.networkRules.find(r => r.condition?.urlFilter === '||s.yimg.com/du/site/');
+    assert.ok(duSiteRule, 'must block ||s.yimg.com/du/site/');
+    assert.strictEqual(duSiteRule.action?.type, 'block');
+    assert.deepStrictEqual(plain(duSiteRule.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(duSiteRule.condition?.initiatorDomains), ['yahoo.com']);
+
+    for (const safePattern of ['du/benji/', 'manifest.prod.boltdns.net', 'video-api.yql.yahoo.com']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('yahoo.com'))
+        ),
+        `must not block ${safePattern} on yahoo.com`
+      );
+    }
+
+    for (const host of ['sports.yahoo.com', 'www.yahoo.com', 'finance.yahoo.com', 'notyahoo.com', 'yahoo.com.example']) {
+      const shouldProtect = host === 'sports.yahoo.com' || host === 'www.yahoo.com' || host === 'finance.yahoo.com';
+      const doc = {
+        documentElement: { nodeType: 1 },
+        readyState: 'loading',
+        currentScript: null,
+        createElement(tag) { return { tagName: tag.toUpperCase() }; },
+        createTreeWalker() { return { nextNode: () => null }; },
+        addEventListener() {}
+      };
+      const { sandbox } = page(host, {
+        document: doc,
+        fetch: () => Promise.resolve({ ok: true }),
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} }
+      });
+
+      const runWithCurrentScript = (textContent, code) => {
+        sandbox.document.currentScript = { src: '', textContent };
+        try {
+          vm.runInContext(code, sandbox);
+          return false;
+        } catch (err) {
+          return err && err.name === 'ReferenceError';
+        } finally {
+          sandbox.document.currentScript = null;
+        }
+      };
+
+      const adShieldBody = '!function(){"use strict";const o=window.fetch;(window["__benjiAdblockTimings"]={});const t="https://s.yimg.com/du/site/ojomnvhcnyingtay.js";}();';
+      const readFetch = '(() => { const d = Object.getOwnPropertyDescriptor(window, "fetch"); return d && d.get ? d.get.call(window) : window.fetch; })()';
+      const fetchAborted = runWithCurrentScript(adShieldBody, readFetch);
+      const createAborted = runWithCurrentScript(adShieldBody, 'document.createElement("script");');
+      const ordinaryFetchAborted = runWithCurrentScript('window.fetch("/api/scores");', readFetch);
+      const ordinaryCreateAborted = runWithCurrentScript('document.createElement("div");', 'document.createElement("div");');
+
+      assert.strictEqual(fetchAborted, shouldProtect, `${host} ad-shield fetch read`);
+      assert.strictEqual(createAborted, shouldProtect, `${host} ad-shield createElement`);
+      assert.strictEqual(ordinaryFetchAborted, false, `${host} ordinary fetch untouched`);
+      assert.strictEqual(ordinaryCreateAborted, false, `${host} ordinary createElement untouched`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

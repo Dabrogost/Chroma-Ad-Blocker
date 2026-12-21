@@ -208,3 +208,15 @@ weather.com##+js(acs, document.createElement, /bigpawdesigns\.com|succeedscene\.
 weather.com##[data-block-type="Ad"]
 weather.com##[data-block-type="Taboola"]
 weather.com##section.adContainer[aria-label="Advertisement"]
+
+! Yahoo (all subdomains, including sports.yahoo.com, finance.yahoo.com,
+! news.yahoo.com): clear the Next.js __next_s ad-shield-container inline
+! script before bootstrap, abort any dynamically executed ad-shield-container
+! synchronously at its initial window.fetch read or document.createElement call
+! before it can inject s.yimg.com/du/site/* (Ad-Shield recovery/reload loop) or
+! arm its onload/onerror body-wipe payloads, and block s.yimg.com/du/site/ at
+! the network layer without touching Next.js __next_f RSC chunks or video playback.
+yahoo.com##+js(rmnt, script, /self\.__next_s[\s\S]*ad-shield-container/)
+yahoo.com##+js(acs, fetch, /s\.yimg\.com\/du\/site\/|__benjiAdblockTimings/)
+yahoo.com##+js(acs, document.createElement, /s\.yimg\.com\/du\/site\/|__benjiAdblockTimings/)
+||s.yimg.com/du/site/$script,domain=yahoo.com
