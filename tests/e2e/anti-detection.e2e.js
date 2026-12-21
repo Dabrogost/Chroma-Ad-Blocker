@@ -1004,6 +1004,50 @@ async function cwtvFixture(browser, hostname) {
   }
 }
 
+async function cbsFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      var presetPlayerParams = JSON.parse('{"partner":"cbs","freeWheelAds":true,"dai":false,"isLive":false,"_contentID":"ALVE01M2KQD498ETTRY98D5V677Q2V"}');
+      var liveParams = JSON.parse('{"partner":"cbs","isLive":true,"freeWheelAds":true,"assetURL":"https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8","liveStreamMetadata":{"channelName":"Judge Judy Channel","daistreamKey":"bRE69gQJQm2_cW4qnf6okg"},"apiMetadata":{"streamingUrl":"https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8","daistreamKey":"bRE69gQJQm2_cW4qnf6okg"}}');
+      var fmsEnabled = presetPlayerParams.freeWheelAds !== undefined && presetPlayerParams.freeWheelAds;
+      var freeWheelEnabled = !presetPlayerParams.isLive && presetPlayerParams.freeWheelAds === true;
+      var liveDaiSdkEnabled = liveParams.isLive === true && Boolean((liveParams.liveStreamMetadata && liveParams.liveStreamMetadata.daistreamKey) || (liveParams.apiMetadata && liveParams.apiMetadata.daistreamKey));
+      var liveHlsUrlPreserved = liveParams.isLive === true && liveParams.assetURL === 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8' && liveParams.apiMetadata && liveParams.apiMetadata.streamingUrl === liveParams.assetURL;
+      var __cbCalled = false;
+      window.admiral = function() { __cbCalled = true; };
+      window.admiral('after', 'measure.detected', function() { __cbCalled = true; });
+      window.__cbsResult = {
+        freeWheelEnabled,
+        fmsEnabled,
+        contentId: presetPlayerParams._contentID,
+        liveDaiSdkEnabled,
+        liveHlsUrlPreserved,
+        admiralIsNoop: typeof window.admiral === 'function' && !__cbCalled,
+        admrlLoaded: window.admrlLoaded === true
+      };
+    </script>
+  </head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-cbs-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__cbsResult'), 'cbs fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__cbsResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -1602,6 +1646,87 @@ test('bundled site rules in Chrome', async (t) => {
     const allowedRequests = [
       ['https://players.brightcove.net/6415823816001/eXenNB5Ze_default/index.min.js', 'script', 'https://www.cwtv.com'],
       ['https://manifest.prod.boltdns.net/manifest/v1/dash/live-baseurl/bccenc/6415823816001/abc/2s/manifest.mpd', 'xmlhttprequest', 'https://www.cwtv.com'],
+      ...dynamicBlockedRequests.map(([url, type]) => [url, type, 'https://example.com'])
+    ];
+    for (const [url, type, initiator] of allowedRequests) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.ok(
+        !outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected allow for ${url} from ${initiator}`
+      );
+    }
+  });
+
+  await t.test('CBS rules disable VOD FreeWheel CSAI, neutralize Admiral, and keep DASH/DRM playback allowed', async () => {
+    for (const host of ['www.cbs.com', 'cbs.com']) {
+      const result = await cbsFixture(browser, host);
+      assert.deepEqual(result, {
+        freeWheelEnabled: false,
+        fmsEnabled: false,
+        contentId: 'ALVE01M2KQD498ETTRY98D5V677Q2V',
+        liveDaiSdkEnabled: false,
+        liveHlsUrlPreserved: true,
+        admiralIsNoop: true,
+        admrlLoaded: true
+      }, host);
+    }
+    const control = await cbsFixture(browser, 'cbs.com.example');
+    assert.deepEqual(control, {
+      freeWheelEnabled: true,
+      fmsEnabled: true,
+      contentId: 'ALVE01M2KQD498ETTRY98D5V677Q2V',
+      liveDaiSdkEnabled: true,
+      liveHlsUrlPreserved: true,
+      admiralIsNoop: false,
+      admrlLoaded: false
+    }, 'cbs.com.example');
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    const dynamicBlockedRequests = [
+      ['https://www.cbs.com/xhr/admiral/bootstrap/', 'script'],
+      ['https://ads.play.cbsi.video/p/test.mp4', 'media']
+    ];
+    for (const [url, type] of dynamicBlockedRequests) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.cbs.com', tabId: -1
+      })`);
+      assert.ok(
+        outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for ${url} from https://www.cbs.com`
+      );
+    }
+
+    // ||7f077.v.fwmrm.net^ is already covered in static rules_oisd_3.json.
+    const fwOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://7f077.v.fwmrm.net/ad/g/1?prof=520311%3AFWCSAI_v01', type: 'xmlhttprequest',
+      initiator: 'https://www.cbs.com', tabId: -1
+    })`);
+    assert.ok(
+      fwOutcome.matchedRules.length > 0,
+      'expected block for 7f077.v.fwmrm.net from https://www.cbs.com'
+    );
+
+    for (const [url, type] of [
+      ['https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', 'xmlhttprequest'],
+      ['https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.cbs.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected no block for ${url} from https://www.cbs.com`);
+    }
+
+    const allowedRequests = [
+      ['https://vod.pplus.paramount.tech/intl_vms/test/stream.mpd', 'xmlhttprequest', 'https://www.cbs.com'],
+      ['https://cbsi.live.ott.irdeto.com/widevine/getlicense', 'xmlhttprequest', 'https://www.cbs.com'],
+      ['https://cdn.jsdelivr.net/npm/shaka-player@4.16.24/dist/shaka-player.compiled.js', 'script', 'https://www.cbs.com'],
       ...dynamicBlockedRequests.map(([url, type]) => [url, type, 'https://example.com'])
     ];
     for (const [url, type, initiator] of allowedRequests) {

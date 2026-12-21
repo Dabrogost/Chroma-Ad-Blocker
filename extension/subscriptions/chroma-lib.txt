@@ -173,3 +173,16 @@ cwtv.com##+js(acs, document.createElement, /admiral-engaged|succeedscene\.com|Di
 ||alchemyjewels.com^$domain=cwtv.com
 ||succeedscene.com^$domain=cwtv.com
 ||get.truex.com^$domain=cwtv.com
+
+! CBS: prune freeWheelAds and daistreamKey from inline presetPlayerParams JSON
+! so CbsAviaPlayer skips FreeWheel CSAI on VOD and the Google DAI SDK on Live TV
+! (preventing fatal AD_ADAPTER_ERROR 4400 when pal.js / mssl.fwmrm.net /
+! ima3_dai.js are blocked). VOD plays the clean single-period DASH stream and
+! Live TV plays the direct assetURL / streamingUrl HLS master via hls.js.
+! Also block first-party Admiral bootstrap and CBS ad creative CDN, and
+! neutralize Admiral globals.
+cbs.com##+js(json-prune, freeWheelAds liveStreamMetadata.daistreamKey apiMetadata.daistreamKey metaData.daistreamKey daistreamKey)
+cbs.com##+js(set-constant, admiral, noopFunc)
+cbs.com##+js(set-constant, admrlLoaded, true)
+||cbs.com/xhr/admiral/$script,domain=cbs.com
+||ads.play.cbsi.video^$domain=cbs.com

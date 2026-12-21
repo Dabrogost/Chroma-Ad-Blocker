@@ -1264,6 +1264,105 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('CBS rules prune freeWheelAds from presetPlayerParams, neutralize Admiral globals, and scope bootstrap/ad CDN blocks', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const admiralBootstrap = parsedList.networkRules.find(r => r.condition?.urlFilter === '||cbs.com/xhr/admiral/');
+    assert.ok(admiralBootstrap, 'must block ||cbs.com/xhr/admiral/');
+    assert.strictEqual(admiralBootstrap.action?.type, 'block');
+    assert.deepStrictEqual(plain(admiralBootstrap.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(admiralBootstrap.condition?.initiatorDomains), ['cbs.com']);
+
+    const adCdn = parsedList.networkRules.find(r => r.condition?.urlFilter === '||ads.play.cbsi.video^');
+    assert.ok(adCdn, 'must block ||ads.play.cbsi.video^');
+    assert.strictEqual(adCdn.action?.type, 'block');
+    assert.deepStrictEqual(plain(adCdn.condition?.initiatorDomains), ['cbs.com']);
+
+    for (const safeHost of ['vod.pplus.paramount.tech', 'cbsi.live.ott.irdeto.com', 'cdn.jsdelivr.net']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('cbs.com'))
+        ),
+        `must not block ${safeHost} on cbs.com`
+      );
+    }
+
+    for (const host of ['www.cbs.com', 'cbs.com', 'notcbs.com', 'cbs.com.example']) {
+      const shouldProtect = host === 'www.cbs.com' || host === 'cbs.com';
+      const { sandbox } = page(host);
+
+      const vodPayload = JSON.stringify({
+        partner: 'cbs',
+        freeWheelAds: true,
+        dai: false,
+        isLive: false,
+        _contentID: 'ALVE01M2KQD498ETTRY98D5V677Q2V',
+        pid: '01a2637a-0290-743f-afaa-efeb2dd14a68'
+      });
+      const livePayload = JSON.stringify({
+        partner: 'cbs',
+        isLive: true,
+        freeWheelAds: true,
+        dai: false,
+        daistreamKey: 'bRE69gQJQm2_cW4qnf6okg',
+        assetURL: 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8',
+        liveStreamMetadata: {
+          channelName: 'Judge Judy Channel',
+          daistreamKey: 'bRE69gQJQm2_cW4qnf6okg'
+        },
+        apiMetadata: {
+          streamingUrl: 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8',
+          liveStreamingUrl: 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8',
+          daistreamKey: 'bRE69gQJQm2_cW4qnf6okg'
+        },
+        metaData: {
+          daistreamKey: 'bRE69gQJQm2_cW4qnf6okg'
+        }
+      });
+
+      sandbox.__vodPayload = vodPayload;
+      sandbox.__livePayload = livePayload;
+      const parsed = plain(vm.runInContext('JSON.parse(__vodPayload)', sandbox));
+      const parsedLive = plain(vm.runInContext('JSON.parse(__livePayload)', sandbox));
+
+      if (shouldProtect) {
+        assert.strictEqual(parsed.freeWheelAds, undefined, `${host} freeWheelAds must be pruned`);
+        assert.strictEqual(parsed.freeWheelAds === true, false, `${host} Avia $d() skips FreeWheel CSAI`);
+        assert.strictEqual(parsed.partner, 'cbs', `${host} partner preserved`);
+        assert.strictEqual(parsed.dai, false, `${host} dai preserved`);
+        assert.strictEqual(parsed.isLive, false, `${host} isLive preserved`);
+        assert.strictEqual(parsed._contentID, 'ALVE01M2KQD498ETTRY98D5V677Q2V', `${host} _contentID preserved`);
+        assert.strictEqual(parsed.pid, '01a2637a-0290-743f-afaa-efeb2dd14a68', `${host} pid preserved`);
+
+        assert.strictEqual(parsedLive.freeWheelAds, undefined, `${host} live freeWheelAds must be pruned`);
+        assert.strictEqual(parsedLive.daistreamKey, undefined, `${host} top-level daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.liveStreamMetadata.daistreamKey, undefined, `${host} liveStreamMetadata.daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.apiMetadata.daistreamKey, undefined, `${host} apiMetadata.daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.metaData.daistreamKey, undefined, `${host} metaData.daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.isLive, true, `${host} live isLive preserved`);
+        assert.strictEqual(parsedLive.assetURL, 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', `${host} live assetURL preserved`);
+        assert.strictEqual(parsedLive.liveStreamMetadata.channelName, 'Judge Judy Channel', `${host} live channelName preserved`);
+        assert.strictEqual(parsedLive.apiMetadata.streamingUrl, 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', `${host} live streamingUrl preserved`);
+        assert.strictEqual(parsedLive.apiMetadata.liveStreamingUrl, 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', `${host} live liveStreamingUrl preserved`);
+
+        assert.strictEqual(vm.runInContext('typeof window.admiral', sandbox), 'function', `${host} admiral type`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), true, `${host} admrlLoaded`);
+        let cbCalled = false;
+        sandbox.__cb = () => { cbCalled = true; };
+        vm.runInContext('window.admiral = function() { __cb(); }; window.admiral("after", "measure.detected", __cb);', sandbox);
+        assert.strictEqual(cbCalled, false, `${host} admiral noop ignores reassignment and callbacks`);
+      } else {
+        assert.strictEqual(parsed.freeWheelAds, true, `${host} freeWheelAds untouched`);
+        assert.strictEqual(parsedLive.freeWheelAds, true, `${host} live freeWheelAds untouched`);
+        assert.strictEqual(parsedLive.liveStreamMetadata.daistreamKey, 'bRE69gQJQm2_cW4qnf6okg', `${host} live daistreamKey untouched`);
+        assert.strictEqual(vm.runInContext('window.admiral', sandbox), undefined, `${host} admiral untouched`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), undefined, `${host} admrlLoaded untouched`);
+      }
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
