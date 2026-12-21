@@ -1491,6 +1491,88 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Weather.com rules defuse Admiral v4 bootstrap without touching Next.js RSC chunks, scope domain blocks, and hide Ad/Taboola placeholders', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    for (const urlFilter of ['||bigpawdesigns.com^', '||succeedscene.com^']) {
+      const rule = parsedList.networkRules.find(r =>
+        r.condition?.urlFilter === urlFilter &&
+        r.condition?.initiatorDomains?.includes('weather.com')
+      );
+      assert.ok(rule, `must block ${urlFilter} on weather.com`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['weather.com']);
+    }
+
+    const cosmeticSelectors = parsedList.cosmeticRules
+      .filter(r => r.domains?.includes('weather.com'))
+      .map(r => r.selector);
+    for (const sel of [
+      '[data-block-type="Ad"]',
+      '[data-block-type="Taboola"]',
+      'section.adContainer[aria-label="Advertisement"]'
+    ]) {
+      assert.ok(cosmeticSelectors.includes(sel), `must hide ${sel} on weather.com`);
+    }
+
+    const weatherScriptlets = parsedList.scriptletRules
+      .filter(r => r.domains?.includes('weather.com'))
+      .map(r => r.name);
+    assert.ok(!weatherScriptlets.includes('rmnt'), 'must not use rmnt on weather.com (preserves Next.js __next_f)');
+    assert.ok(!weatherScriptlets.includes('remove-node-text'), 'must not use remove-node-text on weather.com (preserves Next.js __next_f)');
+
+    for (const host of ['weather.com', 'www.weather.com', 'notweather.com', 'weather.com.example']) {
+      const shouldProtect = host === 'weather.com' || host === 'www.weather.com';
+      const doc = {
+        currentScript: null,
+        createElement(tag) { return { tagName: tag.toUpperCase() }; }
+      };
+      const { sandbox } = page(host, { document: doc });
+
+      if (shouldProtect) {
+        assert.strictEqual(vm.runInContext('typeof window.admiral', sandbox), 'function', `${host} admiral type`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), true, `${host} admrlLoaded`);
+        let cbCalled = false;
+        sandbox.__cb = () => { cbCalled = true; };
+        vm.runInContext('window.admiral = function() { __cb(); }; window.admiral("after", "measure.detected", __cb);', sandbox);
+        assert.strictEqual(cbCalled, false, `${host} admiral noop ignores reassignment and callbacks`);
+      } else {
+        assert.strictEqual(vm.runInContext('window.admiral', sandbox), undefined, `${host} admiral untouched`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), undefined, `${host} admrlLoaded untouched`);
+      }
+
+      const runWithCurrentScript = (textContent, code) => {
+        sandbox.document.currentScript = { src: '', textContent };
+        try {
+          vm.runInContext(code, sandbox);
+          return false;
+        } catch (err) {
+          return true;
+        } finally {
+          sandbox.document.currentScript = null;
+        }
+      };
+
+      const admiralAborted = runWithCurrentScript(
+        'h="https://bigpawdesigns.com/build/j4cjbhzal/kuf"; /* succeedscene.com __apEarlyInstalled purpose:failsafe */',
+        'document.createElement("script")'
+      );
+      const nextFAborted = runWithCurrentScript(
+        'self.__next_f.push([1,"bigpawdesigns.com"])',
+        'window.__next_f = []; window.__next_f.push([1, "bigpawdesigns.com"]);'
+      );
+      const ordinaryAborted = runWithCurrentScript(
+        'const card = document.createElement("div");',
+        'document.createElement("div")'
+      );
+
+      assert.strictEqual(admiralAborted, shouldProtect, `${host} Admiral bootstrap inline script`);
+      assert.strictEqual(nextFAborted, false, `${host} Next.js __next_f RSC chunk untouched`);
+      assert.strictEqual(ordinaryAborted, false, `${host} ordinary script untouched`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

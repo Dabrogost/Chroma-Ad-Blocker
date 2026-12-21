@@ -195,3 +195,16 @@ cbs.com##+js(set-constant, admrlLoaded, true)
 cnn.com##+js(wbd-bolt-ssai)
 ||prd.api.discomax.com/tracker/$xhr,domain=cnn.com
 ||prd.api.discomax.com/global-manifest-stitcher-service/$xhr,domain=cnn.com
+
+! Weather.com: neutralize Admiral v4 bootstrap (bigpawdesigns.com /
+! succeedscene.com / __apEarlyInstalled / purpose:failsafe) via acs without
+! touching Next.js __next_f RSC hydration chunks, block Admiral rotating
+! domains, and collapse empty Ad/Taboola placeholder boxes (min-h-[250px/600px]).
+weather.com##+js(set-constant, admiral, noopFunc)
+weather.com##+js(set-constant, admrlLoaded, true)
+weather.com##+js(acs, document.createElement, /bigpawdesigns\.com|succeedscene\.com|__apEarlyInstalled|purpose:failsafe/)
+||bigpawdesigns.com^$domain=weather.com
+||succeedscene.com^$domain=weather.com
+weather.com##[data-block-type="Ad"]
+weather.com##[data-block-type="Taboola"]
+weather.com##section.adContainer[aria-label="Advertisement"]

@@ -1128,6 +1128,71 @@ async function cnnFixture(browser, hostname) {
   }
 }
 
+async function weatherFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      window.__nextFRan = false;
+      window.__admiralBootstrapRan = false;
+    </script>
+    <script>
+      self.__next_f = [];
+      self.__next_f.push([1, "escaped bigpawdesigns.com payload"]);
+      window.__nextFRan = true;
+    </script>
+    <script id="admiral-bootstrap">
+      /* bigpawdesigns.com succeedscene.com __apEarlyInstalled purpose:failsafe */
+      var s = document.createElement('script');
+      s.src = 'https://bigpawdesigns.com/build/j4cjbhzal/kuf';
+      window.__admiralBootstrapRan = true;
+    </script>
+    <script>
+      var __cbCalled = false;
+      window.admiral = function() { __cbCalled = true; };
+      window.admiral('after', 'measure.detected', function() { __cbCalled = true; });
+      window.__weatherChecks = {
+        nextFRan: window.__nextFRan,
+        admiralBootstrapRan: window.__admiralBootstrapRan,
+        admiralIsNoop: typeof window.admiral === 'function' && !__cbCalled,
+        admrlLoaded: window.admrlLoaded === true
+      };
+    </script>
+  </head><body>
+    <div id="ad-block" data-block-type="Ad" style="display:contents"><section id="ad-section" class="adContainer" aria-label="Advertisement" style="min-height:250px">Advertisement</section></div>
+    <div id="taboola-block" data-block-type="Taboola" style="display:contents"><section class="adContainer" aria-label="Advertisement">Advertisement</section></div>
+    <div id="forecast-card" data-block-type="Forecast">72° Sunny</div>
+    <script>
+      window.__weatherReady = true;
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-weather-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__weatherReady'), 'weather fixture ready');
+    return {
+      page,
+      checks: await evaluate(cdp, page.sessionId, 'window.__weatherChecks'),
+      async close() {
+        removeListener();
+        await closeTarget(cdp, page.targetId);
+      }
+    };
+  } catch (err) {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+    throw err;
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -1895,6 +1960,80 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://www.cnn.com', tabId: -1
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://www.cnn.com`);
+    }
+  });
+
+  await t.test('Weather.com defuses Admiral v4 without breaking Next.js RSC, hides Ad/Taboola placeholders, and scopes domain blocks', async () => {
+    for (const host of ['weather.com', 'www.weather.com']) {
+      const fx = await weatherFixture(browser, host);
+      try {
+        assert.deepEqual(fx.checks, {
+          nextFRan: true,
+          admiralBootstrapRan: false,
+          admiralIsNoop: true,
+          admrlLoaded: true
+        }, host);
+        await waitFor(() => evaluate(browser.cdp, fx.page.sessionId, `
+          getComputedStyle(document.getElementById('ad-block')).display === 'none' &&
+          getComputedStyle(document.getElementById('taboola-block')).display === 'none' &&
+          getComputedStyle(document.getElementById('ad-section')).display === 'none'
+        `), `${host} Ad/Taboola placeholders hidden`);
+        const forecastDisplay = await evaluate(browser.cdp, fx.page.sessionId, `getComputedStyle(document.getElementById('forecast-card')).display`);
+        assert.notEqual(forecastDisplay, 'none', `${host} forecast card remains visible`);
+      } finally { await fx.close(); }
+    }
+
+    const control = await weatherFixture(browser, 'weather.com.example');
+    try {
+      assert.deepEqual(control.checks, {
+        nextFRan: true,
+        admiralBootstrapRan: true,
+        admiralIsNoop: false,
+        admrlLoaded: false
+      }, 'weather.com.example');
+      const displays = await evaluate(browser.cdp, control.page.sessionId, `({
+        adBlock: getComputedStyle(document.getElementById('ad-block')).display,
+        adSection: getComputedStyle(document.getElementById('ad-section')).display
+      })`);
+      assert.notEqual(displays.adBlock, 'none', 'control ad-block untouched');
+      assert.notEqual(displays.adSection, 'none', 'control ad-section untouched');
+    } finally { await control.close(); }
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    for (const [url, type] of [
+      ['https://bigpawdesigns.com/build/j4cjbhzal/kuf', 'script'],
+      ['https://succeedscene.com/build/j4cjbhzal/kuf', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://weather.com', tabId: -1
+      })`);
+      assert.ok(
+        outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for ${url} from https://weather.com`
+      );
+      const otherOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://example.com', tabId: -1
+      })`);
+      assert.ok(
+        !otherOutcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected no dynamic block for ${url} from https://example.com`
+      );
+    }
+
+    for (const [url, type] of [
+      ['https://s.w-x.co/util/image/w/test.jpg', 'image'],
+      ['https://v.w-x.co/v3/video/master.m3u8', 'xmlhttprequest'],
+      ['https://ssl.p.jwpcdn.com/player/v/8.51.22/jwpsrv.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://weather.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://weather.com`);
     }
   });
 
