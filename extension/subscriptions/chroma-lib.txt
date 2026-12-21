@@ -157,3 +157,19 @@ disneyplus.com##+js(json-prune, stream.insertion.adSession stream.insertion.poin
 ||prod.localnowapi.com/vod/api/v2/Advertising/GetPreRoll$xhr,domain=buzzfeedtv.com|localnow.com
 ||mediatailor.us-east-1.amazonaws.com/v1/master/*/Hybrid_Web/$xhr,domain=buzzfeedtv.com|localnow.com
 buzzfeedtv.com,localnow.com##+js(videojs-no-ads)
+
+! The CW: neutralize Admiral v1/v4 inline loaders, inline Failsafe modal,
+! __apEarly fetch/XHR recovery hijacker, and the player-disposing
+! admiral("after", "measure.detected", ...) callback without touching the
+! CWPersona/MyCW inline script; block Admiral rotating recovery domains and
+! TrueX VAST fallback; allow only GTM container GTM-NG34759 because it
+! injects the Brightcove player scripts (bcindex.bundle.js / bc-video-1.js).
+cwtv.com##+js(set-constant, admiral, noopFunc)
+cwtv.com##+js(set-constant, admrlLoaded, true)
+cwtv.com##+js(rmnt, script, /admiral-engaged|succeedscene\.com|Disable Your Adblocker|__apEarlyInstalled|purpose:failsafe/)
+cwtv.com##+js(acs, document.createElement, /admiral-engaged|succeedscene\.com|Disable Your Adblocker|__apEarlyInstalled|purpose:failsafe/)
+@@||www.googletagmanager.com/gtm.js?id=GTM-NG34759$script,domain=cwtv.com
+||dragonlace.net^$domain=cwtv.com
+||alchemyjewels.com^$domain=cwtv.com
+||succeedscene.com^$domain=cwtv.com
+||get.truex.com^$domain=cwtv.com

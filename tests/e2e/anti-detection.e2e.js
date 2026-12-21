@@ -936,6 +936,74 @@ async function buzzfeedTvFixture(browser, hostname) {
   }
 }
 
+async function cwtvFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      window.__admiralV1Ran = false;
+      window.__admiralV4Ran = false;
+      window.__myCwRan = false;
+      window.__playerDisposed = false;
+    </script>
+    <script>
+      /* admiral-engaged */
+      const s1 = document.createElement('script');
+      s1.src = 'https://honeybutterbliss.com/fake';
+      window.__admiralV1Ran = true;
+    </script>
+    <script>
+      /* succeedscene.com Disable Your Adblocker __apEarlyInstalled purpose:failsafe */
+      const s2 = document.createElement('script');
+      s2.src = 'https://dragonlace.net/fake';
+      window.__admiralV4Ran = true;
+    </script>
+    <script>
+      function initMyCWButton() { return document.createElement('div'); }
+      initMyCWButton();
+      window.__myCwRan = true;
+      window.admiral = window.admiral || function() { (window.admiral.q = window.admiral.q || []).push(arguments); };
+      window.admiral('after', 'measure.detected', function() {
+        window.__playerDisposed = true;
+      });
+      if (typeof window.admiral === 'function' && window.admiral.q) {
+        for (const args of window.admiral.q) {
+          if (args[0] === 'after' && args[1] === 'measure.detected' && typeof args[2] === 'function') {
+            args[2]({ adblocking: true });
+          }
+        }
+      }
+    </script>
+    <script>
+      window.__cwResult = {
+        admiralIsNoop: typeof window.admiral === 'function' && !window.admiral.q,
+        admrlLoaded: window.admrlLoaded === true,
+        admiralV1Ran: window.__admiralV1Ran,
+        admiralV4Ran: window.__admiralV4Ran,
+        myCwRan: window.__myCwRan,
+        playerDisposed: window.__playerDisposed
+      };
+    </script>
+  </head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-cwtv-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__cwResult'), 'cwtv fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__cwResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -1445,6 +1513,100 @@ test('bundled site rules in Chrome', async (t) => {
     for (const [url, initiator] of allowedChecks) {
       const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
         url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.ok(
+        !outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected allow for ${url} from ${initiator}`
+      );
+    }
+  });
+
+  await t.test('CWTV defuses Admiral loaders and callback without breaking CWPersona and scopes recovery/TrueX blocks', async () => {
+    for (const host of ['www.cwtv.com', 'cwtv.com']) {
+      const result = await cwtvFixture(browser, host);
+      assert.deepEqual(result, {
+        admiralIsNoop: true,
+        admrlLoaded: true,
+        admiralV1Ran: false,
+        admiralV4Ran: false,
+        myCwRan: true,
+        playerDisposed: false
+      }, host);
+    }
+    for (const host of ['cwtv.com.example', 'notcwtv.com']) {
+      const result = await cwtvFixture(browser, host);
+      assert.deepEqual(result, {
+        admiralIsNoop: false,
+        admrlLoaded: false,
+        admiralV1Ran: true,
+        admiralV4Ran: true,
+        myCwRan: true,
+        playerDisposed: true
+      }, host);
+    }
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    const dynamicBlockedRequests = [
+      ['https://dragonlace.net/dist/k4qhdcpp8/nay', 'script'],
+      ['https://alchemyjewels.com/bundles/h1asva8on/f3xe0csr.js', 'script'],
+      ['https://succeedscene.com/chunks/k3nlr2q7x/uhy.js', 'script']
+    ];
+    for (const [url, type] of dynamicBlockedRequests) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.cwtv.com', tabId: -1
+      })`);
+      assert.ok(
+        outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for ${url} from https://www.cwtv.com`
+      );
+    }
+
+    // Only GTM-NG34759 is allowed on cwtv.com (it injects bcindex.bundle.js / bc-video-1.js).
+    const gtmAllowOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://www.googletagmanager.com/gtm.js?id=GTM-NG34759', type: 'script',
+      initiator: 'https://www.cwtv.com', tabId: -1
+    })`);
+    assert.ok(
+      gtmAllowOutcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'allow'),
+      'expected dynamic allow rule for GTM-NG34759 from https://www.cwtv.com'
+    );
+
+    for (const [url, initiator] of [
+      ['https://www.googletagmanager.com/gtag/js?id=G-M3FSXKX9TQ&cx=c&gtm=4e6cg1', 'https://www.cwtv.com'],
+      ['https://www.googletagmanager.com/gtm.js?id=GTM-NG34759', 'https://example.com']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'script',
+        initiator: ${JSON.stringify(initiator)}, tabId: -1
+      })`);
+      assert.ok(
+        outcome.matchedRules.length > 0 && !outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'allow'),
+        `expected block (no allow) for ${url} from ${initiator}`
+      );
+    }
+
+    // ||truex.com^ is already covered in static rules_oisd_7.json (deduped from dynamic rules).
+    const truexOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://get.truex.com/b49d9e5347bb772e6be192ab48e58f1ef0a2181e/vast', type: 'xmlhttprequest',
+      initiator: 'https://www.cwtv.com', tabId: -1
+    })`);
+    assert.ok(
+      truexOutcome.matchedRules.length > 0,
+      'expected block for get.truex.com from https://www.cwtv.com'
+    );
+
+    const allowedRequests = [
+      ['https://players.brightcove.net/6415823816001/eXenNB5Ze_default/index.min.js', 'script', 'https://www.cwtv.com'],
+      ['https://manifest.prod.boltdns.net/manifest/v1/dash/live-baseurl/bccenc/6415823816001/abc/2s/manifest.mpd', 'xmlhttprequest', 'https://www.cwtv.com'],
+      ...dynamicBlockedRequests.map(([url, type]) => [url, type, 'https://example.com'])
+    ];
+    for (const [url, type, initiator] of allowedRequests) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
         initiator: ${JSON.stringify(initiator)}, tabId: -1
       })`);
       assert.ok(

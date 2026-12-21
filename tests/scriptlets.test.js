@@ -1189,6 +1189,81 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('CWTV rules defuse Admiral loaders/modal/callback without breaking CWPersona and scope recovery/TrueX blocks', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const allowGtm = parsedList.networkRules.find(r => r.condition?.urlFilter === '||www.googletagmanager.com/gtm.js?id=GTM-NG34759');
+    assert.ok(allowGtm, 'must allow GTM-NG34759 container on cwtv.com so Brightcove player loads');
+    assert.strictEqual(allowGtm.action?.type, 'allow');
+    assert.strictEqual(allowGtm.priority, 2);
+    assert.deepStrictEqual(plain(allowGtm.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(allowGtm.condition?.initiatorDomains), ['cwtv.com']);
+
+    for (const urlFilter of ['||dragonlace.net^', '||alchemyjewels.com^', '||succeedscene.com^', '||get.truex.com^']) {
+      const rule = parsedList.networkRules.find(r => r.condition?.urlFilter === urlFilter);
+      assert.ok(rule, `must block ${urlFilter}`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['cwtv.com']);
+    }
+
+    for (const safeHost of ['players.brightcove.net', 'manifest.prod.boltdns.net', 'stream.cwtv.com']) {
+      assert.ok(
+        !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes(safeHost)),
+        `must not block ${safeHost}`
+      );
+    }
+
+    for (const host of ['www.cwtv.com', 'cwtv.com', 'notcwtv.com', 'cwtv.com.example']) {
+      const shouldProtect = host === 'www.cwtv.com' || host === 'cwtv.com';
+      const doc = {
+        documentElement: { nodeType: 1 },
+        readyState: 'loading',
+        currentScript: null,
+        createElement(tag) { return { tagName: tag.toUpperCase() }; },
+        createTreeWalker() { return { nextNode: () => null }; },
+        addEventListener() {}
+      };
+      const { sandbox } = page(host, {
+        document: doc,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} }
+      });
+
+      if (shouldProtect) {
+        assert.strictEqual(vm.runInContext('typeof window.admiral', sandbox), 'function', `${host} admiral type`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), true, `${host} admrlLoaded`);
+        let cbCalled = false;
+        sandbox.__cb = () => { cbCalled = true; };
+        vm.runInContext('window.admiral = function() { __cb(); }; window.admiral("after", "measure.detected", __cb);', sandbox);
+        assert.strictEqual(cbCalled, false, `${host} admiral noop should ignore reassignment and callbacks`);
+      } else {
+        assert.strictEqual(vm.runInContext('window.admiral', sandbox), undefined, `${host} admiral untouched`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), undefined, `${host} admrlLoaded untouched`);
+      }
+
+      const runInline = (textContent) => {
+        sandbox.document.currentScript = { src: '', textContent };
+        try {
+          vm.runInContext('document.createElement("script")', sandbox);
+          return false;
+        } catch (err) {
+          return true;
+        } finally {
+          sandbox.document.currentScript = null;
+        }
+      };
+
+      const v1Aborted = runInline('t.src="https://honeybutterbliss.com/v2"; n.setTargeting("admiral-engaged","true");');
+      const v4Aborted = runInline('h="https://dragonlace.net/dist/nay"; /* succeedscene.com Disable Your Adblocker __apEarlyInstalled purpose:failsafe */');
+      const personaAborted = runInline('function initMyCWButton() {} window.admiral("after", "measure.detected", function(user) { if (user.adblocking) videojs("cw-player").dispose(); });');
+
+      assert.strictEqual(v1Aborted, shouldProtect, `${host} Admiral v1 inline script`);
+      assert.strictEqual(v4Aborted, shouldProtect, `${host} Admiral v4 inline script`);
+      assert.strictEqual(personaAborted, false, `${host} CWPersona/MyCW inline script must not be aborted`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
