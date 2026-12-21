@@ -1048,6 +1048,86 @@ async function cbsFixture(browser, hostname) {
   }
 }
 
+async function cnnFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      (async () => {
+        const vodRaw = JSON.stringify({
+          manifest: { type: 'ssai', streamMode: 'vod', url: 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37/dash.mpd?rtype=s' },
+          ssaiInfo: { vendorAttributes: { breaks: [{ ads: [{ adId: '86839644' }] }] } },
+          fallback: {
+            manifest: { type: 'single-video', streamMode: 'vod', url: 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37/1_d926aa_fallback.mpd' },
+            ssaiInfo: { vendorAttributes: { breaks: [] } },
+            videos: [{ duration: 268.835 }],
+            cdn: { provider: 'media_free_global_amer' },
+            capabilities: []
+          }
+        });
+        const liveRaw = JSON.stringify({
+          manifest: { type: 'ssai', streamMode: 'live', url: 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/main.mpd?rtype=s' },
+          ssaiInfo: { vendorAttributes: { breaks: [{ ads: [{ adId: '11581704' }] }] } },
+          fallback: {
+            manifest: { type: 'single-video', streamMode: 'live', url: 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/fallback.mpd?rtype=admo' },
+            ssaiInfo: { vendorAttributes: { breaks: [] } },
+            drm: { schemes: { widevine: { licenseUrl: 'https://busy.any-any.prd.api.discomax.com/drm-proxy/any/drm-proxy/drm/license/widevine?x-wbd-tenant=cnn' } } },
+            videos: [{ duration: -1 }],
+            cdn: { provider: 'cloudfront_cnn_na' },
+            capabilities: []
+          }
+        });
+        const naturalRaw = JSON.stringify({
+          manifest: { type: 'single-video', streamMode: 'vod', url: 'https://gcp.cnn.us.prd.media.max.com/787fd6ba/dash.mpd?rtype=r' },
+          ssaiInfo: { vendorAttributes: { breaks: [] } },
+          fallback: {
+            manifest: { type: 'single-video', streamMode: 'vod', url: 'https://gcp.cnn.us.prd.media.max.com/787fd6ba/0_de9f0a_fallback.mpd' },
+            ssaiInfo: { vendorAttributes: { breaks: [] } }
+          }
+        });
+
+        const vodParsed = JSON.parse(vodRaw);
+        const vodResp = await new Response(vodRaw, { headers: { 'content-type': 'application/json' } }).json();
+        const liveResp = await new Response(liveRaw, { headers: { 'content-type': 'application/json' } }).json();
+        const naturalResp = await new Response(naturalRaw, { headers: { 'content-type': 'application/json' } }).json();
+
+        window.__cnnResult = {
+          vodParsedType: vodParsed.manifest.type,
+          vodParsedUrl: vodParsed.manifest.url,
+          vodParsedBreaks: vodParsed.ssaiInfo.vendorAttributes.breaks.length,
+          vodRespType: vodResp.manifest.type,
+          vodRespUrl: vodResp.manifest.url,
+          vodRespBreaks: vodResp.ssaiInfo.vendorAttributes.breaks.length,
+          vodFallbackKept: Boolean(vodResp.fallback && vodResp.fallback.ssaiInfo),
+          liveRespType: liveResp.manifest.type,
+          liveRespUrl: liveResp.manifest.url,
+          liveRespBreaks: liveResp.ssaiInfo.vendorAttributes.breaks.length,
+          liveFallbackKept: Boolean(liveResp.fallback && liveResp.fallback.ssaiInfo),
+          liveDrmPreserved: Boolean(liveResp.drm && liveResp.drm.schemes && liveResp.drm.schemes.widevine && liveResp.drm.schemes.widevine.licenseUrl.includes('/drm-proxy/')),
+          naturalUrl: naturalResp.manifest.url
+        };
+      })();
+    </script>
+  </head><body></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-cnn-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__cnnResult'), 'cnn fixture result');
+    return await evaluate(cdp, page.sessionId, 'window.__cnnResult');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 test('bundled site rules in Chrome', async (t) => {
   const browser = await startExtensionBrowser();
   let original;
@@ -1738,6 +1818,83 @@ test('bundled site rules in Chrome', async (t) => {
         !outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
         `expected allow for ${url} from ${initiator}`
       );
+    }
+  });
+
+  await t.test('CNN rules promote WBD Bolt single-video fallback and block DiscoMax GMSS without blocking Widevine DRM or media', async () => {
+    for (const host of ['www.cnn.com', 'cnn.com']) {
+      const result = await cnnFixture(browser, host);
+      assert.deepEqual(result, {
+        vodParsedType: 'single-video',
+        vodParsedUrl: 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37/1_d926aa_fallback.mpd',
+        vodParsedBreaks: 0,
+        vodRespType: 'single-video',
+        vodRespUrl: 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37/1_d926aa_fallback.mpd',
+        vodRespBreaks: 0,
+        vodFallbackKept: true,
+        liveRespType: 'single-video',
+        liveRespUrl: 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/fallback.mpd?rtype=admo',
+        liveRespBreaks: 0,
+        liveFallbackKept: true,
+        liveDrmPreserved: true,
+        naturalUrl: 'https://gcp.cnn.us.prd.media.max.com/787fd6ba/dash.mpd?rtype=r'
+      }, host);
+    }
+
+    const control = await cnnFixture(browser, 'cnn.com.example');
+    assert.deepEqual(control, {
+      vodParsedType: 'ssai',
+      vodParsedUrl: 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37/dash.mpd?rtype=s',
+      vodParsedBreaks: 1,
+      vodRespType: 'ssai',
+      vodRespUrl: 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37/dash.mpd?rtype=s',
+      vodRespBreaks: 1,
+      vodFallbackKept: true,
+      liveRespType: 'ssai',
+      liveRespUrl: 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/main.mpd?rtype=s',
+      liveRespBreaks: 1,
+      liveFallbackKept: true,
+      liveDrmPreserved: false,
+      naturalUrl: 'https://gcp.cnn.us.prd.media.max.com/787fd6ba/dash.mpd?rtype=r'
+    }, 'cnn.com.example');
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    const dynamicBlockedRequests = [
+      ['https://gmss.use1.prd.api.discomax.com/tracker/v1/api/trackers/e/token/abc', 'xmlhttprequest'],
+      ['https://gmss.use2.prd.api.discomax.com/global-manifest-stitcher-service/ms-router/s/v1.0.0/data/dash/abc/preroll/data.json', 'xmlhttprequest']
+    ];
+    for (const [url, type] of dynamicBlockedRequests) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.cnn.com', tabId: -1
+      })`);
+      assert.ok(
+        outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for ${url} from https://www.cnn.com`
+      );
+      const otherOriginOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://example.com', tabId: -1
+      })`);
+      assert.ok(
+        !otherOriginOutcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected no dynamic block for ${url} from https://example.com`
+      );
+    }
+
+    for (const [url, type] of [
+      ['https://busy.any-any.prd.api.discomax.com/drm-proxy/any/drm-proxy/drm/license/widevine?x-wbd-tenant=cnn', 'xmlhttprequest'],
+      ['https://default.any-any.prd.api.bolt.cnn.com/any/playback/v1/playbackInfo', 'xmlhttprequest'],
+      ['https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37-8051-5c14-b34e-6c40eb91a0a3/1_d926aa_fallback.mpd', 'xmlhttprequest'],
+      ['https://cf.live.cnn.us.prd.media.max.com/live/use1/644/fallback.mpd?rtype=admo', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.cnn.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://www.cnn.com`);
     }
   });
 

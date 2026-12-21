@@ -2835,6 +2835,72 @@ export function videojsNoAds() {
 }
 
 /**
+ * Promotes Warner Bros Discovery (WBD) Bolt playbackInfo.fallback (clean
+ * single-video DASH manifest and empty ssaiInfo breaks) over SSAI-stitched
+ * manifests on both VOD and Live TV while preserving result.fallback (Bolt's
+ * H(e, t) reads e.fallback.ssaiInfo without optional chaining) and DRM/CDN
+ * metadata.
+ */
+export function wbdBoltSsai() {
+  const promoteFallback = (result) => {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+    const manifest = result.manifest;
+    const fb = result.fallback;
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return result;
+    if (!fb || typeof fb !== 'object' || Array.isArray(fb)) return result;
+    const fbManifest = fb.manifest;
+    if (!fbManifest || typeof fbManifest !== 'object' || Array.isArray(fbManifest)) return result;
+    if (manifest.type !== 'ssai' || fbManifest.type !== 'single-video') return result;
+    if (typeof fbManifest.url !== 'string' || !/^https?:\/\//i.test(fbManifest.url)) return result;
+
+    try {
+      result.manifest = fbManifest;
+      if (fb.ssaiInfo && typeof fb.ssaiInfo === 'object' && !Array.isArray(fb.ssaiInfo)) {
+        result.ssaiInfo = fb.ssaiInfo;
+      }
+      if (Array.isArray(fb.videos)) result.videos = fb.videos;
+      if (fb.cdn && typeof fb.cdn === 'object' && !Array.isArray(fb.cdn)) result.cdn = fb.cdn;
+      if (fb.drm && typeof fb.drm === 'object' && !Array.isArray(fb.drm)) result.drm = fb.drm;
+      if (Array.isArray(fb.capabilities)) result.capabilities = fb.capabilities;
+      if (Object.prototype.hasOwnProperty.call(fb, 'playlistId')) result.playlistId = fb.playlistId;
+    } catch (_) {}
+
+    return result;
+  };
+
+  const origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    return promoteFallback(origParse.call(this, text, reviver));
+  };
+  try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
+  JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      return result && typeof result.then === 'function'
+        ? result.then(promoteFallback)
+        : promoteFallback(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
+}
+
+/**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
  * wasn't already at the desired value. Used to push consent walls into
  * their dismissed state on first visit.
@@ -3247,6 +3313,7 @@ export const SCRIPTLET_MAP = new Map([
   ['google-ima',              googleIma],
   ['gumgum-hls-unwrap',       gumgumHlsUnwrap],
   ['videojs-no-ads',          videojsNoAds],
+  ['wbd-bolt-ssai',           wbdBoltSsai],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

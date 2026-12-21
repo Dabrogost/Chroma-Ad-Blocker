@@ -186,3 +186,12 @@ cbs.com##+js(set-constant, admiral, noopFunc)
 cbs.com##+js(set-constant, admrlLoaded, true)
 ||cbs.com/xhr/admiral/$script,domain=cbs.com
 ||ads.play.cbsi.video^$domain=cbs.com
+
+! CNN (WBD Bolt): promote playbackInfo.fallback (single-video ad-free DASH
+! manifest and empty ssaiInfo breaks) over SSAI-stitched manifests on both
+! VOD and Live TV while preserving fallback and DRM/CDN metadata, and block
+! DiscoMax GMSS ad beacon/preroll endpoints without blocking Widevine DRM
+! (busy.any-any.prd.api.discomax.com/drm-proxy/).
+cnn.com##+js(wbd-bolt-ssai)
+||prd.api.discomax.com/tracker/$xhr,domain=cnn.com
+||prd.api.discomax.com/global-manifest-stitcher-service/$xhr,domain=cnn.com

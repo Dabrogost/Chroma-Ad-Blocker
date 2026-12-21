@@ -1363,6 +1363,134 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('CNN rules promote WBD Bolt single-video fallback on VOD and Live playbackInfo and scope DiscoMax GMSS blocks', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    for (const urlFilter of ['||prd.api.discomax.com/tracker/', '||prd.api.discomax.com/global-manifest-stitcher-service/']) {
+      const rule = parsedList.networkRules.find(r => r.condition?.urlFilter === urlFilter);
+      assert.ok(rule, `must block ${urlFilter}`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.resourceTypes), ['xmlhttprequest']);
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['cnn.com']);
+    }
+
+    for (const safePattern of ['drm-proxy', 'playbackInfo', 'prd.media.cnn.com', 'prd.media.max.com']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('cnn.com'))
+        ),
+        `must not block ${safePattern} on cnn.com`
+      );
+    }
+
+    const vodSsaiUrl = 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37-8051-5c14-b34e-6c40eb91a0a3/dash.mpd?rtype=s';
+    const vodFallbackUrl = 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37-8051-5c14-b34e-6c40eb91a0a3/1_d926aa_fallback.mpd';
+    const liveSsaiUrl = 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/main.mpd?rtype=s';
+    const liveFallbackUrl = 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/fallback.mpd?rtype=admo';
+    const liveDrmUrl = 'https://busy.any-any.prd.api.discomax.com/drm-proxy/any/drm-proxy/drm/license/widevine?x-wbd-tenant=cnn';
+    const naturalUrl = 'https://gcp.cnn.us.prd.media.max.com/787fd6ba-27c0-4734-ad8b-c057af06e066/dash.mpd?rtype=r';
+    const naturalFallbackUrl = 'https://gcp.cnn.us.prd.media.max.com/787fd6ba-27c0-4734-ad8b-c057af06e066/0_de9f0a_fallback.mpd';
+
+    const makeVodSsai = () => JSON.stringify({
+      cdn: { provider: 'media_free_global_amer' },
+      videos: [{ duration: 268.835, type: 'main' }],
+      ssaiInfo: {
+        forecastTimeline: [{ event: { action: 'start', schema: 'adBreak' } }],
+        vendorAttributes: { breaks: [{ ads: [{ adId: '86839644' }] }] }
+      },
+      manifest: { type: 'ssai', streamMode: 'vod', url: vodSsaiUrl },
+      fallback: {
+        manifest: { type: 'single-video', streamMode: 'vod', url: vodFallbackUrl },
+        ssaiInfo: {
+          forecastTimeline: [{ event: { action: 'start', schema: 'playback' } }],
+          vendorAttributes: { breaks: [] }
+        },
+        videos: [{ duration: 268.835, type: 'main' }],
+        cdn: { provider: 'media_free_global_amer' },
+        capabilities: [{ name: 'pause-ads', enabled: false }]
+      }
+    });
+
+    const makeLiveSsai = () => JSON.stringify({
+      cdn: { provider: 'cloudfront_cnn_na' },
+      drm: { schemes: { widevine: { licenseUrl: liveDrmUrl } } },
+      ssaiInfo: {
+        forecastTimeline: [{ event: { action: 'start', schema: 'adBreak' } }],
+        vendorAttributes: { breaks: [{ ads: [{ adId: '11581704' }] }] }
+      },
+      manifest: { type: 'ssai', streamMode: 'live', url: liveSsaiUrl },
+      fallback: {
+        manifest: { type: 'single-video', streamMode: 'live', url: liveFallbackUrl },
+        ssaiInfo: {
+          forecastTimeline: [{ event: { action: 'start', schema: 'playback' } }],
+          vendorAttributes: { breaks: [] }
+        },
+        drm: { schemes: { widevine: { licenseUrl: liveDrmUrl } } },
+        videos: [{ duration: -1, type: 'main' }],
+        cdn: { provider: 'cloudfront_cnn_na' },
+        capabilities: [{ name: 'pause-ads', enabled: false }]
+      }
+    });
+
+    const makeNaturalClean = () => JSON.stringify({
+      ssaiInfo: { vendorAttributes: { breaks: [] } },
+      manifest: { type: 'single-video', streamMode: 'vod', url: naturalUrl },
+      fallback: {
+        manifest: { type: 'single-video', streamMode: 'vod', url: naturalFallbackUrl },
+        ssaiInfo: { vendorAttributes: { breaks: [] } }
+      }
+    });
+
+    for (const host of ['www.cnn.com', 'cnn.com', 'notcnn.com', 'cnn.com.example']) {
+      const shouldProtect = host === 'www.cnn.com' || host === 'cnn.com';
+      class MockResponse {
+        constructor(body) { this._body = body; }
+        async json() { return JSON.parse(this._body); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      sandbox.__vodRaw = makeVodSsai();
+      sandbox.__liveRaw = makeLiveSsai();
+      sandbox.__naturalRaw = makeNaturalClean();
+
+      const vodParsed = plain(vm.runInContext('JSON.parse(__vodRaw)', sandbox));
+      const vodResp = plain(await vm.runInContext('new Response(__vodRaw).json()', sandbox));
+      const liveParsed = plain(vm.runInContext('JSON.parse(__liveRaw)', sandbox));
+      const liveResp = plain(await vm.runInContext('new Response(__liveRaw).json()', sandbox));
+      const naturalResp = plain(await vm.runInContext('new Response(__naturalRaw).json()', sandbox));
+
+      if (shouldProtect) {
+        for (const r of [vodParsed, vodResp]) {
+          assert.strictEqual(r.manifest.type, 'single-video', `${host} VOD manifest.type`);
+          assert.strictEqual(r.manifest.url, vodFallbackUrl, `${host} VOD manifest.url`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 0, `${host} VOD breaks cleared`);
+          assert.ok(r.fallback && r.fallback.ssaiInfo, `${host} VOD fallback.ssaiInfo preserved for Bolt H(e,t)`);
+        }
+        for (const r of [liveParsed, liveResp]) {
+          assert.strictEqual(r.manifest.type, 'single-video', `${host} Live manifest.type`);
+          assert.strictEqual(r.manifest.url, liveFallbackUrl, `${host} Live manifest.url`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 0, `${host} Live breaks cleared`);
+          assert.strictEqual(r.drm.schemes.widevine.licenseUrl, liveDrmUrl, `${host} Live Widevine DRM preserved`);
+          assert.ok(r.fallback && r.fallback.ssaiInfo, `${host} Live fallback.ssaiInfo preserved for Bolt H(e,t)`);
+        }
+        assert.strictEqual(naturalResp.manifest.url, naturalUrl, `${host} natural single-video URL unchanged`);
+      } else {
+        for (const r of [vodParsed, vodResp]) {
+          assert.strictEqual(r.manifest.type, 'ssai', `${host} VOD manifest.type untouched`);
+          assert.strictEqual(r.manifest.url, vodSsaiUrl, `${host} VOD manifest.url untouched`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 1, `${host} VOD breaks untouched`);
+        }
+        for (const r of [liveParsed, liveResp]) {
+          assert.strictEqual(r.manifest.type, 'ssai', `${host} Live manifest.type untouched`);
+          assert.strictEqual(r.manifest.url, liveSsaiUrl, `${host} Live manifest.url untouched`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 1, `${host} Live breaks untouched`);
+        }
+      }
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
