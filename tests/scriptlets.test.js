@@ -216,6 +216,1426 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Plex rules prune VOD Ad arrays from fetch responses and JSON.parse without altering media streams', async () => {
+    const adPayload = {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [
+          {
+            ratingKey: '5d9f351368e4c8001fb5e61d',
+            Ad: [{ internal: true, type: 'vmap', url: 'https://vod.provider.plex.tv/vmap?x=1' }],
+            Media: [{ id: 1, Part: [{ key: '/library/parts/1.m3u8', Stream: [{ id: 'eng', streamType: 3 }] }] }],
+            Marker: [{ type: 'credits', startTimeOffset: 1000 }]
+          },
+          {
+            ratingKey: 'personal-item',
+            Media: [{ id: 2, Part: [{ key: '/library/parts/2.m3u8' }] }]
+          }
+        ]
+      }
+    };
+    const expectedPruned = {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [
+          {
+            ratingKey: '5d9f351368e4c8001fb5e61d',
+            Media: [{ id: 1, Part: [{ key: '/library/parts/1.m3u8', Stream: [{ id: 'eng', streamType: 3 }] }] }],
+            Marker: [{ type: 'credits', startTimeOffset: 1000 }]
+          },
+          {
+            ratingKey: 'personal-item',
+            Media: [{ id: 2, Part: [{ key: '/library/parts/2.m3u8' }] }]
+          }
+        ]
+      }
+    };
+    for (const host of ['watch.plex.tv', 'app.plex.tv', 'notplex.tv', 'plex.tv.example']) {
+      const shouldPrune = host === 'watch.plex.tv' || host === 'app.plex.tv';
+      class MockResponse {
+        constructor(raw) { this._raw = raw; }
+        json() { return Promise.resolve(JSON.parse(this._raw)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+      sandbox.input = JSON.stringify(adPayload);
+      const parsed = vm.runInContext('JSON.parse(input)', sandbox);
+      const fetched = await vm.runInContext('new Response(input).json()', sandbox);
+      assert.deepStrictEqual(plain(parsed), shouldPrune ? expectedPruned : adPayload, host);
+      assert.deepStrictEqual(plain(fetched), shouldPrune ? expectedPruned : adPayload, host);
+    }
+  });
+
+  await t.test('Pluto TV rules prune VOD DASH ad periods and session adBreaks without touching Live TV or lookalikes', async () => {
+    const vodMpd = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<MPD type="static" mediaPresentationDuration="PT255.000S">',
+      '<Period id="movie-1" duration="PT120.000S" start="PT0S"><BaseURL>https://siloh-ns1.plutotv.net/528_pluto/clip/movie/dash/</BaseURL></Period>',
+      '<Period id="ad-1" duration="PT30.000S" start="PT120.000S"><BaseURL>https://siloh-ns1.plutotv.net/mp4/v1/id3(p=clik,id=ad1)/</BaseURL></Period>',
+      '<Period id="ad-2" duration="PT15.000S" start="PT150.000S"><BaseURL>https://siloh-ns1.plutotv.net/v1/jit/p(7_ad%2Fcreative%2Fad2%2F)/</BaseURL></Period>',
+      '<Period id="movie-2" duration="PT80.000S" start="PT165.000S"><BaseURL>https://siloh-ns1.plutotv.net/528_pluto/clip/movie/dash/</BaseURL></Period>',
+      '<Period id="bumper" duration="PT10.000S" start="PT245.000S"><BaseURL>https://siloh-ns1.plutotv.net/v1/jit/p(ptv_ad_bumper_15)/</BaseURL></Period>',
+      '</MPD>'
+    ].join('');
+    const liveMpd = [
+      '<MPD type="dynamic" minimumUpdatePeriod="PT300.000S">',
+      '<Period id="live-ad" duration="PT30.000S" start="PT100.000S"><BaseURL>https://siloh-ns1.plutotv.net/mp4/v1/id3(p=clik,id=live1)/</BaseURL></Period>',
+      '<Period id="live-1" duration="PT300.000S" start="PT130.000S"><BaseURL>https://siloh-ns1.plutotv.net/573_pluto/clip/live/dash/</BaseURL></Period>',
+      '</MPD>'
+    ].join('');
+    const vodSession = {
+      streamStartTime: '2026-12-20T02:27:32.000Z',
+      streamInfo: { streamType: 'episode', streamID: 'ep1' },
+      adBreaks: [{ startTime: '2026-12-20T02:29:32.000Z', adBreakDuration: 45000 }],
+      clips: [
+        { type: 'clip', clipID: 'movie1', name: 'Bad Santa', startTime: '2026-12-20T02:27:32.000Z', endTime: '2026-12-20T02:29:32.000Z', thumbnails: [{ width: 320 }] },
+        { type: 'creative', clipID: 'ad1', name: 'Bad Santa', startTime: '2026-12-20T02:29:32.000Z', endTime: '2026-12-20T02:30:17.000Z' },
+        { type: 'clip', clipID: 'movie1', name: 'Bad Santa', startTime: '2026-12-20T02:30:17.000Z', endTime: '2026-12-20T02:31:37.000Z' },
+        { type: 'clip', clipID: 'promo1', name: 'Dancing Astronaut 15s v1 - Promo', startTime: '2026-12-20T02:31:37.000Z', endTime: '2026-12-20T02:31:47.000Z' }
+      ]
+    };
+    const liveSession = {
+      streamStartTime: '2026-12-20T02:27:23.000Z',
+      streamInfo: { streamType: 'channel', streamID: 'ch1' },
+      adBreaks: [{ startTime: '2026-12-20T02:33:53.000Z', adBreakDuration: 180000 }],
+      clips: [{ type: 'clip', clipID: 'live1', name: 'Catch Me If You Can', startTime: '2026-12-20T02:21:44.000Z', endTime: '2026-12-20T02:33:53.000Z' }]
+    };
+
+    for (const host of ['pluto.tv', 'www.pluto.tv', 'notpluto.tv', 'pluto.tv.example']) {
+      const shouldPatch = host === 'pluto.tv' || host === 'www.pluto.tv';
+      class MockResponse {
+        constructor(body, init = {}) {
+          this._body = String(body);
+          this.status = init.status || 200;
+          this.statusText = init.statusText || 'OK';
+          this.ok = this.status >= 200 && this.status < 300;
+          this.headers = init.headers;
+          this.url = init.url || '';
+        }
+        clone() { return new MockResponse(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+        text() { return Promise.resolve(this._body); }
+        json() { return Promise.resolve(JSON.parse(this._body)); }
+      }
+      const { sandbox } = page(host, {
+        Response: MockResponse,
+        Headers,
+        fetch: async (url) => {
+          const u = String(url);
+          const body = u.includes('episode/ep1/main.mpd') ? vodMpd
+            : u.includes('channel/ch1/stream.mpd') ? liveMpd
+            : u.includes('session-vod') ? JSON.stringify(vodSession)
+            : JSON.stringify(liveSession);
+          return new MockResponse(body, { status: 200, url: u, headers: { 'content-type': 'application/dash+xml', 'content-length': String(body.length) } });
+        }
+      });
+
+      const gotVodMpd = await vm.runInContext('window.fetch("https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/episode/ep1/main.mpd?x=1").then(async r => ({ text: await r.text(), url: r.url }))', sandbox);
+      const gotLiveMpd = await vm.runInContext('window.fetch("https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/channel/ch1/stream.mpd?x=1").then(r => r.text())', sandbox);
+      const gotVodSession = plain(await vm.runInContext('window.fetch("https://ipv4.pluto.tv/session-vod").then(r => r.json())', sandbox));
+      const gotLiveSession = plain(await vm.runInContext('window.fetch("https://ipv4.pluto.tv/session-live").then(r => r.json())', sandbox));
+
+      if (shouldPatch) {
+        assert.ok(gotVodMpd.text.includes('mediaPresentationDuration="PT200.000S"'), host);
+        assert.ok(gotVodMpd.text.includes('id="movie-1" duration="PT120.000S" start="PT0S"'), host);
+        assert.ok(gotVodMpd.text.includes('id="movie-2" duration="PT80.000S" start="PT120.000S"'), host);
+        assert.ok(!gotVodMpd.text.includes('id="ad-1"') && !gotVodMpd.text.includes('id="ad-2"') && !gotVodMpd.text.includes('id="bumper"'), host);
+        assert.strictEqual(gotVodMpd.url, 'https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/episode/ep1/main.mpd?x=1');
+        assert.deepStrictEqual(gotVodSession.adBreaks, [], host);
+        assert.strictEqual(gotVodSession.clips.length, 2, host);
+        assert.strictEqual(gotVodSession.clips[0].startTime, '2026-12-20T02:27:32.000Z');
+        assert.strictEqual(gotVodSession.clips[0].endTime, '2026-12-20T02:29:32.000Z');
+        assert.strictEqual(gotVodSession.clips[1].startTime, '2026-12-20T02:29:32.000Z');
+        assert.strictEqual(gotVodSession.clips[1].endTime, '2026-12-20T02:30:52.000Z');
+      } else {
+        assert.strictEqual(gotVodMpd.text, vodMpd, host);
+        assert.deepStrictEqual(gotVodSession, vodSession, host);
+      }
+      assert.strictEqual(gotLiveMpd, liveMpd, host);
+      assert.deepStrictEqual(gotLiveSession, liveSession, host);
+    }
+  });
+
+  await t.test('Prime Video rules prune Remote ad breaks, pause ads, and legacy cuepoints while preserving Main/Card items and transitionTimecodes', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+    const primePayload = {
+      transitionTimecodes: { result: { skipIntro: { startMs: 10000, endMs: 40000 } } },
+      vodPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            urlSets: { default: { urls: { manifest: { url: 'https://cdn.example/main.mpd' } } } },
+            cuepoints: { encodedManifest: 'abc', pauseBehavior: '{}' }
+          }
+        }
+      },
+      vodPlaylistedPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            fullTitleDurationMs: 3756006,
+            pauseBehavior: 'https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?format=PAUSE_ADS_STATIC',
+            pauseAdsResolution: {
+              pauseAdsResolutionUrl: 'https://public-alb.us-east-2.prod.regolith.prime-video.amazon.dev/getAds?format=PAUSE_ADS_STATIC'
+            },
+            intraTitlePlaylist: [
+              { type: 'Remote', urlsInPriorityOrder: ['/cdp/getVideoAds?adMarkerId=0'], shouldShowOnScrubBar: true },
+              { type: 'Card', startMs: 0, endMs: 6006, contentMetadata: { contentSubType: 'Logo' } },
+              { type: 'Main', startMs: 0, endMs: 1458874, urls: [{ url: 'https://cdn.example/part1.mpd' }] },
+              { type: 'Remote', urlsInPriorityOrder: ['/cdp/getVideoAds?adMarkerId=1458874'], shouldShowOnScrubBar: true },
+              { type: 'Main', startMs: 1458874, endMs: 3750000, urls: [{ url: 'https://cdn.example/part2.mpd' }] }
+            ]
+          }
+        }
+      }
+    };
+    const expectedPruned = {
+      transitionTimecodes: { result: { skipIntro: { startMs: 10000, endMs: 40000 } } },
+      vodPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            urlSets: { default: { urls: { manifest: { url: 'https://cdn.example/main.mpd' } } } }
+          }
+        }
+      },
+      vodPlaylistedPlaybackUrls: {
+        result: {
+          playbackUrls: {
+            fullTitleDurationMs: 3756006,
+            intraTitlePlaylist: [
+              { type: 'Card', startMs: 0, endMs: 6006, contentMetadata: { contentSubType: 'Logo' } },
+              { type: 'Main', startMs: 0, endMs: 1458874, urls: [{ url: 'https://cdn.example/part1.mpd' }] },
+              { type: 'Main', startMs: 1458874, endMs: 3750000, urls: [{ url: 'https://cdn.example/part2.mpd' }] }
+            ]
+          }
+        }
+      }
+    };
+
+    for (const host of ['www.primevideo.com', 'www.amazon.com', 'www.amazon.co.uk', 'notprimevideo.com', 'primevideo.com.example']) {
+      const shouldPrune = host === 'www.primevideo.com' || host === 'www.amazon.com' || host === 'www.amazon.co.uk';
+      const { sandbox } = page(host);
+      sandbox.input = JSON.stringify(primePayload);
+      const parsed = plain(vm.runInContext('JSON.parse(input)', sandbox));
+      assert.deepStrictEqual(parsed, shouldPrune ? expectedPruned : primePayload, host);
+    }
+
+    const primeNetworkRules = parsedList.networkRules.filter(rule =>
+      rule.condition?.urlFilter?.includes('/cdp/getVideoAds') ||
+      rule.condition?.urlFilter?.includes('regolith.prime-video.amazon.dev/getAds')
+    );
+    assert.strictEqual(primeNetworkRules.length, 6);
+    for (const rule of primeNetworkRules) {
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.resourceTypes), ['xmlhttprequest']);
+      assert.ok(Array.isArray(rule.condition?.initiatorDomains) && rule.condition.initiatorDomains.length > 0);
+    }
+  });
+
+  await t.test('Fandango at Home rules prune AVOD mid-roll spots while preserving pre-roll advertStreamingSessions and contentSearch definitions', () => {
+    const stripSecure = text => text.startsWith('/*-secure-') ? text.slice(10, -2) : text;
+    const advertResponse = {
+      _type: 'advertContentResponse',
+      advertContent: [{
+        _type: 'advertContent',
+        advertContentDefinitionId: ['78940'],
+        advertContentId: ['3'],
+        advertStreamingSessions: [{
+          _type: 'advertStreamingSessionList',
+          advertStreamingSession: [{
+            advertId: ['1235102'],
+            advertType: ['preRoll']
+          }]
+        }],
+        contentId: ['2302740'],
+        maxVideoQuality: ['hdx'],
+        midRollSpotSecond: ['681', '1553', '2409'],
+        state: ['created']
+      }],
+      status: ['success']
+    };
+    const expectedAdvertResponse = {
+      _type: 'advertContentResponse',
+      advertContent: [{
+        _type: 'advertContent',
+        advertContentDefinitionId: ['78940'],
+        advertContentId: ['3'],
+        advertStreamingSessions: [{
+          _type: 'advertStreamingSessionList',
+          advertStreamingSession: [{
+            advertId: ['1235102'],
+            advertType: ['preRoll']
+          }]
+        }],
+        contentId: ['2302740'],
+        maxVideoQuality: ['hdx'],
+        state: ['created']
+      }],
+      status: ['success']
+    };
+    const midRollResponse = {
+      _type: 'advertContent',
+      advertContentId: ['3'],
+      contentId: ['2302740'],
+      advertStreamingSessions: [{
+        _type: 'advertStreamingSessionList',
+        advertStreamingSession: [{ advertId: ['999999'], advertType: ['midRoll'] }]
+      }],
+      midRollSpotSecond: ['681', '1553']
+    };
+    const expectedMidRollResponse = {
+      _type: 'advertContent',
+      advertContentId: ['3'],
+      contentId: ['2302740'],
+      advertStreamingSessions: [{
+        _type: 'advertStreamingSessionList',
+        advertStreamingSession: [{ advertId: ['999999'], advertType: ['midRoll'] }]
+      }]
+    };
+    const contentSearchResponse = {
+      _type: 'contentList',
+      content: [{
+        _type: 'content',
+        contentId: ['2302740'],
+        advertContentDefinitions: [{
+          _type: 'advertContentDefinitionList',
+          advertContentDefinition: [{
+            _type: 'advertContentDefinition',
+            advertContentDefinitionId: ['78940'],
+            midRollSpotSecond: ['681', '1553', '2409'],
+            preRollEnabled: ['true']
+          }]
+        }]
+      }]
+    };
+
+    for (const host of ['athome.fandango.com', 'www.vudu.com', 'www.fandango.com', 'athome.fandango.com.example', 'notvudu.com']) {
+      const shouldPrune = host === 'athome.fandango.com' || host === 'www.vudu.com';
+      const { sandbox } = page(host);
+
+      sandbox.input = stripSecure(`/*-secure-${JSON.stringify(advertResponse)}*/`);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPrune ? expectedAdvertResponse : advertResponse,
+        `${host} advertContentResponse`
+      );
+
+      sandbox.input = stripSecure(`/*-secure-${JSON.stringify(midRollResponse)}*/`);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPrune ? expectedMidRollResponse : midRollResponse,
+        `${host} advertContentMidRollGet`
+      );
+
+      sandbox.input = stripSecure(`/*-secure-${JSON.stringify(contentSearchResponse)}*/`);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        contentSearchResponse,
+        `${host} contentSearch`
+      );
+    }
+  });
+
+  await t.test('Sling TV rule disables VOD SSAI and pause ads while leaving Live TV, DVR, and third-party manifests untouched', () => {
+    const vodAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/25321eaa/widevine/master.m3u8?brand=sling&supports_slot_template=sltp&plan_type=freestream',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8?brand=sling',
+      qvt: {
+        playback_info: {
+          content_type: 'svod',
+          dai_vod_enable: true,
+          dai_linear_enable: true,
+          ad_info: { ads_service_url: 'https://p-adapt.movetv.com/fw' }
+        }
+      }
+    };
+    const expectedVodAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/25321eaa/widevine/master.m3u8?brand=sling&plan_type=freestream&dai_vod_enable=false',
+      ad_manifest: null,
+      qvt: {
+        playback_info: {
+          content_type: 'svod',
+          dai_vod_enable: false,
+          dai_linear_enable: true
+        }
+      }
+    };
+    const liveAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/live/chan1/widevine/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'linear',
+          dai_linear_enable: true,
+          ad_info: { channel_name: 'cnn' }
+        }
+      }
+    };
+    const dvrAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/dvr/rec1/widevine/master.m3u8?supports_slot_template=sltp',
+      qvt: {
+        playback_info: {
+          content_type: 'recording',
+          dai_dvr_enable: true,
+          ad_info: { channel_name: 'dvr' }
+        }
+      }
+    };
+    const thirdPartyVodAuth = {
+      jwt: 'tok',
+      ssai_manifest: 'https://evil.example/manifest/vod/123/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://evil.example/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'svod',
+          dai_vod_enable: true,
+          ad_info: { ads_service_url: 'https://evil.example/fw' }
+        }
+      }
+    };
+
+    for (const host of ['watch.sling.com', 'sling.com', 'notsling.com', 'watch.sling.com.example']) {
+      const shouldPatch = host === 'watch.sling.com' || host === 'sling.com';
+      const { sandbox } = page(host, { URL });
+
+      sandbox.input = JSON.stringify(vodAuth);
+      const gotVod = plain(vm.runInContext('JSON.parse(input)', sandbox));
+      if (shouldPatch) {
+        const parsedUrl = new URL(gotVod.ssai_manifest);
+        assert.strictEqual(parsedUrl.searchParams.get('dai_vod_enable'), 'false', host);
+        assert.strictEqual(parsedUrl.searchParams.has('supports_slot_template'), false, host);
+        assert.strictEqual(parsedUrl.searchParams.get('brand'), 'sling', host);
+        assert.strictEqual(parsedUrl.searchParams.get('plan_type'), 'freestream', host);
+        assert.deepStrictEqual(gotVod, expectedVodAuth, host);
+      } else {
+        assert.deepStrictEqual(gotVod, vodAuth, host);
+      }
+
+      sandbox.input = JSON.stringify(liveAuth);
+      assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), liveAuth, `${host} live`);
+
+      sandbox.input = JSON.stringify(dvrAuth);
+      assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), dvrAuth, `${host} dvr`);
+
+      sandbox.input = JSON.stringify(thirdPartyVodAuth);
+      assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), thirdPartyVodAuth, `${host} third-party`);
+    }
+  });
+
+  await t.test('Cineverse / Matchpoint family rules prune CSAI ad fields and unwrap GumGum SSAI HLS segments', () => {
+    const playDetails = {
+      title: 'Jekyll',
+      type: 'vod',
+      url: '/api/cine-media/master?mdid=abc',
+      duration: 5400,
+      pause_time: 0,
+      bif_url: 'https://cdn.matchpoint.tv/bifs/SD.bif',
+      cuepoints: '0,680,1420',
+      pre_roll_url: 'https://s.indq.net/?position=preroll',
+      mid_roll_url: 'https://s.indq.net/?position=midroll',
+      bumper_url: [{ url: 'https://cdn.matchpoint.tv/bumper.m3u8' }],
+      details: { item_id: '1000000047253', title: 'Jekyll' }
+    };
+    const expectedPruned = {
+      title: 'Jekyll',
+      type: 'vod',
+      url: '/api/cine-media/master?mdid=abc',
+      duration: 5400,
+      pause_time: 0,
+      bif_url: 'https://cdn.matchpoint.tv/bifs/SD.bif',
+      details: { item_id: '1000000047253', title: 'Jekyll' }
+    };
+    const seg35 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000035.ts';
+    const seg36 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts';
+    const seg37 = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000037.ts';
+    const wrappedPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:4',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000033.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000034.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(seg35)}`,
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/1/segment/video/1?gg.content=${encodeURIComponent(seg36)}`,
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/9040499/0/35/0/2/segment/video/1?gg.content=${encodeURIComponent(seg37)}`,
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000038.ts'
+    ].join('\n');
+    const expectedPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:4',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000033.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000034.ts',
+      '#EXTINF:10.01,',
+      seg35,
+      '#EXTINF:10.01,',
+      seg36,
+      '#EXTINF:10.01,',
+      seg37,
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000038.ts'
+    ].join('\n');
+
+    class MockXHR {
+      constructor() { this.readyState = 0; this.responseType = ''; this._ls = []; }
+      open(method, url) { this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {
+        this.readyState = 4;
+        this.responseText = wrappedPlaylist;
+        this.response = wrappedPlaylist;
+        for (const fn of this._ls) fn();
+      }
+    }
+
+    const matchingHosts = [
+      'www.midnightpulp.com',
+      'midnightpulp.com',
+      'streaming.cineverse.com',
+      'www.cineverse.com',
+      'www.asiancrush.com',
+      'asiancrush.com',
+      'www.retrocrush.tv',
+      'retrocrush.tv',
+      'www.dovechannel.com',
+      'www.fandor.com',
+      'www.screambox.com'
+    ];
+    for (const host of [...matchingHosts, 'notcineverse.com', 'notretrocrush.tv', 'streaming.cineverse.com.example']) {
+      const shouldPatch = matchingHosts.includes(host);
+      const { sandbox } = page(host, { URL, XMLHttpRequest: MockXHR });
+      sandbox.input = JSON.stringify(playDetails);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPatch ? expectedPruned : playDetails,
+        host
+      );
+      const xhrOut = vm.runInContext(`(() => {
+        const x = new XMLHttpRequest();
+        x.open('GET', '/api/cine-media/playlist?f=https%3A%2F%2Fssai.gumgum.com%2Fgs%2Fstream%2Fmedia%2Fcineverse%2F9040499%2Fabc');
+        x.send();
+        return { text: x.responseText, resp: x.response };
+      })()`, sandbox);
+      assert.strictEqual(xhrOut.text, shouldPatch ? expectedPlaylist : wrappedPlaylist, `${host} xhr text`);
+      assert.strictEqual(xhrOut.resp, shouldPatch ? expectedPlaylist : wrappedPlaylist, `${host} xhr resp`);
+    }
+  });
+
+  await t.test('Filmzie rules stub Google IMA, allow /js/ads.js, block nuload/VMAP, and hide GPT slots', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const allowProbe = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||filmzie.com/js/ads.js');
+    assert.ok(allowProbe, 'must allow /js/ads.js probe');
+    assert.strictEqual(allowProbe.action?.type, 'allow');
+    assert.deepStrictEqual(plain(allowProbe.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(allowProbe.condition?.initiatorDomains), ['filmzie.com']);
+
+    const blockNuload = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||nuload.net^');
+    assert.ok(blockNuload, 'must block nuload.net');
+    assert.strictEqual(blockNuload.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockNuload.condition?.initiatorDomains), ['filmzie.com']);
+
+    const blockVmap = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||filmzie.com/api/v1/video/stream/*/ad/vmap');
+    assert.ok(blockVmap, 'must block Filmzie VMAP endpoint');
+    assert.strictEqual(blockVmap.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockVmap.condition?.resourceTypes), ['xmlhttprequest']);
+    assert.deepStrictEqual(plain(blockVmap.condition?.initiatorDomains), ['filmzie.com']);
+
+    const gptCosmetic = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '[id^="div-gpt-"]' && rule.domains?.includes('filmzie.com') && !rule.isException
+    );
+    assert.ok(gptCosmetic, 'must hide GPT slots on filmzie.com');
+
+    for (const host of ['filmzie.com', 'www.filmzie.com', 'notfilmzie.com', 'filmzie.com.example']) {
+      const shouldStub = host === 'filmzie.com' || host === 'www.filmzie.com';
+      const { sandbox } = page(host, { google: { cast: { ok: true } } });
+      assert.strictEqual(vm.runInContext('window.google.cast.ok', sandbox), true, host);
+      if (!shouldStub) {
+        assert.strictEqual(vm.runInContext('window.google.ima', sandbox), undefined, host);
+        continue;
+      }
+
+      const result = await vm.runInContext(`new Promise((resolve) => {
+        const ima = window.google.ima;
+        const container = new ima.AdDisplayContainer({}, {});
+        container.initialize();
+        const loader = new ima.AdsLoader(container);
+        const errors = [];
+        let cuePoints = null;
+        loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, (evt) => {
+          const mgr = evt.getAdsManager({}, new ima.AdsRenderingSettings());
+          cuePoints = mgr.getCuePoints();
+          mgr.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, (e) => {
+            errors.push(e.getError().getErrorCode());
+          });
+          mgr.init(640, 360);
+          mgr.start();
+          mgr.destroy();
+          mgr.start();
+          resolve({ cuePoints, errors });
+        });
+        loader.requestAds(new ima.AdsRequest(), {});
+      })`, sandbox);
+      assert.deepStrictEqual(plain(result), { cuePoints: [], errors: [1009, 1009] }, host);
+    }
+  });
+
+  await t.test('JustWatch rules prune SRA/player ad metadata, block sr-assets2, and hide MrrBanner/ad-unit slots', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const blockSrAssets = parsedList.networkRules.find(rule => rule.condition?.urlFilter === '||sr-assets2.justwatch.com^');
+    assert.ok(blockSrAssets, 'must block sr-assets2.justwatch.com');
+    assert.strictEqual(blockSrAssets.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockSrAssets.condition?.initiatorDomains), ['justwatch.com']);
+
+    const mrrCosmetic = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '.layout-container:has(> .mrr-banner-link)' && rule.domains?.includes('justwatch.com') && !rule.isException
+    );
+    assert.ok(mrrCosmetic, 'must hide MrrBanner containers on justwatch.com');
+
+    const adUnitCosmetic = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '.ad-unit' && rule.domains?.includes('justwatch.com') && !rule.isException
+    );
+    assert.ok(adUnitCosmetic, 'must hide .ad-unit wrappers on justwatch.com');
+
+    const sraPayload = {
+      data: {
+        sendSraBid: {
+          __typename: 'SendSraBidPayload',
+          ad: { bidId: 'b1', holdoutGroup: false, campaign: { name: 'CAMP' } }
+        }
+      }
+    };
+    const expectedSraPruned = {
+      data: { sendSraBid: { __typename: 'SendSraBidPayload' } }
+    };
+
+    const getAdPayload = {
+      data: {
+        getAd: {
+          bidID: 'b2',
+          ads: [{ bidId: 'b2', campaign: { name: 'CAMP' } }]
+        }
+      }
+    };
+    const expectedGetAdPruned = {
+      data: { getAd: { bidID: 'b2' } }
+    };
+
+    const playInfoPayload = {
+      data: {
+        getPlayInformation: {
+          playbackId: 'pb1',
+          vastTag: 'https://pubads.g.doubleclick.net/gampad/ads?iu=/123',
+          availableAdBreaks: [900],
+          adBreaks: [{ breakIndex: 1, start: 900.9, duration: 15, placement: 'jwtv_midroll' }],
+          streams: [{
+            manifestContent: '#EXTM3U\n#EXT-X-VERSION:3',
+            manifestUrlDash: 'https://apis.justwatch.com/jwtv/manifest/dash.mpd',
+            manifestUrlSignedVariants: 'https://apis.justwatch.com/jwtv/manifest/hls.m3u8',
+            secureStreamPaths: [{ Path: 'https://video.justwatch.com/p', SignedCookie: 'c=1' }],
+            drmConfigs: [{ drmType: 'widevine', laURL: 'https://apis.justwatch.com/drm/license' }]
+          }],
+          offer: { id: 'o1' }
+        }
+      }
+    };
+    const expectedPlayInfoPruned = {
+      data: {
+        getPlayInformation: {
+          playbackId: 'pb1',
+          streams: [{
+            manifestContent: '#EXTM3U\n#EXT-X-VERSION:3',
+            manifestUrlDash: 'https://apis.justwatch.com/jwtv/manifest/dash.mpd',
+            secureStreamPaths: [{ Path: 'https://video.justwatch.com/p', SignedCookie: 'c=1' }],
+            drmConfigs: [{ drmType: 'widevine', laURL: 'https://apis.justwatch.com/drm/license' }]
+          }],
+          offer: { id: 'o1' }
+        }
+      }
+    };
+
+    const organicPayload = {
+      data: { urlV2: { id: 'd1', node: { id: 'tm85393', offers: [{ id: 'o1' }] } } }
+    };
+
+    for (const host of ['justwatch.com', 'www.justwatch.com', 'notjustwatch.com', 'justwatch.com.example']) {
+      const shouldPrune = host === 'justwatch.com' || host === 'www.justwatch.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      for (const [label, before, after] of [
+        ['sendSraBid', sraPayload, expectedSraPruned],
+        ['getAd', getAdPayload, expectedGetAdPruned],
+        ['getPlayInformation', playInfoPayload, expectedPlayInfoPruned],
+        ['urlV2', organicPayload, organicPayload]
+      ]) {
+        sandbox.input = JSON.stringify(before);
+        assert.deepStrictEqual(
+          plain(vm.runInContext('JSON.parse(input)', sandbox)),
+          shouldPrune ? after : before,
+          `${host} JSON.parse ${label}`
+        );
+
+        sandbox.rawPayload = before;
+        const viaResponse = await vm.runInContext('new Response(rawPayload).json()', sandbox);
+        assert.deepStrictEqual(
+          plain(viaResponse),
+          shouldPrune ? after : before,
+          `${host} Response.json ${label}`
+        );
+      }
+    }
+  });
+
+  await t.test('Hulu VOD rules prune DASH SSAI ad periods over XHR and clear v6/playlist breaks and pause ads without touching Live TV or lookalikes', async () => {
+    const vodMpd = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:hulu="urn:com:hulu:schema:mpd:2015" type="static" mediaPresentationDuration="PT1593.842S">',
+      '<Period id="ad-bumper-0-0-0" duration="PT5.005S" start="PT0.000S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="bumper"></hulu:SegmentType></Period>',
+      '<Period id="ad-1-0-0" duration="PT30.030S" start="PT5.005S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+      '<Period id="content-0" duration="PT836.836S" start="PT35.035S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+      '<Period id="ad-2-0-0" duration="PT30.030S" start="PT871.871S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+      '<Period id="content-1" duration="PT691.941S" start="PT901.901S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+      '</MPD>'
+    ].join('');
+    const liveMpd = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:hulu="urn:com:hulu:schema:mpd:2015" type="dynamic">',
+      '<Period id="ad-1-0-0" duration="PT30.030S" start="PT0.000S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="ad"></hulu:SegmentType></Period>',
+      '<Period id="content-0" duration="PT836.836S" start="PT30.030S"><hulu:SegmentType schemeIdUri="urn:com:hulu:segment-type:2018" value="content"></hulu:SegmentType></Period>',
+      '</MPD>'
+    ].join('');
+
+    const playlistPayload = {
+      asset_playback_type: 'VOD',
+      use_manifest_breaks: false,
+      stream_url: 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc',
+      wv_server: 'https://hulu.playback.edge.bamgrid.com/widevine-hulu/v1/hulu/vod/obtain-license/500686788',
+      video_metadata: { length: 1528777 },
+      breaks: [
+        { pod: 0, type: 'AdBreakInfo', pos: 0, duration: 30030 },
+        { pod: 1, type: 'AdBreakInfo', pos: 836836, duration: 30030 }
+      ],
+      custom_breaks_data: [{ asset_id: '1', pod: 1, type: 'AD' }],
+      pause_ads: { minSecondsBetweenAds: 300, creatives: [{ id: 'p1' }] },
+      sauron_id: 'sid'
+    };
+    const expectedPrunedPlaylist = {
+      asset_playback_type: 'VOD',
+      use_manifest_breaks: false,
+      stream_url: 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc',
+      wv_server: 'https://hulu.playback.edge.bamgrid.com/widevine-hulu/v1/hulu/vod/obtain-license/500686788',
+      video_metadata: { length: 1528777 },
+      breaks: [],
+      custom_breaks_data: [],
+      sauron_id: 'sid'
+    };
+
+    class MockXHR {
+      constructor() { this.readyState = 0; this.status = 200; this.responseType = 'text'; this._ls = []; }
+      open(method, url) { this._method = method; this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {
+        const body = this._url.includes('/live/dash/') ? liveMpd : vodMpd;
+        this.readyState = 4;
+        this.responseText = body;
+        this.response = body;
+        for (const fn of this._ls) fn();
+      }
+    }
+
+    for (const host of ['www.hulu.com', 'hulu.com', 'nothulu.com', 'hulu.com.example']) {
+      const shouldPatch = host === 'www.hulu.com' || host === 'hulu.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { XMLHttpRequest: MockXHR, Response: MockResponse });
+
+      const vodOut = vm.runInContext(`(() => {
+        const x = new window.XMLHttpRequest();
+        x.open('GET', 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/f530/6480/manifest.mpd?breaks=abc');
+        x.responseType = 'text';
+        x.send();
+        return x.responseText;
+      })()`, sandbox);
+      if (shouldPatch) {
+        assert.ok(!vodOut.includes('id="ad-bumper-0-0-0"') && !vodOut.includes('id="ad-1-0-0"') && !vodOut.includes('id="ad-2-0-0"'), `${host} ad and bumper periods removed`);
+        assert.ok(vodOut.includes('<Period id="content-0" duration="PT836.836S" start="PT0S">'), `${host} content-0 retimed`);
+        assert.ok(vodOut.includes('<Period id="content-1" duration="PT691.941S" start="PT836.836S">'), `${host} content-1 retimed`);
+        assert.ok(vodOut.includes('mediaPresentationDuration="PT1528.777S"'), `${host} duration updated`);
+      } else {
+        assert.strictEqual(vodOut, vodMpd, `${host} VOD MPD untouched`);
+      }
+
+      const liveOut = vm.runInContext(`(() => {
+        const x = new window.XMLHttpRequest();
+        x.open('GET', 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/live/dash/chan1/manifest.mpd');
+        x.responseType = 'text';
+        x.send();
+        return x.responseText;
+      })()`, sandbox);
+      assert.strictEqual(liveOut, liveMpd, `${host} live URL untouched`);
+
+      const dynamicOnVodUrl = vm.runInContext(`(() => {
+        const x = new window.XMLHttpRequest();
+        x.open('GET', 'https://hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/live-style/manifest.mpd');
+        x.responseType = 'text';
+        const origSend = x.send.bind(x);
+        x.send = () => { x.readyState = 4; x.responseText = ${JSON.stringify(liveMpd)}; x.response = ${JSON.stringify(liveMpd)}; for (const fn of x._ls) fn(); };
+        x.send();
+        return x.responseText;
+      })()`, sandbox);
+      assert.strictEqual(dynamicOnVodUrl, liveMpd, `${host} dynamic MPD untouched`);
+
+      sandbox.input = JSON.stringify(playlistPayload);
+      assert.deepStrictEqual(
+        plain(vm.runInContext('JSON.parse(input)', sandbox)),
+        shouldPatch ? expectedPrunedPlaylist : playlistPayload,
+        `${host} JSON.parse playlist`
+      );
+      sandbox.rawPayload = playlistPayload;
+      assert.deepStrictEqual(
+        plain(await vm.runInContext('new Response(rawPayload).json()', sandbox)),
+        shouldPatch ? expectedPrunedPlaylist : playlistPayload,
+        `${host} Response.json playlist`
+      );
+    }
+  });
+
+  await t.test('Disney+ rules prune SGAI adSession, insertion points, and break enforcement while preserving stream.insertion and playback metadata', async () => {
+    const ctrRegular = {
+      stream: {
+        streamingType: 'VOD',
+        sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/main.m3u8' } }],
+        editorial: [{ label: 'up_next', offsetMillis: 5523208 }],
+        playbackRights: { contentType: 'vod' },
+        adsQos: { subscriptionType: 'ADS_REQUIRED', assetInsertionStrategy: 'SGAI' },
+        insertion: {
+          mode: 'SGAI',
+          adSession: {
+            id: 's1',
+            getPodUrl: 'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/s1/vod',
+            getPauseUrl: 'https://us-east-2.ads.digital.disneyadvertising.com/v2.11/sessions/s1/pause'
+          },
+          points: [
+            {
+              id: 'INT-0',
+              offset: 0,
+              placement: 'PREROLL',
+              content: [
+                { type: 'AD_SERVICE_CONTENT', playoutRequired: true },
+                { type: 'AUXILIARY_CONTENT', subtype: 'BRAND_BUMPER' }
+              ]
+            },
+            {
+              id: 'INT-2',
+              offset: 1361000,
+              placement: 'MIDROLL',
+              content: [{ type: 'AD_SERVICE_CONTENT', playoutRequired: true, midrollIndex: 1 }]
+            }
+          ],
+          breaks: [
+            { content: 'PASSTHROUGH_ADS', seekEnforcementRequired: true },
+            { content: 'SLATE', seekEnforcementRequired: true }
+          ],
+          seekEnforcementBehaviors: { default: { playoutRequired: false } }
+        }
+      }
+    };
+    const expectedPruned = {
+      stream: {
+        streamingType: 'VOD',
+        sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/main.m3u8' } }],
+        editorial: [{ label: 'up_next', offsetMillis: 5523208 }],
+        playbackRights: { contentType: 'vod' },
+        adsQos: { subscriptionType: 'ADS_REQUIRED', assetInsertionStrategy: 'SGAI' },
+        insertion: {
+          mode: 'SGAI',
+          points: [],
+          breaks: [],
+          seekEnforcementBehaviors: { default: { playoutRequired: false } }
+        }
+      }
+    };
+    const adFreePayload = {
+      stream: {
+        sources: [{ priority: 1, complete: { url: 'https://vod-dsc.media.dssott.com/adfree.m3u8' } }],
+        adsQos: { subscriptionType: 'NO_ADS_REQUIRED', assetInsertionStrategy: 'NONE' }
+      }
+    };
+
+    for (const host of ['www.disneyplus.com', 'disneyplus.com', 'notdisneyplus.com', 'disneyplus.com.example']) {
+      const shouldPrune = host === 'www.disneyplus.com' || host === 'disneyplus.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      for (const [label, before, after] of [
+        ['ctr-regular', ctrRegular, expectedPruned],
+        ['ad-free', adFreePayload, adFreePayload]
+      ]) {
+        sandbox.input = JSON.stringify(before);
+        assert.deepStrictEqual(
+          plain(vm.runInContext('JSON.parse(input)', sandbox)),
+          shouldPrune ? after : before,
+          `${host} JSON.parse ${label}`
+        );
+        sandbox.rawPayload = before;
+        assert.deepStrictEqual(
+          plain(await vm.runInContext('new Response(rawPayload).json()', sandbox)),
+          shouldPrune ? after : before,
+          `${host} Response.json ${label}`
+        );
+      }
+    }
+  });
+
+  await t.test('BuzzFeed TV rules block VMAP and Hybrid_Web ad pods and skip videojs-contrib-ads waits on target hosts only', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const expectedFilters = [
+      '||data-store-trans-cdn.api.cms.amdvids.com/vmap/',
+      '||prod.localnowapi.com/vod/api/v2/Advertising/GetPreRoll',
+      '||mediatailor.us-east-1.amazonaws.com/v1/master/*/Hybrid_Web/'
+    ];
+    for (const urlFilter of expectedFilters) {
+      const rule = parsedList.networkRules.find(r => r.condition?.urlFilter === urlFilter);
+      assert.ok(rule, `must block ${urlFilter}`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.resourceTypes), ['xmlhttprequest']);
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['buzzfeedtv.com', 'localnow.com']);
+    }
+
+    assert.ok(
+      !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes('/video/play/')),
+      'must not block /video/play/ metadata endpoint'
+    );
+    assert.ok(
+      !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes('GetPlayback')),
+      'must not block GetPlayback metadata endpoint'
+    );
+    assert.ok(
+      !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes('streaming-orig-mcdn.api.cms.amdvids.com')),
+      'must not block clean origin HLS CDN'
+    );
+
+    for (const host of ['buzzfeedtv.com', 'www.buzzfeedtv.com', 'localnow.com', 'www.localnow.com', 'notbuzzfeedtv.com', 'buzzfeedtv.com.example']) {
+      const shouldSkip = ['buzzfeedtv.com', 'www.buzzfeedtv.com', 'localnow.com', 'www.localnow.com'].includes(host);
+      const listeners = new Map();
+      const doc = {
+        addEventListener(type, fn, capture) {
+          assert.strictEqual(capture, true, `${host} listener for ${type} should use capture phase`);
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        dispatch(type, target) {
+          for (const fn of listeners.get(type) || []) fn({ target });
+        }
+      };
+      page(host, { document: doc });
+
+      const triggers = [];
+      const eventHandlers = new Map();
+      const player = {
+        ads: {
+          settings: { timeout: 5000 },
+          nopreroll_: false,
+          nopostroll_: false,
+          inAdBreak: () => false,
+          isContentResuming: () => false
+        },
+        on(type, fn) {
+          if (!eventHandlers.has(type)) eventHandlers.set(type, []);
+          eventHandlers.get(type).push(fn);
+        },
+        trigger(type) {
+          triggers.push(type);
+          if (type === 'nopreroll') this.ads.nopreroll_ = true;
+          if (type === 'nopostroll') this.ads.nopostroll_ = true;
+          for (const fn of eventHandlers.get(type) || []) fn();
+        }
+      };
+      const videoEl = { closest: (sel) => (sel.includes('video-js') ? { player } : null) };
+      doc.dispatch('loadstart', videoEl);
+
+      assert.strictEqual(player.ads.nopreroll_, shouldSkip, `${host} nopreroll_`);
+      assert.strictEqual(player.ads.nopostroll_, shouldSkip, `${host} nopostroll_`);
+      assert.strictEqual(player.ads.settings.prerollTimeout, shouldSkip ? 0 : undefined, `${host} prerollTimeout`);
+      assert.strictEqual(player.ads.settings.postrollTimeout, shouldSkip ? 0 : undefined, `${host} postrollTimeout`);
+      assert.deepStrictEqual(triggers, shouldSkip ? ['nopreroll', 'nopostroll'] : [], `${host} triggers`);
+    }
+  });
+
+  await t.test('CWTV rules defuse Admiral loaders/modal/callback without breaking CWPersona and scope recovery/TrueX blocks', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const allowGtm = parsedList.networkRules.find(r => r.condition?.urlFilter === '||www.googletagmanager.com/gtm.js?id=GTM-NG34759');
+    assert.ok(allowGtm, 'must allow GTM-NG34759 container on cwtv.com so Brightcove player loads');
+    assert.strictEqual(allowGtm.action?.type, 'allow');
+    assert.strictEqual(allowGtm.priority, 2);
+    assert.deepStrictEqual(plain(allowGtm.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(allowGtm.condition?.initiatorDomains), ['cwtv.com']);
+
+    for (const urlFilter of ['||dragonlace.net^', '||alchemyjewels.com^', '||succeedscene.com^', '||get.truex.com^']) {
+      const rule = parsedList.networkRules.find(r => r.condition?.urlFilter === urlFilter);
+      assert.ok(rule, `must block ${urlFilter}`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['cwtv.com']);
+    }
+
+    for (const safeHost of ['players.brightcove.net', 'manifest.prod.boltdns.net', 'stream.cwtv.com']) {
+      assert.ok(
+        !parsedList.networkRules.some(r => String(r.condition?.urlFilter || '').includes(safeHost)),
+        `must not block ${safeHost}`
+      );
+    }
+
+    for (const host of ['www.cwtv.com', 'cwtv.com', 'notcwtv.com', 'cwtv.com.example']) {
+      const shouldProtect = host === 'www.cwtv.com' || host === 'cwtv.com';
+      const doc = {
+        documentElement: { nodeType: 1 },
+        readyState: 'loading',
+        currentScript: null,
+        createElement(tag) { return { tagName: tag.toUpperCase() }; },
+        createTreeWalker() { return { nextNode: () => null }; },
+        addEventListener() {}
+      };
+      const { sandbox } = page(host, {
+        document: doc,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} }
+      });
+
+      if (shouldProtect) {
+        assert.strictEqual(vm.runInContext('typeof window.admiral', sandbox), 'function', `${host} admiral type`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), true, `${host} admrlLoaded`);
+        let cbCalled = false;
+        sandbox.__cb = () => { cbCalled = true; };
+        vm.runInContext('window.admiral = function() { __cb(); }; window.admiral("after", "measure.detected", __cb);', sandbox);
+        assert.strictEqual(cbCalled, false, `${host} admiral noop should ignore reassignment and callbacks`);
+      } else {
+        assert.strictEqual(vm.runInContext('window.admiral', sandbox), undefined, `${host} admiral untouched`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), undefined, `${host} admrlLoaded untouched`);
+      }
+
+      const runInline = (textContent) => {
+        sandbox.document.currentScript = { src: '', textContent };
+        try {
+          vm.runInContext('document.createElement("script")', sandbox);
+          return false;
+        } catch (err) {
+          return true;
+        } finally {
+          sandbox.document.currentScript = null;
+        }
+      };
+
+      const v1Aborted = runInline('t.src="https://honeybutterbliss.com/v2"; n.setTargeting("admiral-engaged","true");');
+      const v4Aborted = runInline('h="https://dragonlace.net/dist/nay"; /* succeedscene.com Disable Your Adblocker __apEarlyInstalled purpose:failsafe */');
+      const personaAborted = runInline('function initMyCWButton() {} window.admiral("after", "measure.detected", function(user) { if (user.adblocking) videojs("cw-player").dispose(); });');
+
+      assert.strictEqual(v1Aborted, shouldProtect, `${host} Admiral v1 inline script`);
+      assert.strictEqual(v4Aborted, shouldProtect, `${host} Admiral v4 inline script`);
+      assert.strictEqual(personaAborted, false, `${host} CWPersona/MyCW inline script must not be aborted`);
+    }
+  });
+
+  await t.test('CBS rules prune freeWheelAds from presetPlayerParams, neutralize Admiral globals, and scope bootstrap/ad CDN blocks', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const admiralBootstrap = parsedList.networkRules.find(r => r.condition?.urlFilter === '||cbs.com/xhr/admiral/');
+    assert.ok(admiralBootstrap, 'must block ||cbs.com/xhr/admiral/');
+    assert.strictEqual(admiralBootstrap.action?.type, 'block');
+    assert.deepStrictEqual(plain(admiralBootstrap.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(admiralBootstrap.condition?.initiatorDomains), ['cbs.com']);
+
+    const adCdn = parsedList.networkRules.find(r => r.condition?.urlFilter === '||ads.play.cbsi.video^');
+    assert.ok(adCdn, 'must block ||ads.play.cbsi.video^');
+    assert.strictEqual(adCdn.action?.type, 'block');
+    assert.deepStrictEqual(plain(adCdn.condition?.initiatorDomains), ['cbs.com']);
+
+    for (const safeHost of ['vod.pplus.paramount.tech', 'cbsi.live.ott.irdeto.com', 'cdn.jsdelivr.net']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('cbs.com'))
+        ),
+        `must not block ${safeHost} on cbs.com`
+      );
+    }
+
+    for (const host of ['www.cbs.com', 'cbs.com', 'notcbs.com', 'cbs.com.example']) {
+      const shouldProtect = host === 'www.cbs.com' || host === 'cbs.com';
+      const { sandbox } = page(host);
+
+      const vodPayload = JSON.stringify({
+        partner: 'cbs',
+        freeWheelAds: true,
+        dai: false,
+        isLive: false,
+        _contentID: 'ALVE01M2KQD498ETTRY98D5V677Q2V',
+        pid: '01a2637a-0290-743f-afaa-efeb2dd14a68'
+      });
+      const livePayload = JSON.stringify({
+        partner: 'cbs',
+        isLive: true,
+        freeWheelAds: true,
+        dai: false,
+        daistreamKey: 'bRE69gQJQm2_cW4qnf6okg',
+        assetURL: 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8',
+        liveStreamMetadata: {
+          channelName: 'Judge Judy Channel',
+          daistreamKey: 'bRE69gQJQm2_cW4qnf6okg'
+        },
+        apiMetadata: {
+          streamingUrl: 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8',
+          liveStreamingUrl: 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8',
+          daistreamKey: 'bRE69gQJQm2_cW4qnf6okg'
+        },
+        metaData: {
+          daistreamKey: 'bRE69gQJQm2_cW4qnf6okg'
+        }
+      });
+
+      sandbox.__vodPayload = vodPayload;
+      sandbox.__livePayload = livePayload;
+      const parsed = plain(vm.runInContext('JSON.parse(__vodPayload)', sandbox));
+      const parsedLive = plain(vm.runInContext('JSON.parse(__livePayload)', sandbox));
+
+      if (shouldProtect) {
+        assert.strictEqual(parsed.freeWheelAds, undefined, `${host} freeWheelAds must be pruned`);
+        assert.strictEqual(parsed.freeWheelAds === true, false, `${host} Avia $d() skips FreeWheel CSAI`);
+        assert.strictEqual(parsed.partner, 'cbs', `${host} partner preserved`);
+        assert.strictEqual(parsed.dai, false, `${host} dai preserved`);
+        assert.strictEqual(parsed.isLive, false, `${host} isLive preserved`);
+        assert.strictEqual(parsed._contentID, 'ALVE01M2KQD498ETTRY98D5V677Q2V', `${host} _contentID preserved`);
+        assert.strictEqual(parsed.pid, '01a2637a-0290-743f-afaa-efeb2dd14a68', `${host} pid preserved`);
+
+        assert.strictEqual(parsedLive.freeWheelAds, undefined, `${host} live freeWheelAds must be pruned`);
+        assert.strictEqual(parsedLive.daistreamKey, undefined, `${host} top-level daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.liveStreamMetadata.daistreamKey, undefined, `${host} liveStreamMetadata.daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.apiMetadata.daistreamKey, undefined, `${host} apiMetadata.daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.metaData.daistreamKey, undefined, `${host} metaData.daistreamKey must be pruned`);
+        assert.strictEqual(parsedLive.isLive, true, `${host} live isLive preserved`);
+        assert.strictEqual(parsedLive.assetURL, 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', `${host} live assetURL preserved`);
+        assert.strictEqual(parsedLive.liveStreamMetadata.channelName, 'Judge Judy Channel', `${host} live channelName preserved`);
+        assert.strictEqual(parsedLive.apiMetadata.streamingUrl, 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', `${host} live streamingUrl preserved`);
+        assert.strictEqual(parsedLive.apiMetadata.liveStreamingUrl, 'https://dai.google.com/linear/hls/event/bRE69gQJQm2_cW4qnf6okg/master.m3u8', `${host} live liveStreamingUrl preserved`);
+
+        assert.strictEqual(vm.runInContext('typeof window.admiral', sandbox), 'function', `${host} admiral type`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), true, `${host} admrlLoaded`);
+        let cbCalled = false;
+        sandbox.__cb = () => { cbCalled = true; };
+        vm.runInContext('window.admiral = function() { __cb(); }; window.admiral("after", "measure.detected", __cb);', sandbox);
+        assert.strictEqual(cbCalled, false, `${host} admiral noop ignores reassignment and callbacks`);
+      } else {
+        assert.strictEqual(parsed.freeWheelAds, true, `${host} freeWheelAds untouched`);
+        assert.strictEqual(parsedLive.freeWheelAds, true, `${host} live freeWheelAds untouched`);
+        assert.strictEqual(parsedLive.liveStreamMetadata.daistreamKey, 'bRE69gQJQm2_cW4qnf6okg', `${host} live daistreamKey untouched`);
+        assert.strictEqual(vm.runInContext('window.admiral', sandbox), undefined, `${host} admiral untouched`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), undefined, `${host} admrlLoaded untouched`);
+      }
+    }
+  });
+
+  await t.test('CNN rules promote WBD Bolt single-video fallback on VOD and Live playbackInfo and scope DiscoMax GMSS blocks', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    for (const urlFilter of ['||prd.api.discomax.com/tracker/', '||prd.api.discomax.com/global-manifest-stitcher-service/']) {
+      const rule = parsedList.networkRules.find(r => r.condition?.urlFilter === urlFilter);
+      assert.ok(rule, `must block ${urlFilter}`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.resourceTypes), ['xmlhttprequest']);
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['cnn.com']);
+    }
+
+    for (const safePattern of ['drm-proxy', 'playbackInfo', 'prd.media.cnn.com', 'prd.media.max.com']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('cnn.com'))
+        ),
+        `must not block ${safePattern} on cnn.com`
+      );
+    }
+
+    const vodSsaiUrl = 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37-8051-5c14-b34e-6c40eb91a0a3/dash.mpd?rtype=s';
+    const vodFallbackUrl = 'https://gcp.amer-free.prd.media.cnn.com/global/2f8c2c37-8051-5c14-b34e-6c40eb91a0a3/1_d926aa_fallback.mpd';
+    const liveSsaiUrl = 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/main.mpd?rtype=s';
+    const liveFallbackUrl = 'https://cf.live.cnn.us.prd.media.max.com/live/use1/644/fallback.mpd?rtype=admo';
+    const liveDrmUrl = 'https://busy.any-any.prd.api.discomax.com/drm-proxy/any/drm-proxy/drm/license/widevine?x-wbd-tenant=cnn';
+    const naturalUrl = 'https://gcp.cnn.us.prd.media.max.com/787fd6ba-27c0-4734-ad8b-c057af06e066/dash.mpd?rtype=r';
+    const naturalFallbackUrl = 'https://gcp.cnn.us.prd.media.max.com/787fd6ba-27c0-4734-ad8b-c057af06e066/0_de9f0a_fallback.mpd';
+
+    const makeVodSsai = () => JSON.stringify({
+      cdn: { provider: 'media_free_global_amer' },
+      videos: [{ duration: 268.835, type: 'main' }],
+      ssaiInfo: {
+        forecastTimeline: [{ event: { action: 'start', schema: 'adBreak' } }],
+        vendorAttributes: { breaks: [{ ads: [{ adId: '86839644' }] }] }
+      },
+      manifest: { type: 'ssai', streamMode: 'vod', url: vodSsaiUrl },
+      fallback: {
+        manifest: { type: 'single-video', streamMode: 'vod', url: vodFallbackUrl },
+        ssaiInfo: {
+          forecastTimeline: [{ event: { action: 'start', schema: 'playback' } }],
+          vendorAttributes: { breaks: [] }
+        },
+        videos: [{ duration: 268.835, type: 'main' }],
+        cdn: { provider: 'media_free_global_amer' },
+        capabilities: [{ name: 'pause-ads', enabled: false }]
+      }
+    });
+
+    const makeLiveSsai = () => JSON.stringify({
+      cdn: { provider: 'cloudfront_cnn_na' },
+      drm: { schemes: { widevine: { licenseUrl: liveDrmUrl } } },
+      ssaiInfo: {
+        forecastTimeline: [{ event: { action: 'start', schema: 'adBreak' } }],
+        vendorAttributes: { breaks: [{ ads: [{ adId: '11581704' }] }] }
+      },
+      manifest: { type: 'ssai', streamMode: 'live', url: liveSsaiUrl },
+      fallback: {
+        manifest: { type: 'single-video', streamMode: 'live', url: liveFallbackUrl },
+        ssaiInfo: {
+          forecastTimeline: [{ event: { action: 'start', schema: 'playback' } }],
+          vendorAttributes: { breaks: [] }
+        },
+        drm: { schemes: { widevine: { licenseUrl: liveDrmUrl } } },
+        videos: [{ duration: -1, type: 'main' }],
+        cdn: { provider: 'cloudfront_cnn_na' },
+        capabilities: [{ name: 'pause-ads', enabled: false }]
+      }
+    });
+
+    const makeNaturalClean = () => JSON.stringify({
+      ssaiInfo: { vendorAttributes: { breaks: [] } },
+      manifest: { type: 'single-video', streamMode: 'vod', url: naturalUrl },
+      fallback: {
+        manifest: { type: 'single-video', streamMode: 'vod', url: naturalFallbackUrl },
+        ssaiInfo: { vendorAttributes: { breaks: [] } }
+      }
+    });
+
+    for (const host of ['www.cnn.com', 'cnn.com', 'notcnn.com', 'cnn.com.example']) {
+      const shouldProtect = host === 'www.cnn.com' || host === 'cnn.com';
+      class MockResponse {
+        constructor(body) { this._body = body; }
+        async json() { return JSON.parse(this._body); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      sandbox.__vodRaw = makeVodSsai();
+      sandbox.__liveRaw = makeLiveSsai();
+      sandbox.__naturalRaw = makeNaturalClean();
+
+      const vodParsed = plain(vm.runInContext('JSON.parse(__vodRaw)', sandbox));
+      const vodResp = plain(await vm.runInContext('new Response(__vodRaw).json()', sandbox));
+      const liveParsed = plain(vm.runInContext('JSON.parse(__liveRaw)', sandbox));
+      const liveResp = plain(await vm.runInContext('new Response(__liveRaw).json()', sandbox));
+      const naturalResp = plain(await vm.runInContext('new Response(__naturalRaw).json()', sandbox));
+
+      if (shouldProtect) {
+        for (const r of [vodParsed, vodResp]) {
+          assert.strictEqual(r.manifest.type, 'single-video', `${host} VOD manifest.type`);
+          assert.strictEqual(r.manifest.url, vodFallbackUrl, `${host} VOD manifest.url`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 0, `${host} VOD breaks cleared`);
+          assert.ok(r.fallback && r.fallback.ssaiInfo, `${host} VOD fallback.ssaiInfo preserved for Bolt H(e,t)`);
+        }
+        for (const r of [liveParsed, liveResp]) {
+          assert.strictEqual(r.manifest.type, 'single-video', `${host} Live manifest.type`);
+          assert.strictEqual(r.manifest.url, liveFallbackUrl, `${host} Live manifest.url`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 0, `${host} Live breaks cleared`);
+          assert.strictEqual(r.drm.schemes.widevine.licenseUrl, liveDrmUrl, `${host} Live Widevine DRM preserved`);
+          assert.ok(r.fallback && r.fallback.ssaiInfo, `${host} Live fallback.ssaiInfo preserved for Bolt H(e,t)`);
+        }
+        assert.strictEqual(naturalResp.manifest.url, naturalUrl, `${host} natural single-video URL unchanged`);
+      } else {
+        for (const r of [vodParsed, vodResp]) {
+          assert.strictEqual(r.manifest.type, 'ssai', `${host} VOD manifest.type untouched`);
+          assert.strictEqual(r.manifest.url, vodSsaiUrl, `${host} VOD manifest.url untouched`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 1, `${host} VOD breaks untouched`);
+        }
+        for (const r of [liveParsed, liveResp]) {
+          assert.strictEqual(r.manifest.type, 'ssai', `${host} Live manifest.type untouched`);
+          assert.strictEqual(r.manifest.url, liveSsaiUrl, `${host} Live manifest.url untouched`);
+          assert.strictEqual(r.ssaiInfo.vendorAttributes.breaks.length, 1, `${host} Live breaks untouched`);
+        }
+      }
+    }
+  });
+
+  await t.test('Weather.com rules defuse Admiral v4 bootstrap without touching Next.js RSC chunks, scope domain blocks, and hide Ad/Taboola placeholders', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    for (const urlFilter of ['||bigpawdesigns.com^', '||succeedscene.com^']) {
+      const rule = parsedList.networkRules.find(r =>
+        r.condition?.urlFilter === urlFilter &&
+        r.condition?.initiatorDomains?.includes('weather.com')
+      );
+      assert.ok(rule, `must block ${urlFilter} on weather.com`);
+      assert.strictEqual(rule.action?.type, 'block');
+      assert.deepStrictEqual(plain(rule.condition?.initiatorDomains), ['weather.com']);
+    }
+
+    const cosmeticSelectors = parsedList.cosmeticRules
+      .filter(r => r.domains?.includes('weather.com'))
+      .map(r => r.selector);
+    for (const sel of [
+      '[data-block-type="Ad"]',
+      '[data-block-type="Taboola"]',
+      'section.adContainer[aria-label="Advertisement"]'
+    ]) {
+      assert.ok(cosmeticSelectors.includes(sel), `must hide ${sel} on weather.com`);
+    }
+
+    const weatherScriptlets = parsedList.scriptletRules
+      .filter(r => r.domains?.includes('weather.com'))
+      .map(r => r.name);
+    assert.ok(!weatherScriptlets.includes('rmnt'), 'must not use rmnt on weather.com (preserves Next.js __next_f)');
+    assert.ok(!weatherScriptlets.includes('remove-node-text'), 'must not use remove-node-text on weather.com (preserves Next.js __next_f)');
+
+    for (const host of ['weather.com', 'www.weather.com', 'notweather.com', 'weather.com.example']) {
+      const shouldProtect = host === 'weather.com' || host === 'www.weather.com';
+      const doc = {
+        currentScript: null,
+        createElement(tag) { return { tagName: tag.toUpperCase() }; }
+      };
+      const { sandbox } = page(host, { document: doc });
+
+      if (shouldProtect) {
+        assert.strictEqual(vm.runInContext('typeof window.admiral', sandbox), 'function', `${host} admiral type`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), true, `${host} admrlLoaded`);
+        let cbCalled = false;
+        sandbox.__cb = () => { cbCalled = true; };
+        vm.runInContext('window.admiral = function() { __cb(); }; window.admiral("after", "measure.detected", __cb);', sandbox);
+        assert.strictEqual(cbCalled, false, `${host} admiral noop ignores reassignment and callbacks`);
+      } else {
+        assert.strictEqual(vm.runInContext('window.admiral', sandbox), undefined, `${host} admiral untouched`);
+        assert.strictEqual(vm.runInContext('window.admrlLoaded', sandbox), undefined, `${host} admrlLoaded untouched`);
+      }
+
+      const runWithCurrentScript = (textContent, code) => {
+        sandbox.document.currentScript = { src: '', textContent };
+        try {
+          vm.runInContext(code, sandbox);
+          return false;
+        } catch (err) {
+          return true;
+        } finally {
+          sandbox.document.currentScript = null;
+        }
+      };
+
+      const admiralAborted = runWithCurrentScript(
+        'h="https://bigpawdesigns.com/build/j4cjbhzal/kuf"; /* succeedscene.com __apEarlyInstalled purpose:failsafe */',
+        'document.createElement("script")'
+      );
+      const nextFAborted = runWithCurrentScript(
+        'self.__next_f.push([1,"bigpawdesigns.com"])',
+        'window.__next_f = []; window.__next_f.push([1, "bigpawdesigns.com"]);'
+      );
+      const ordinaryAborted = runWithCurrentScript(
+        'const card = document.createElement("div");',
+        'document.createElement("div")'
+      );
+
+      assert.strictEqual(admiralAborted, shouldProtect, `${host} Admiral bootstrap inline script`);
+      assert.strictEqual(nextFAborted, false, `${host} Next.js __next_f RSC chunk untouched`);
+      assert.strictEqual(ordinaryAborted, false, `${host} ordinary script untouched`);
+    }
+  });
+
+  await t.test('Yahoo rules stop Ad-Shield across subdomains without touching Next.js RSC/benjiSSRContext chunks and block s.yimg.com/du/site/', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const duSiteRule = parsedList.networkRules.find(r => r.condition?.urlFilter === '||s.yimg.com/du/site/');
+    assert.ok(duSiteRule, 'must block ||s.yimg.com/du/site/');
+    assert.strictEqual(duSiteRule.action?.type, 'block');
+    assert.deepStrictEqual(plain(duSiteRule.condition?.resourceTypes), ['script']);
+    assert.deepStrictEqual(plain(duSiteRule.condition?.initiatorDomains), ['yahoo.com']);
+
+    for (const safePattern of ['du/benji/', 'manifest.prod.boltdns.net', 'video-api.yql.yahoo.com']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('yahoo.com'))
+        ),
+        `must not block ${safePattern} on yahoo.com`
+      );
+    }
+
+    for (const host of ['sports.yahoo.com', 'www.yahoo.com', 'finance.yahoo.com', 'notyahoo.com', 'yahoo.com.example']) {
+      const shouldProtect = host === 'sports.yahoo.com' || host === 'www.yahoo.com' || host === 'finance.yahoo.com';
+      const doc = {
+        documentElement: { nodeType: 1 },
+        readyState: 'loading',
+        currentScript: null,
+        createElement(tag) { return { tagName: tag.toUpperCase() }; },
+        createTreeWalker() { return { nextNode: () => null }; },
+        addEventListener() {}
+      };
+      const { sandbox } = page(host, {
+        document: doc,
+        fetch: () => Promise.resolve({ ok: true }),
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} }
+      });
+
+      const runWithCurrentScript = (textContent, code) => {
+        sandbox.document.currentScript = { src: '', textContent };
+        try {
+          vm.runInContext(code, sandbox);
+          return false;
+        } catch (err) {
+          return err && err.name === 'ReferenceError';
+        } finally {
+          sandbox.document.currentScript = null;
+        }
+      };
+
+      const adShieldBody = '!function(){"use strict";const o=window.fetch;(window["__benjiAdblockTimings"]={});const t="https://s.yimg.com/du/site/ojomnvhcnyingtay.js";}();';
+      const readFetch = '(() => { const d = Object.getOwnPropertyDescriptor(window, "fetch"); return d && d.get ? d.get.call(window) : window.fetch; })()';
+      const fetchAborted = runWithCurrentScript(adShieldBody, readFetch);
+      const createAborted = runWithCurrentScript(adShieldBody, 'document.createElement("script");');
+      const ordinaryFetchAborted = runWithCurrentScript('window.fetch("/api/scores");', readFetch);
+      const ordinaryCreateAborted = runWithCurrentScript('document.createElement("div");', 'document.createElement("div");');
+
+      assert.strictEqual(fetchAborted, shouldProtect, `${host} ad-shield fetch read`);
+      assert.strictEqual(createAborted, shouldProtect, `${host} ad-shield createElement`);
+      assert.strictEqual(ordinaryFetchAborted, false, `${host} ordinary fetch untouched`);
+      assert.strictEqual(ordinaryCreateAborted, false, `${host} ordinary createElement untouched`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -462,6 +1882,57 @@ test('json-prune path operators', async (t) => {
     `, sandbox);
     assert.deepStrictEqual(plain(result), { items: [{ id: 1 }] });
     assert.strictEqual(vm.runInContext('Object.prototype.keep', sandbox), true);
+  });
+
+  await t.test('wraps Response.prototype.json with path pruning and preserves errors and metadata', async () => {
+    function createMockResponse(resolveValue, rejectError) {
+      class MockResponse {
+        constructor(value, err) { this._value = value; this._err = err; }
+        json() {
+          if (this._err) return Promise.reject(this._err);
+          return Promise.resolve(this._value);
+        }
+      }
+      return { MockResponse, origToString: MockResponse.prototype.json.toString() };
+    }
+
+    const { MockResponse, origToString } = createMockResponse();
+    const sandbox = runScriptlet('jsonPrune', ['MediaContainer.Metadata.[].Ad'], { Response: MockResponse });
+    assert.strictEqual(vm.runInContext('Response.prototype.json.name', sandbox), 'json');
+    assert.strictEqual(vm.runInContext('Response.prototype.json.toString()', sandbox), origToString);
+
+    sandbox.payload = {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [{ id: '1', Ad: [{ type: 'vmap' }], Media: [{ id: 'm1' }] }]
+      }
+    };
+    const pruned = await vm.runInContext('new Response(payload).json()', sandbox);
+    assert.deepStrictEqual(plain(pruned), {
+      MediaContainer: {
+        playQueueID: 'pq-1',
+        Metadata: [{ id: '1', Media: [{ id: 'm1' }] }]
+      }
+    });
+
+    for (const value of [null, 7, 'text', {}, { MediaContainer: { Metadata: 'wrong' } }]) {
+      sandbox.primitive = value;
+      assert.deepStrictEqual(await vm.runInContext('new Response(primitive).json()', sandbox), value);
+    }
+
+    const frozen = Object.freeze({ MediaContainer: Object.freeze({ Metadata: Object.freeze([Object.freeze({ Ad: [1], keep: true })]) }) });
+    sandbox.frozen = frozen;
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(frozen).json()', sandbox)), {
+      MediaContainer: { Metadata: [{ Ad: [1], keep: true }] }
+    });
+
+    sandbox.badErr = new SyntaxError('Unexpected token');
+    await assert.rejects(
+      () => vm.runInContext('new Response(null, badErr).json()', sandbox),
+      { name: 'SyntaxError', message: 'Unexpected token' }
+    );
+
+    assert.doesNotThrow(() => runScriptlet('jsonPrune', ['MediaContainer.Metadata.[].Ad'], { Response: undefined }));
   });
 });
 
@@ -1201,6 +2672,570 @@ test('scriptlet native wrapper camouflage', async (t) => {
       sandbox
     );
     assert.strictEqual(pruned, '#EXTM3U\n#EXTINF:5,\ncontent-1.ts');
+  });
+
+  await t.test('mpd-prune handles static multi-period DASH manifests, guards, headers, and metadata', async () => {
+    class FakeResponse {
+      constructor(body, init = {}) {
+        this._body = String(body);
+        this.status = init.status || 200;
+        this.statusText = init.statusText || 'OK';
+        this.ok = this.status >= 200 && this.status < 300;
+        this.headers = init.headers;
+        this.url = init.url || '';
+      }
+      clone() {
+        return new FakeResponse(this._body, {
+          status: this.status, statusText: this.statusText, headers: this.headers, url: this.url
+        });
+      }
+      text() { return Promise.resolve(this._body); }
+    }
+
+    const staticMpd = [
+      '<MPD type="static" mediaPresentationDuration="PT95.000S">',
+      '<Period id="c1" duration="PT50.000S" start="PT0S"><BaseURL>clip/1/</BaseURL></Period>',
+      '<Period id="a1" duration="PT15.000S" start="PT50.000S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period>',
+      '<Period id="a2" duration="PT10.000S" start="PT65.000S"><BaseURL>ad%2Fcreative%2F2</BaseURL></Period>',
+      '<Period id="c2" duration="PT20.000S"><BaseURL>clip/2/</BaseURL></Period>',
+      '</MPD>'
+    ].join('');
+    const dynamicMpd = '<MPD type="dynamic"><Period id="a1" duration="PT15.000S" start="PT0S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period></MPD>';
+    const allAdMpd = '<MPD type="static" mediaPresentationDuration="PT15.000S"><Period id="a1" duration="PT15.000S" start="PT0S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period></MPD>';
+    const noDurMpd = '<MPD type="static" mediaPresentationDuration="PT45.000S"><Period id="c1" start="PT0S"><BaseURL>clip/1/</BaseURL></Period><Period id="a1" duration="PT15.000S" start="PT30.000S"><BaseURL>id3(p=clik,id=1)</BaseURL></Period></MPD>';
+
+    const map = {
+      'https://example.com/vod/main.mpd': { body: staticMpd, status: 200 },
+      'https://example.com/live/main.mpd': { body: dynamicMpd, status: 200 },
+      'https://example.com/all-ad/main.mpd': { body: allAdMpd, status: 200 },
+      'https://example.com/no-dur/main.mpd': { body: noDurMpd, status: 200 },
+      'https://example.com/err/main.mpd': { body: staticMpd, status: 500 }
+    };
+
+    const origFetch = async function fetch(url) {
+      const entry = map[String(url)];
+      return new FakeResponse(entry.body, {
+        status: entry.status,
+        url: String(url),
+        headers: { 'content-type': 'application/dash+xml', 'content-length': String(entry.body.length), 'content-encoding': 'gzip' }
+      });
+    };
+    const origFetchToString = origFetch.toString();
+
+    const sandbox = runScriptlet('mpdPrune', ['/id3\\(p=clik\\b|ad%2Fcreative%2F/gi', '/\\.mpd(?:\\?|$)/gy'], {
+      Response: FakeResponse,
+      Headers,
+      fetch: origFetch
+    });
+    assert.strictEqual(vm.runInContext('window.fetch.name', sandbox), 'fetch');
+    assert.strictEqual(vm.runInContext('window.fetch.toString()', sandbox), origFetchToString);
+
+    const vodRes1 = await vm.runInContext('window.fetch("https://example.com/vod/main.mpd").then(async r => ({ text: await r.text(), url: r.url, cl: r.headers.get("content-length"), ce: r.headers.get("content-encoding"), ct: r.headers.get("content-type") }))', sandbox);
+    const vodRes2 = await vm.runInContext('window.fetch("https://example.com/vod/main.mpd").then(r => r.text())', sandbox);
+    assert.ok(vodRes1.text.includes('mediaPresentationDuration="PT70.000S"'));
+    assert.ok(vodRes1.text.includes('<Period id="c1" duration="PT50.000S" start="PT0S">'));
+    assert.ok(vodRes1.text.includes('<Period id="c2" duration="PT20.000S" start="PT50.000S">'));
+    assert.ok(!vodRes1.text.includes('id="a1"') && !vodRes1.text.includes('id="a2"'));
+    assert.strictEqual(vodRes1.url, 'https://example.com/vod/main.mpd');
+    assert.strictEqual(vodRes1.cl, null);
+    assert.strictEqual(vodRes1.ce, null);
+    assert.strictEqual(vodRes1.ct, 'application/dash+xml');
+    assert.strictEqual(vodRes2, vodRes1.text);
+
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/vod/main.mpd", { method: "HEAD" }).then(r => r.text())', sandbox), staticMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/live/main.mpd").then(r => r.text())', sandbox), dynamicMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/all-ad/main.mpd").then(r => r.text())', sandbox), allAdMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/no-dur/main.mpd").then(r => r.text())', sandbox), noDurMpd);
+    assert.strictEqual(await vm.runInContext('window.fetch("https://example.com/err/main.mpd").then(r => r.text())', sandbox), staticMpd);
+
+    const noopWin = makeWindow();
+    const untouchedFetch = noopWin.fetch;
+    const badSandbox = runScriptlet('mpdPrune', ['clik', '/bad[/'], noopWin);
+    assert.strictEqual(badSandbox.window.fetch, untouchedFetch);
+
+    class MockXHR {
+      static UNSENT = 0;
+      static OPENED = 1;
+      static HEADERS_RECEIVED = 2;
+      static LOADING = 3;
+      static DONE = 4;
+      constructor() { this.readyState = 0; this.status = 200; this.responseType = ''; this._ls = []; }
+      open(method, url) { this._method = method; this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {
+        this.readyState = 4;
+        const body = map[this._url].body;
+        if (this.responseType === 'arraybuffer') {
+          this.response = new TextEncoder().encode(body).buffer;
+        } else {
+          this.responseText = body;
+          this.response = body;
+        }
+        for (const fn of this._ls) fn();
+      }
+    }
+    const xhrSandbox = runScriptlet('mpdPrune', ['/id3\\(p=clik\\b|ad%2Fcreative%2F/gi', '/\\.mpd(?:\\?|$)/gy'], {
+      XMLHttpRequest: MockXHR,
+      TextDecoder,
+      TextEncoder
+    });
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.name', xhrSandbox), 'MockXHR');
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.DONE', xhrSandbox), 4);
+
+    const xhrText = vm.runInContext(`(() => {
+      const x = new window.XMLHttpRequest();
+      x.open('GET', 'https://example.com/vod/main.mpd');
+      x.responseType = 'text';
+      x.send();
+      const first = x.responseText;
+      x.open('GET', 'https://example.com/live/main.mpd');
+      x.send();
+      return { first, reused: x.responseText };
+    })()`, xhrSandbox);
+    assert.ok(xhrText.first.includes('mediaPresentationDuration="PT70.000S"'));
+    assert.ok(!xhrText.first.includes('id="a1"'));
+    assert.strictEqual(xhrText.reused, dynamicMpd);
+
+    const xhrBypass = vm.runInContext(`(() => {
+      const x = new window.XMLHttpRequest();
+      x.open('POST', 'https://example.com/vod/main.mpd');
+      x.responseType = 'text';
+      x.send();
+      return x.responseText;
+    })()`, xhrSandbox);
+    assert.strictEqual(xhrBypass, staticMpd);
+
+    const xhrBuf = vm.runInContext(`(() => {
+      const x = new window.XMLHttpRequest();
+      x.open('GET', 'https://example.com/vod/main.mpd');
+      x.responseType = 'arraybuffer';
+      x.send();
+      return new TextDecoder('utf-8').decode(x.response);
+    })()`, xhrSandbox);
+    assert.ok(xhrBuf.includes('mediaPresentationDuration="PT70.000S"'));
+    assert.ok(!xhrBuf.includes('id="a1"') && !xhrBuf.includes('id="a2"'));
+  });
+
+  await t.test('pluto-vod-session clears episode adBreaks, removes creative/promo clips, and preserves live sessions and errors', async () => {
+    class MockResponse {
+      constructor(value, err) { this._value = value; this._err = err; }
+      json() {
+        if (this._err) return Promise.reject(this._err);
+        return Promise.resolve(this._value);
+      }
+    }
+    const origToString = MockResponse.prototype.json.toString();
+    const sandbox = runScriptlet('plutoVodSession', [], { Response: MockResponse });
+    assert.strictEqual(vm.runInContext('Response.prototype.json.name', sandbox), 'json');
+    assert.strictEqual(vm.runInContext('Response.prototype.json.toString()', sandbox), origToString);
+
+    sandbox.vod = {
+      streamStartTime: '2026-12-20T01:00:00.000Z',
+      streamInfo: { streamType: 'episode' },
+      adBreaks: [{ adBreakDuration: 30000 }],
+      clips: [
+        { type: 'clip', clipID: 'main', name: 'Feature', startTime: '2026-12-20T01:00:00.000Z', endTime: '2026-12-20T01:02:00.000Z', thumbnails: [{ width: 240 }] },
+        { type: 'creative', clipID: 'ad1', name: 'Feature', startTime: '2026-12-20T01:02:00.000Z', endTime: '2026-12-20T01:02:30.000Z' },
+        { type: 'clip', clipID: 'main', name: 'Feature', startTime: '2026-12-20T01:02:30.000Z', endTime: '2026-12-20T01:04:00.000Z' },
+        { type: 'clip', clipID: 'bumper', name: 'Show Bumper 15s', startTime: '2026-12-20T01:04:00.000Z', endTime: '2026-12-20T01:04:15.000Z' }
+      ]
+    };
+    const cleanedVod = plain(await vm.runInContext('new Response(vod).json()', sandbox));
+    assert.deepStrictEqual(cleanedVod.adBreaks, []);
+    assert.strictEqual(cleanedVod.clips.length, 2);
+    assert.deepStrictEqual(cleanedVod.clips[0].thumbnails, [{ width: 240 }]);
+    assert.strictEqual(cleanedVod.clips[0].startTime, '2026-12-20T01:00:00.000Z');
+    assert.strictEqual(cleanedVod.clips[0].endTime, '2026-12-20T01:02:00.000Z');
+    assert.strictEqual(cleanedVod.clips[1].startTime, '2026-12-20T01:02:00.000Z');
+    assert.strictEqual(cleanedVod.clips[1].endTime, '2026-12-20T01:03:30.000Z');
+
+    const live = {
+      streamInfo: { streamType: 'channel' },
+      adBreaks: [{ adBreakDuration: 180000 }],
+      clips: [{ type: 'clip', clipID: 'live1', name: 'Live Channel' }]
+    };
+    sandbox.live = plain(live);
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(live).json()', sandbox)), live);
+
+    sandbox.other = { hello: 'world' };
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(other).json()', sandbox)), { hello: 'world' });
+
+    sandbox.badErr = new SyntaxError('Unexpected end of JSON');
+    await assert.rejects(
+      () => vm.runInContext('new Response(null, badErr).json()', sandbox),
+      { name: 'SyntaxError', message: 'Unexpected end of JSON' }
+    );
+  });
+
+  await t.test('sling-vod-ssai rewrites VOD manifests via JSON.parse and Response.json while preserving live, DVR, malformed, frozen, and error cases', async () => {
+    class MockResponse {
+      constructor(value, err) { this._value = value; this._err = err; }
+      json() {
+        if (this._err) return Promise.reject(this._err);
+        return Promise.resolve(this._value);
+      }
+    }
+    const origRespToString = MockResponse.prototype.json.toString();
+    const origParseToString = JSON.parse.toString();
+    const sandbox = runScriptlet('slingVodSsai', [], { Response: MockResponse, URL });
+    assert.strictEqual(vm.runInContext('JSON.parse.name', sandbox), 'parse');
+    assert.strictEqual(vm.runInContext('JSON.parse.toString()', sandbox), origParseToString);
+    assert.strictEqual(vm.runInContext('Response.prototype.json.name', sandbox), 'json');
+    assert.strictEqual(vm.runInContext('Response.prototype.json.toString()', sandbox), origRespToString);
+
+    const tvodPayload = {
+      ssai_manifest: 'https://dynaman-nv-4.slg.dishtech.org/manifest/vod/abc123/widevine/master.m3u8?supports_slot_template=sltp&brand=sling',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'tvod',
+          dai_vod_enable: true,
+          ad_info: { ads_service_url: 'https://p-adapt.movetv.com/fw' }
+        }
+      }
+    };
+    sandbox.input = JSON.stringify(tvodPayload);
+    const parsedTvod = plain(vm.runInContext('JSON.parse(input)', sandbox));
+    const tvodUrl = new URL(parsedTvod.ssai_manifest);
+    assert.strictEqual(tvodUrl.searchParams.get('dai_vod_enable'), 'false');
+    assert.strictEqual(tvodUrl.searchParams.has('supports_slot_template'), false);
+    assert.strictEqual(tvodUrl.searchParams.get('brand'), 'sling');
+    assert.strictEqual(parsedTvod.ad_manifest, null);
+    assert.strictEqual(parsedTvod.qvt.playback_info.dai_vod_enable, false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(parsedTvod.qvt.playback_info, 'ad_info'), false);
+
+    sandbox.vodResp = plain(tvodPayload);
+    const respTvod = plain(await vm.runInContext('new Response(vodResp).json()', sandbox));
+    assert.deepStrictEqual(respTvod, parsedTvod);
+
+    // Recording content_type must stay untouched even if URL path contains /manifest/vod/.
+    const recordingWithVodPath = {
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/vod/rec1/widevine/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: {
+        playback_info: {
+          content_type: 'recording',
+          dai_vod_enable: true,
+          ad_info: { channel_name: 'dvr' }
+        }
+      }
+    };
+    sandbox.input = JSON.stringify(recordingWithVodPath);
+    assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), recordingWithVodPath);
+
+    // Live TV and DVR paths stay untouched.
+    const livePayload = {
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/live/ch1/widevine/master.m3u8?supports_slot_template=sltp',
+      ad_manifest: 'https://p-dynaman.movetv.com/manifest/ad/master.m3u8',
+      qvt: { playback_info: { content_type: 'linear', ad_info: { channel_name: 'live' } } }
+    };
+    sandbox.liveResp = plain(livePayload);
+    assert.deepStrictEqual(plain(await vm.runInContext('new Response(liveResp).json()', sandbox)), livePayload);
+
+    const dvrPayload = {
+      ssai_manifest: 'https://p-dynaman.movetv.com/manifest/dvr/d1/widevine/master.m3u8?supports_slot_template=sltp',
+      qvt: { playback_info: { content_type: 'recording', ad_info: { channel_name: 'dvr' } } }
+    };
+    sandbox.input = JSON.stringify(dvrPayload);
+    assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), dvrPayload);
+
+    // Malformed ssai_manifest strings must not throw.
+    const malformed = { ssai_manifest: 'not-a-valid-url', ad_manifest: 'keep-me' };
+    sandbox.input = JSON.stringify(malformed);
+    assert.deepStrictEqual(plain(vm.runInContext('JSON.parse(input)', sandbox)), malformed);
+
+    // Frozen objects returned by a JSON.parse reviver must not throw.
+    sandbox.input = JSON.stringify(tvodPayload);
+    const frozenOut = plain(vm.runInContext('JSON.parse(input, (k, v) => (v && typeof v === "object" ? Object.freeze(v) : v))', sandbox));
+    assert.strictEqual(frozenOut.ssai_manifest, tvodPayload.ssai_manifest);
+    assert.strictEqual(frozenOut.ad_manifest, tvodPayload.ad_manifest);
+
+    // Rejected Response.prototype.json() promises must propagate.
+    sandbox.badErr = new SyntaxError('Unexpected token');
+    await assert.rejects(
+      () => vm.runInContext('new Response(null, badErr).json()', sandbox),
+      { name: 'SyntaxError', message: 'Unexpected token' }
+    );
+  });
+
+  await t.test('google-ima preserves existing google namespace, respects existing AdsLoader, and dispatches clean AD_ERROR flows', async () => {
+    // Existing google.ima.AdsLoader must not be overwritten.
+    const existingLoader = function ExistingLoader() {};
+    const existingSandbox = runScriptlet('googleIma', [], {
+      google: { cast: { ok: true }, ima: { AdsLoader: existingLoader } }
+    });
+    assert.strictEqual(existingSandbox.google.ima.AdsLoader, existingLoader);
+    assert.strictEqual(existingSandbox.google.cast.ok, true);
+
+    const sandbox = runScriptlet('googleIma', [], { google: { cast: { ok: true } } });
+    assert.strictEqual(sandbox.google.cast.ok, true);
+
+    const mgrResult = await vm.runInContext(`new Promise((resolve) => {
+      const ima = window.google.ima;
+      const loader = new ima.AdsLoader(new ima.AdDisplayContainer({}, {}));
+      const events = [];
+      const ignored = () => events.push('should-not-fire');
+      loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, ignored);
+      loader.removeEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, ignored);
+      loader.addEventListener(ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, (evt) => {
+        const mgr = evt.getAdsManager();
+        mgr.setVolume(0.25);
+        mgr.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, (errEvt) => {
+          events.push(errEvt.getError().getErrorCode());
+          resolve({
+            volume: mgr.getVolume(),
+            cuePoints: mgr.getCuePoints(),
+            remaining: mgr.getRemainingTime(),
+            events
+          });
+        });
+        mgr.init(640, 360);
+        mgr.start();
+      });
+      loader.requestAds(new ima.AdsRequest(), {});
+    })`, sandbox);
+    assert.deepStrictEqual(plain(mgrResult), {
+      volume: 0.25,
+      cuePoints: [],
+      remaining: 0,
+      events: [1009]
+    });
+
+    // Fallback AD_ERROR when no ADS_MANAGER_LOADED listener is registered.
+    const fallbackCode = await vm.runInContext(`new Promise((resolve) => {
+      const ima = window.google.ima;
+      const loader = new ima.AdsLoader(new ima.AdDisplayContainer({}, {}));
+      loader.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, (errEvt) => {
+        resolve(errEvt.getError().getErrorCode());
+      });
+      loader.requestAds(new ima.AdsRequest(), {});
+    })`, sandbox);
+    assert.strictEqual(fallbackCode, 1009);
+  });
+
+  await t.test('gumgum-hls-unwrap unwraps GumGum fetch/XHR playlists, preserves metadata, real keys, and non-matching URLs', async () => {
+    const segUrl = 'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000035.ts';
+    const wrapped = [
+      '#EXTM3U',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/1/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(segUrl)}`,
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts'
+    ].join('\n');
+    const expected = [
+      '#EXTM3U',
+      '#EXTINF:10.01,',
+      segUrl,
+      '#EXTINF:10.01,',
+      'https://dove-cineverse.cdn-gc.matchpoint.tv/cinedigm/1000000062932/hls/media/375_000036.ts'
+    ].join('\n');
+    const encryptedWrapped = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="https://example.com/key"',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:10.01,',
+      `https://ssai.gumgum.com/gs/segment/ad3/id/cineverse/1/0/35/0/0/segment/video/1?gg.content=${encodeURIComponent(segUrl)}`,
+      '#EXT-X-DISCONTINUITY'
+    ].join('\n');
+    const unsafeWrapped = [
+      '#EXTM3U',
+      '#EXTINF:10.01,',
+      'https://ssai.gumgum.com/gs/segment/ad3/id/1?gg.content=javascript%3Aalert(1)',
+      '#EXTINF:10.01,',
+      'https://ssai.gumgum.com/gs/segment/ad3/id/2?gg.content=https%3A%2F%2Fssai.gumgum.com%2Floop'
+    ].join('\n');
+
+    class MockResponse {
+      constructor(body, init = {}) {
+        this._body = body;
+        this.status = init.status || 200;
+        this.statusText = init.statusText || 'OK';
+        this.headers = init.headers || {};
+        this.url = init.url || '';
+      }
+      clone() { return new MockResponse(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+      text() { return Promise.resolve(this._body); }
+    }
+    class MockXHR {
+      constructor() { this.readyState = 0; this.responseType = ''; this._ls = []; }
+      open(method, url) { this._url = url; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send(body) {
+        this.readyState = 4;
+        this.responseText = body;
+        this.response = body;
+        for (const fn of this._ls) fn();
+      }
+    }
+    MockXHR.DONE = 4;
+    const origFetch = function fetch(url) {
+      if (url.includes('encrypted')) return Promise.resolve(new MockResponse(encryptedWrapped, { url }));
+      if (url.includes('unsafe')) return Promise.resolve(new MockResponse(unsafeWrapped, { url }));
+      return Promise.resolve(new MockResponse(wrapped, { url }));
+    };
+    const origFetchToString = origFetch.toString();
+    const origXhrToString = MockXHR.toString();
+
+    const sandbox = runScriptlet('gumgumHlsUnwrap', [], {
+      URL,
+      Response: MockResponse,
+      fetch: origFetch,
+      XMLHttpRequest: MockXHR
+    });
+    assert.strictEqual(vm.runInContext('window.fetch.name', sandbox), 'fetch');
+    assert.strictEqual(vm.runInContext('window.fetch.toString()', sandbox), origFetchToString);
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.name', sandbox), 'MockXHR');
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.toString()', sandbox), origXhrToString);
+    assert.strictEqual(vm.runInContext('window.XMLHttpRequest.DONE', sandbox), 4);
+
+    // fetch unwraps matching playlist and preserves resp.url
+    const fetchOut = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/api/cine-media/playlist?f=1").then(async r => ({ text: await r.text(), url: r.url }))',
+      sandbox
+    );
+    assert.strictEqual(fetchOut.text, expected);
+    assert.strictEqual(fetchOut.url, 'https://streaming.cineverse.com/api/cine-media/playlist?f=1');
+
+    // non-playlist fetch stays untouched
+    const nonPlaylist = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/api/other").then(r => r.text())',
+      sandbox
+    );
+    assert.strictEqual(nonPlaylist, wrapped);
+
+    // real AES-128 key keeps #EXT-X-KEY:METHOD=NONE intact while still unwrapping URI
+    const encOut = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/encrypted.m3u8").then(r => r.text())',
+      sandbox
+    );
+    assert.ok(encOut.includes('#EXT-X-KEY:METHOD=NONE'));
+    assert.ok(encOut.includes(segUrl));
+    assert.ok(!encOut.includes('ssai.gumgum.com'));
+
+    // unsafe/looping gg.content targets are ignored cleanly
+    const unsafeOut = await vm.runInContext(
+      'window.fetch("https://streaming.cineverse.com/unsafe.m3u8").then(r => r.text())',
+      sandbox
+    );
+    assert.strictEqual(unsafeOut, unsafeWrapped);
+
+    // XHR reuse across open() clears prior response overrides
+    sandbox.wrappedBody = wrapped;
+    sandbox.plainBody = '#EXTM3U\n#EXTINF:10,\nhttps://cdn.example/a.ts';
+    const reused = plain(vm.runInContext(`(() => {
+      const x = new XMLHttpRequest();
+      x.open('GET', '/api/cine-media/playlist?f=gumgum');
+      x.send(wrappedBody);
+      const first = x.responseText;
+      x.open('GET', '/api/other');
+      x.send(plainBody);
+      return { first, second: x.responseText };
+    })()`, sandbox));
+    assert.strictEqual(reused.first, expected);
+    assert.strictEqual(reused.second, '#EXTM3U\n#EXTINF:10,\nhttps://cdn.example/a.ts');
+  });
+
+  await t.test('videojs-no-ads skips contrib-ads waits via direct or ancestor player and re-applies on contentchanged', async () => {
+    const listeners = new Map();
+    const doc = {
+      addEventListener(type, fn, capture) {
+        assert.strictEqual(capture, true, `listener for ${type} should be capture-phase`);
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, target) {
+        for (const fn of listeners.get(type) || []) fn({ target });
+      }
+    };
+    runScriptlet('videojsNoAds', [], { document: doc });
+
+    assert.deepStrictEqual([...listeners.keys()].sort(), ['ended', 'loadstart', 'play']);
+
+    const makeMockPlayer = (adsOverrides = {}) => {
+      const triggers = [];
+      const handlers = new Map();
+      const player = {
+        ads: {
+          settings: { timeout: 5000 },
+          nopreroll_: false,
+          nopostroll_: false,
+          inAdBreak: () => false,
+          isContentResuming: () => false,
+          ...adsOverrides
+        },
+        on(type, fn) {
+          if (!handlers.has(type)) handlers.set(type, []);
+          handlers.get(type).push(fn);
+        },
+        trigger(type) {
+          triggers.push(type);
+          if (type === 'nopreroll') this.ads.nopreroll_ = true;
+          if (type === 'nopostroll') this.ads.nopostroll_ = true;
+          if (type === 'contentchanged') {
+            this.ads.nopreroll_ = false;
+            this.ads.nopostroll_ = false;
+          }
+          for (const fn of handlers.get(type) || []) fn();
+        },
+        get triggers() { return triggers; },
+        get contentChangedListenerCount() { return (handlers.get('contentchanged') || []).length; }
+      };
+      return player;
+    };
+
+    // Direct target.player on loadstart, no duplicate triggers on play/ended when flags remain set
+    const directPlayer = makeMockPlayer();
+    const directVideo = { player: directPlayer };
+    doc.dispatch('loadstart', directVideo);
+    doc.dispatch('play', directVideo);
+    doc.dispatch('ended', directVideo);
+    assert.strictEqual(directPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(directPlayer.ads.settings.postrollTimeout, 0);
+    assert.strictEqual(directPlayer.ads.nopreroll_, true);
+    assert.strictEqual(directPlayer.ads.nopostroll_, true);
+    assert.deepStrictEqual(directPlayer.triggers, ['nopreroll', 'nopostroll']);
+    assert.strictEqual(directPlayer.contentChangedListenerCount, 1);
+
+    // contentchanged resets flags and re-applies cleanly without double-hooking
+    directPlayer.trigger('contentchanged');
+    await Promise.resolve();
+    assert.strictEqual(directPlayer.ads.nopreroll_, true);
+    assert.strictEqual(directPlayer.ads.nopostroll_, true);
+    assert.deepStrictEqual(directPlayer.triggers, [
+      'nopreroll', 'nopostroll', 'contentchanged', 'nopreroll', 'nopostroll'
+    ]);
+    assert.strictEqual(directPlayer.contentChangedListenerCount, 1);
+
+    // Ancestor <video-js> resolution via closest('video-js, .video-js')
+    const ancestorPlayer = makeMockPlayer();
+    const nestedVideo = { closest: (sel) => (sel === 'video-js, .video-js' ? { player: ancestorPlayer } : null) };
+    doc.dispatch('play', nestedVideo);
+    assert.strictEqual(ancestorPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(ancestorPlayer.ads.settings.postrollTimeout, 0);
+    assert.deepStrictEqual(ancestorPlayer.triggers, ['nopreroll', 'nopostroll']);
+
+    // Uninitialized contrib-ads plugin function and players without ads are untouched
+    const uninitPlayer = { ads() {}, trigger() { throw new Error('must not trigger'); }, on() { throw new Error('must not hook'); } };
+    const noAdsPlayer = { trigger() { throw new Error('must not trigger'); }, on() { throw new Error('must not hook'); } };
+    doc.dispatch('loadstart', { player: uninitPlayer });
+    doc.dispatch('loadstart', { player: noAdsPlayer });
+
+    // Does not trigger nopreroll/nopostroll while inAdBreak() or isContentResuming() is true
+    const inBreakPlayer = makeMockPlayer({ inAdBreak: () => true });
+    doc.dispatch('loadstart', { player: inBreakPlayer });
+    assert.deepStrictEqual(inBreakPlayer.triggers, []);
+    assert.strictEqual(inBreakPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(inBreakPlayer.ads.settings.postrollTimeout, 0);
+
+    const resumingPlayer = makeMockPlayer({ isContentResuming: () => true });
+    doc.dispatch('ended', { player: resumingPlayer });
+    assert.deepStrictEqual(resumingPlayer.triggers, []);
+    assert.strictEqual(resumingPlayer.ads.settings.prerollTimeout, 0);
+    assert.strictEqual(resumingPlayer.ads.settings.postrollTimeout, 0);
   });
 
   await t.test('spoof-css spoofs camelCase and kebab-case computed style reads for hyphenated properties', () => {

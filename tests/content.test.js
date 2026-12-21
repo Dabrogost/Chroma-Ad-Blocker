@@ -626,6 +626,38 @@ test('Content script generic functionality', async (t) => {
     }
   });
 
+  await t.test('Filmzie retains ad bait while scoped cosmetics and Zapper still work', async () => {
+    for (const hostname of ['filmzie.com', 'www.filmzie.com', 'notfilmzie.com']) {
+      const sandbox = createSandbox(null, {
+        location: { hostname, href: `https://${hostname}/` },
+        storage: {
+          HIDE_SELECTORS: ['.pub300x250', '.text-ad'],
+          subscriptionCosmeticRules: [
+            { domains: null, selector: '.generic-bait', isException: false },
+            { domains: ['filmzie.com'], selector: '[id^="div-gpt-"]', isException: false }
+          ],
+          localCosmeticRules: [{ domain: hostname, selector: '#user-picked-ad', source: 'zapper', enabled: true }]
+        }
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      const css = sandbox.document.adoptedStyleSheets.map(sheet => sheet.content).join('\n');
+      const bait = createMockElement();
+      bait.nodeType = 1;
+      bait.id = 'ad-slot-bait';
+      sandbox.removeLeftoverAdContainers(bait);
+      if (hostname === 'notfilmzie.com') {
+        assert.match(css, /\.pub300x250/);
+        assert.match(css, /\.generic-bait/);
+        assert.strictEqual(bait.removed, true);
+      } else {
+        assert.doesNotMatch(css, /\.pub300x250|\.text-ad|\.generic-bait/);
+        assert.match(css, /\[id\^="div-gpt-"\]/);
+        assert.strictEqual(bait.removed, undefined);
+      }
+      assert.match(css, /#user-picked-ad/);
+    }
+  });
+
   await t.test('disabled cosmetic mode does not hide or count optional cosmetic sections', async (st) => {
     const shortsShelf = createMockElement();
     const sandbox = createSandbox((doc) => {

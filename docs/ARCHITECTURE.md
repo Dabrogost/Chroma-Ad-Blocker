@@ -144,7 +144,7 @@ Both sources are synchronized as desired runtime state. Master protection off un
 
 Key capabilities include:
 
-- **JSON Pruning**: Uses strict dot-notation path pruning (`json-prune`) to intercept and clean dynamic data payloads in `JSON.parse` calls.
+- **JSON Pruning**: Uses strict dot-notation path pruning (`json-prune`) to intercept and clean dynamic data payloads in `JSON.parse` and `Response.prototype.json` calls.
 - **Regex Translation**: Includes a pre-processor that translates uBO network-style patterns, such as `||example.com^`, into optimized JavaScript RegExp strings for runtime matching.
 - **Flexible Execution Timing**: Supports explicit timing flags (`document_start`, `document_idle`, `document_end`) so scriptlets execute at the right lifecycle moment. Critical API tampering defaults to `document_start`.
 - **Broad Compatibility**: Supports scriptlets including `abort-on-property-read`, `set-constant`, `prevent-fetch`, and `no-eval-if`.
@@ -186,8 +186,6 @@ Recipe behavior loads inert and activates only after the trusted bridge reports 
 ### Layer 7: Dynamic Ad Acceleration (yt_handler.js)
 
 Dynamic Ad Acceleration is an optional YouTube fallback. It ships off by default, detects active ads, and accelerates them at a configurable speed (`x4`, `x8`, `x12`, or `x16`, default `x8`) while synchronizing with a custom overlay to deliver a smoother transition. It may run alongside stripping and handle ads that still reach playback; it is not conditional on stripping being disabled.
-
-The source tree contains `prm_handler.js`, but the manifest does not register it or its supporting media bridge on Amazon or Prime Video pages. It is not an active release feature.
 
 Twitch uses server-side ad insertion and does not support this acceleration path.
 

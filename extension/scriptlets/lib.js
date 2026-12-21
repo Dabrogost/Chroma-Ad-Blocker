@@ -1922,6 +1922,983 @@ export function m3uPrune(args) {
   Object.defineProperty(window, 'XMLHttpRequest', { value: PatchedXHR, writable: true, configurable: true });
 }
 
+/**
+ * Removes matching <Period> elements from static multi-period MPEG-DASH (.mpd)
+ * manifests fetched via window.fetch or XMLHttpRequest, retiming surviving
+ * periods contiguously from PT0S and updating MPD mediaPresentationDuration.
+ * Leaves dynamic live manifests untouched.
+ * args[0]: period match pattern — string or /regex/
+ * args[1]: (optional) manifest URL pattern — string or /regex/ (defaults to /\.mpd(?:\?|$)/i)
+ */
+export function mpdPrune(args) {
+  const needle = args && args[0];
+  const urlPattern = args && args[1];
+  if (!needle) return;
+
+  const parseRegexLiteral = (p) => {
+    if (typeof p !== 'string' || p.length < 2 || p[0] !== '/') return null;
+    let esc = false;
+    let inClass = false;
+    let unclosedBracket = false;
+    let closeIdx = -1;
+    for (let i = 1; i < p.length; i++) {
+      const ch = p[i];
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (inClass) { if (ch === ']') inClass = false; continue; }
+      if (ch === '[' && !unclosedBracket) {
+        let e2 = false;
+        let hasClose = false;
+        for (let j = i + 1; j < p.length; j++) {
+          if (e2) { e2 = false; continue; }
+          if (p[j] === '\\') { e2 = true; continue; }
+          if (p[j] === ']') { hasClose = true; break; }
+        }
+        if (hasClose) { inClass = true; continue; }
+        unclosedBracket = true;
+      }
+      if (ch === '/') { closeIdx = i; break; }
+    }
+    if (closeIdx <= 1 || closeIdx !== p.lastIndexOf('/')) return null;
+    const body = p.slice(1, closeIdx);
+    const flags = p.slice(closeIdx + 1);
+    if (!/^[dgimsuvy]*$/.test(flags)) return null;
+    if (flags && /^[A-Za-z0-9_-]+$/.test(body) && !/^(?:i|g|gi|ig)$/.test(flags)) return null;
+    return [body, flags];
+  };
+
+  const compile = (p) => {
+    if (!p) return null;
+    const regexParts = parseRegexLiteral(p);
+    if (regexParts) {
+      try { return new RegExp(regexParts[0], regexParts[1].replace(/[gy]/g, '')); } catch (e) { return null; }
+    }
+    return new RegExp(String(p).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  };
+
+  const needleRe = compile(needle);
+  const urlRe = urlPattern ? compile(urlPattern) : null;
+  if (!needleRe || (urlPattern && !urlRe)) return;
+
+  const isMpdUrl = (url) => {
+    const u = String(url || '');
+    if (urlRe) return urlRe.test(u);
+    return /\.mpd(?:\?|$)/i.test(u);
+  };
+
+  const parseIsoDuration = (str) => {
+    if (typeof str !== 'string') return null;
+    const m = /^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(str.trim());
+    if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return null;
+    const total = (m[1] ? Number(m[1]) * 3600 : 0) +
+                  (m[2] ? Number(m[2]) * 60 : 0) +
+                  (m[3] ? Number(m[3]) : 0);
+    return Number.isFinite(total) && total >= 0 ? total : null;
+  };
+
+  const formatIsoDuration = (sec) => sec === 0 ? 'PT0S' : 'PT' + sec.toFixed(3) + 'S';
+
+  const pruneMpd = (text) => {
+    if (typeof text !== 'string' || !text.includes('<MPD')) return text;
+    const mpdOpenMatch = /<MPD\b[^>]*>/i.exec(text);
+    if (!mpdOpenMatch || !/\btype\s*=\s*["']static["']/i.test(mpdOpenMatch[0])) return text;
+
+    const periodRe = /<Period\b[^>]*>[\s\S]*?<\/Period>/gi;
+    const matches = [];
+    let match;
+    while ((match = periodRe.exec(text)) !== null) {
+      matches.push({ start: match.index, end: match.index + match[0].length, xml: match[0] });
+    }
+    if (matches.length === 0) return text;
+
+    let removedCount = 0;
+    let keptCount = 0;
+    const replacements = [];
+    let cursor = 0;
+
+    for (let i = 0; i < matches.length; i++) {
+      const item = matches[i];
+      if (needleRe.test(item.xml)) {
+        removedCount++;
+        replacements.push({ start: item.start, end: item.end, xml: '' });
+        continue;
+      }
+      const openMatch = /^<Period\b[^>]*>/i.exec(item.xml);
+      if (!openMatch) return text;
+      const openTag = openMatch[0];
+      const durMatch = /\bduration\s*=\s*["']([^"']+)["']/i.exec(openTag);
+      const dur = durMatch ? parseIsoDuration(durMatch[1]) : null;
+      if (dur === null) return text;
+
+      const startAttrValue = formatIsoDuration(cursor);
+      const updatedOpenTag = /\bstart\s*=\s*["'][^"']*["']/i.test(openTag)
+        ? openTag.replace(/\bstart\s*=\s*["'][^"']*["']/i, 'start="' + startAttrValue + '"')
+        : openTag.slice(0, -1) + ' start="' + startAttrValue + '">';
+
+      replacements.push({
+        start: item.start,
+        end: item.end,
+        xml: updatedOpenTag + item.xml.slice(openTag.length)
+      });
+      cursor += dur;
+      keptCount++;
+    }
+
+    if (removedCount === 0 || keptCount === 0) return text;
+
+    let out = '';
+    let pos = 0;
+    for (let i = 0; i < replacements.length; i++) {
+      const rep = replacements[i];
+      out += text.slice(pos, rep.start) + rep.xml;
+      pos = rep.end;
+    }
+    out += text.slice(pos);
+
+    const nextTotal = formatIsoDuration(cursor);
+    out = out.replace(/<MPD\b[^>]*>/i, (mpdTag) => {
+      if (/\bmediaPresentationDuration\s*=\s*["'][^"']*["']/i.test(mpdTag)) {
+        return mpdTag.replace(
+          /\bmediaPresentationDuration\s*=\s*["'][^"']*["']/i,
+          'mediaPresentationDuration="' + nextTotal + '"'
+        );
+      }
+      return mpdTag;
+    });
+
+    return out;
+  };
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    const wrappedFetch = function(input, init) {
+      const url = typeof input === 'string'
+        ? input
+        : (input && typeof input.url === 'string'
+            ? input.url
+            : (input && typeof input.href === 'string' ? input.href : ''));
+      const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      const promise = origFetch.apply(this, arguments);
+      if (method !== 'GET' || !isMpdUrl(url)) return promise;
+      return promise.then((resp) => {
+        try {
+          if (!resp || resp.ok === false || typeof resp.clone !== 'function') return resp;
+          return resp.clone().text().then((text) => {
+            const pruned = pruneMpd(text);
+            if (pruned === text) return resp;
+            let headers = resp.headers;
+            if (typeof Headers === 'function' && resp.headers) {
+              try {
+                const clonedHeaders = new Headers(resp.headers);
+                clonedHeaders.delete('content-length');
+                clonedHeaders.delete('content-encoding');
+                headers = clonedHeaders;
+              } catch (_) {}
+            }
+            const next = new Response(pruned, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers
+            });
+            if (resp.url) {
+              try { Object.defineProperty(next, 'url', { value: resp.url, configurable: true }); } catch (_) {}
+            }
+            return next;
+          }).catch(() => resp);
+        } catch (e) { return resp; }
+      });
+    };
+    try { Object.defineProperty(wrappedFetch, 'name', { value: origFetch.name || 'fetch', configurable: true }); } catch (e) {}
+    if (typeof origFetch.length === 'number') {
+      try { Object.defineProperty(wrappedFetch, 'length', { value: origFetch.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedFetch.toString = () => origFetch.toString(); } catch (e) {}
+    window.fetch = wrappedFetch;
+  }
+
+  const OrigXHR = window.XMLHttpRequest;
+  if (typeof OrigXHR === 'function') {
+    function PatchedXHR() {
+      const xhr = new OrigXHR();
+      let watchedMethod = 'GET';
+      let watchedUrl = '';
+      let responseOverridden = false;
+      const nativeOpen = xhr.open;
+      const origOpen = nativeOpen.bind(xhr);
+      xhr.open = function(method, url) {
+        if (responseOverridden) {
+          delete xhr.responseText;
+          delete xhr.response;
+          responseOverridden = false;
+        }
+        watchedMethod = String(method || 'GET').toUpperCase();
+        watchedUrl = String(url || '');
+        return origOpen.apply(xhr, arguments);
+      };
+      try { Object.defineProperty(xhr.open, 'name', { value: nativeOpen.name || 'open', configurable: true }); } catch (e) {}
+      xhr.open.toString = () => nativeOpen.toString();
+      xhr.addEventListener('readystatechange', function() {
+        if (xhr.readyState !== 4 || watchedMethod !== 'GET' || !isMpdUrl(watchedUrl)) return;
+        if (typeof xhr.status === 'number' && xhr.status !== 0 && (xhr.status < 200 || xhr.status >= 300)) return;
+        try {
+          if (!xhr.responseType || xhr.responseType === 'text') {
+            const text = xhr.responseText;
+            const pruned = pruneMpd(text);
+            if (pruned === text) return;
+            responseOverridden = true;
+            Object.defineProperty(xhr, 'responseText', { value: pruned, configurable: true });
+            Object.defineProperty(xhr, 'response',     { value: pruned, configurable: true });
+          } else if (xhr.responseType === 'arraybuffer') {
+            const buf = xhr.response;
+            const isAb = buf instanceof ArrayBuffer || Object.prototype.toString.call(buf) === '[object ArrayBuffer]';
+            if (!isAb || typeof TextDecoder !== 'function' || typeof TextEncoder !== 'function') return;
+            const text = new TextDecoder('utf-8').decode(buf);
+            const pruned = pruneMpd(text);
+            if (pruned === text) return;
+            const encodedBuf = new TextEncoder().encode(pruned).buffer;
+            responseOverridden = true;
+            Object.defineProperty(xhr, 'response', { value: encodedBuf, configurable: true });
+          }
+        } catch (e) {}
+      });
+      return xhr;
+    }
+    PatchedXHR.prototype = OrigXHR.prototype;
+    try { Object.setPrototypeOf(PatchedXHR, OrigXHR); } catch (e) {}
+    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
+      if (key in OrigXHR) {
+        try {
+          Object.defineProperty(PatchedXHR, key, {
+            value: OrigXHR[key],
+            writable: false,
+            enumerable: true,
+            configurable: true
+          });
+        } catch (e) {}
+      }
+    }
+    try { Object.defineProperty(PatchedXHR, 'name', { value: OrigXHR.name || 'XMLHttpRequest', configurable: true }); } catch (e) {}
+    PatchedXHR.toString = () => OrigXHR.toString();
+    Object.defineProperty(window, 'XMLHttpRequest', { value: PatchedXHR, writable: true, configurable: true });
+  }
+}
+
+/**
+ * Synchronizes Pluto TV VOD v3/session.json responses after ad periods are pruned
+ * from the static DASH manifest. Clears adBreaks, removes creative and trailing
+ * promo/bumper clips, and re-chains surviving content clips contiguously from
+ * streamStartTime. Leaves Live TV (streamType === 'channel') untouched.
+ */
+export function plutoVodSession() {
+  if (typeof Response !== 'function' || !Response.prototype || typeof Response.prototype.json !== 'function') {
+    return;
+  }
+
+  const cleanSession = (result) => {
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      Array.isArray(result) ||
+      !result.streamInfo ||
+      result.streamInfo.streamType !== 'episode' ||
+      !Array.isArray(result.adBreaks)
+    ) {
+      return result;
+    }
+
+    try {
+      result.adBreaks = [];
+      if (Array.isArray(result.clips) && result.clips.length > 0) {
+        const primary = result.clips.find(c => c && c.type === 'clip');
+        const primaryClipId = primary && primary.clipID ? primary.clipID : null;
+        const filtered = result.clips.filter(clip => {
+          if (!clip || typeof clip !== 'object') return false;
+          if (clip.type === 'creative') return false;
+          if (
+            primaryClipId &&
+            clip.clipID &&
+            clip.clipID !== primaryClipId &&
+            /(?:promo|bumper)/i.test(String(clip.name || ''))
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (filtered.length > 0) {
+          result.clips = filtered;
+          const baseMs = typeof result.streamStartTime === 'string' ? Date.parse(result.streamStartTime) : NaN;
+          if (Number.isFinite(baseMs)) {
+            let cursor = baseMs;
+            for (let i = 0; i < result.clips.length; i++) {
+              const clip = result.clips[i];
+              const origStart = Date.parse(clip.startTime);
+              const origEnd = Date.parse(clip.endTime);
+              if (Number.isFinite(origStart) && Number.isFinite(origEnd) && origEnd >= origStart) {
+                const dur = origEnd - origStart;
+                clip.startTime = new Date(cursor).toISOString();
+                clip.endTime = new Date(cursor + dur).toISOString();
+                cursor += dur;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return result;
+  };
+
+  const origResponseJson = Response.prototype.json;
+  const wrappedJson = function() {
+    const result = origResponseJson.apply(this, arguments);
+    return result && typeof result.then === 'function'
+      ? result.then(cleanSession)
+      : cleanSession(result);
+  };
+  try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+  if (typeof origResponseJson.length === 'number') {
+    try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+  }
+  try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+  try {
+    Object.defineProperty(Response.prototype, 'json', {
+      value: wrappedJson,
+      writable: true,
+      configurable: true
+    });
+  } catch (_) {
+    try { Response.prototype.json = wrappedJson; } catch (__) {}
+  }
+}
+
+
+/**
+ * Disables VOD SSAI ad insertion and pause ads on Sling TV /stream/auth JSON
+ * responses by rewriting ssai_manifest to match ad-free VOD responses
+ * (dai_vod_enable=false, removing supports_slot_template), clearing
+ * ad_manifest, and disabling qvt.playback_info.dai_vod_enable / ad_info.
+ * Leaves Live TV and DVR streams untouched.
+ */
+export function slingVodSsai() {
+  const HOST_RE = /^(?:[a-z0-9-]+\.)*(?:movetv\.com|dishtech\.org)$/i;
+  const VOD_PATH_RE = /^\/manifest\/vod\//i;
+  const VOD_TYPE_RE = /^(?:svod|tvod|vod)$/i;
+
+  const cleanStreamAuth = (result) => {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+    if (typeof result.ssai_manifest !== 'string') return result;
+
+    try {
+      const url = new URL(result.ssai_manifest);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return result;
+      if (!HOST_RE.test(url.hostname)) return result;
+      if (!VOD_PATH_RE.test(url.pathname)) return result;
+
+      const qvt = result.qvt && typeof result.qvt === 'object' && !Array.isArray(result.qvt)
+        ? result.qvt
+        : null;
+      const playbackInfo = qvt && qvt.playback_info && typeof qvt.playback_info === 'object' && !Array.isArray(qvt.playback_info)
+        ? qvt.playback_info
+        : null;
+      if (playbackInfo && typeof playbackInfo.content_type === 'string' && !VOD_TYPE_RE.test(playbackInfo.content_type)) {
+        return result;
+      }
+
+      url.searchParams.delete('supports_slot_template');
+      url.searchParams.set('dai_vod_enable', 'false');
+      result.ssai_manifest = url.toString();
+
+      if (Object.prototype.hasOwnProperty.call(result, 'ad_manifest')) {
+        result.ad_manifest = null;
+      }
+      if (playbackInfo) {
+        playbackInfo.dai_vod_enable = false;
+        delete playbackInfo.ad_info;
+      }
+    } catch (_) {}
+
+    return result;
+  };
+
+  const origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    return cleanStreamAuth(origParse.call(this, text, reviver));
+  };
+  try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
+  JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      return result && typeof result.then === 'function'
+        ? result.then(cleanStreamAuth)
+        : cleanStreamAuth(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
+}
+
+
+/**
+ * Provides a minimal Google IMA SDK stub when ima3.js is blocked so players
+ * like videojs-ima initialize cleanly, receive an AdsManager, and immediately
+ * exit preroll via AD_ERROR without throwing ReferenceError: google is not
+ * defined or hanging videojs-contrib-ads.
+ */
+export function googleIma() {
+  const google = (window.google && typeof window.google === 'object')
+    ? window.google
+    : (window.google = {});
+  if (google.ima && typeof google.ima.AdsLoader === 'function') return;
+
+  const noop = () => {};
+
+  class ImaSdkSettings {
+    setLocale() {}
+    setVpaidMode() {}
+    setDisableFlashAds() {}
+    setDisableCustomPlaybackForIOS10Plus() {}
+    setPpid() {}
+    setFeatureFlags() {}
+    setNumRedirects() {}
+    setPlayerType() {}
+    setPlayerVersion() {}
+    setAutoPlayAdBreaks() {}
+    setCompanionBackfill() {}
+    setCookiesEnabled() {}
+    setSessionId() {}
+    getLocale() { return 'en'; }
+    getVpaidMode() { return ImaSdkSettings.VpaidMode.ENABLED; }
+    getCompanionBackfill() { return ImaSdkSettings.CompanionBackfillMode.ALWAYS; }
+    isCookiesEnabled() { return false; }
+  }
+  ImaSdkSettings.VpaidMode = { DISABLED: 0, ENABLED: 1, INSECURE: 2 };
+  ImaSdkSettings.CompanionBackfillMode = { ALWAYS: 'always', ON_MASTER_AD: 'on_master_ad' };
+
+  const settings = new ImaSdkSettings();
+  const ViewMode = { NORMAL: 'normal', FULLSCREEN: 'fullscreen' };
+
+  class AdError {
+    constructor(type, code, vastCode, message) {
+      this._type = type;
+      this._code = code;
+      this._vastCode = vastCode;
+      this._message = message;
+    }
+    getType() { return this._type; }
+    getErrorCode() { return this._code; }
+    getVastErrorCode() { return this._vastCode; }
+    getMessage() { return this._message; }
+    toString() { return `AdError ${this._code}: ${this._message}`; }
+  }
+
+  class AdErrorEvent {
+    constructor(error, userRequestContext) {
+      this._error = error;
+      this._userRequestContext = userRequestContext;
+    }
+    getError() { return this._error; }
+    getUserRequestContext() { return this._userRequestContext; }
+  }
+  AdErrorEvent.Type = { AD_ERROR: 'adError' };
+
+  const AdEvent = {
+    Type: {
+      LOADED: 'loaded',
+      STARTED: 'start',
+      COMPLETE: 'complete',
+      ALL_ADS_COMPLETED: 'allAdsCompleted',
+      CONTENT_PAUSE_REQUESTED: 'contentPauseRequested',
+      CONTENT_RESUME_REQUESTED: 'contentResumeRequested',
+      SKIPPED: 'skip',
+      AD_BREAK_READY: 'adBreakReady',
+      CLICK: 'click',
+      FIRST_QUARTILE: 'firstQuartile',
+      MIDPOINT: 'midpoint',
+      THIRD_QUARTILE: 'thirdQuartile',
+      PAUSED: 'pause',
+      RESUMED: 'resume',
+      USER_CLOSE: 'userClose',
+      VOLUME_CHANGED: 'volumeChange',
+      VOLUME_MUTED: 'mute',
+      AD_BUFFERING: 'adBuffering',
+      AD_PROGRESS: 'adProgress',
+      DURATION_CHANGE: 'durationChange',
+      IMPRESSION: 'impression',
+      LINEAR_CHANGED: 'linearChanged',
+      LOG: 'log',
+      SKIPPABLE_STATE_CHANGED: 'skippableStateChanged'
+    }
+  };
+
+  class AdDisplayContainer {
+    initialize() {}
+    destroy() {}
+  }
+
+  class AdsRequest {}
+  class AdsRenderingSettings {}
+
+  const dispatch = (listeners, type, evt) => {
+    const set = listeners.get(type);
+    if (!set) return false;
+    let called = false;
+    for (const fn of Array.from(set)) {
+      if (typeof fn !== 'function') continue;
+      called = true;
+      try { fn(evt); } catch (_) {}
+    }
+    return called;
+  };
+
+  const addListener = (listeners, type, fn) => {
+    if (typeof fn !== 'function') return;
+    let set = listeners.get(type);
+    if (!set) {
+      set = new Set();
+      listeners.set(type, set);
+    }
+    set.add(fn);
+  };
+
+  const removeListener = (listeners, type, fn) => {
+    const set = listeners.get(type);
+    if (set) set.delete(fn);
+  };
+
+  class AdsManager {
+    constructor() {
+      this._listeners = new Map();
+      this._volume = 1;
+    }
+    addEventListener(type, fn) { addListener(this._listeners, type, fn); }
+    removeEventListener(type, fn) { removeListener(this._listeners, type, fn); }
+    init() {}
+    stop() {}
+    pause() {}
+    resume() {}
+    skip() {}
+    discardAdBreak() {}
+    collapse() {}
+    resize() {}
+    destroy() {}
+    updateAdsRenderingSettings() {}
+    setVolume(v) { this._volume = v; }
+    getVolume() { return this._volume; }
+    getRemainingTime() { return 0; }
+    getCuePoints() { return []; }
+    isCustomClickTrackingUsed() { return false; }
+    isCustomPlaybackUsed() { return false; }
+    start() {
+      const evt = new AdErrorEvent(
+        new AdError('adPlayError', 1009, 1009, 'Ad playback skipped'),
+        {}
+      );
+      dispatch(this._listeners, AdErrorEvent.Type.AD_ERROR, evt);
+    }
+  }
+
+  class AdsManagerLoadedEvent {
+    constructor(adsManager, userRequestContext) {
+      this._adsManager = adsManager;
+      this._userRequestContext = userRequestContext;
+    }
+    getAdsManager() { return this._adsManager; }
+    getUserRequestContext() { return this._userRequestContext; }
+  }
+  AdsManagerLoadedEvent.Type = { ADS_MANAGER_LOADED: 'adsManagerLoaded' };
+
+  class AdsLoader {
+    constructor() {
+      this._listeners = new Map();
+    }
+    getSettings() { return settings; }
+    addEventListener(type, fn) { addListener(this._listeners, type, fn); }
+    removeEventListener(type, fn) { removeListener(this._listeners, type, fn); }
+    contentComplete() {}
+    destroy() {}
+    requestAds(_adsRequest, userRequestContext) {
+      const ctx = userRequestContext || {};
+      Promise.resolve().then(() => {
+        const loaded = new AdsManagerLoadedEvent(new AdsManager(), ctx);
+        const handled = dispatch(
+          this._listeners,
+          AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED,
+          loaded
+        );
+        if (!handled) {
+          const errEvt = new AdErrorEvent(
+            new AdError('adLoadError', 1009, 1009, 'Ad playback skipped'),
+            ctx
+          );
+          dispatch(this._listeners, AdErrorEvent.Type.AD_ERROR, errEvt);
+        }
+      });
+    }
+  }
+
+  noop();
+  google.ima = {
+    VERSION: '3.600.0',
+    settings,
+    ImaSdkSettings,
+    AdDisplayContainer,
+    AdsLoader,
+    AdsRequest,
+    AdsRenderingSettings,
+    AdsManager,
+    AdsManagerLoadedEvent,
+    AdErrorEvent,
+    AdError,
+    AdEvent,
+    ViewMode
+  };
+}
+
+
+/**
+ * Unwraps GumGum SSAI HLS segment URLs (`ssai.gumgum.com/...?gg.content=...`)
+ * back to their underlying content segment URLs and removes only the wrapper
+ * `#EXT-X-DISCONTINUITY` and `#EXT-X-KEY:METHOD=NONE` lines bordering those
+ * unwrapped blocks. Leaves unrelated discontinuities and real keys untouched.
+ */
+export function gumgumHlsUnwrap() {
+  const PLAYLIST_URL_RE = /\/api\/cine-media\/playlist\b|\.m3u8(?:\?|$)/i;
+  const GUMGUM_HOST_RE = /^(?:[a-z0-9-]+\.)*gumgum\.com$/i;
+  const KEY_NONE_RE = /^#EXT-X-KEY:METHOD=NONE\b/i;
+
+  const isPlaylistUrl = (url) => PLAYLIST_URL_RE.test(String(url || ''));
+
+  const isSkippableTagBeforeUri = (trimmed) =>
+    trimmed === '' ||
+    trimmed.startsWith('#EXTINF:') ||
+    KEY_NONE_RE.test(trimmed) ||
+    trimmed.startsWith('#EXT-X-BYTERANGE:') ||
+    trimmed.startsWith('#EXT-X-PROGRAM-DATE-TIME:');
+
+  const extractContentUrl = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+      if (!GUMGUM_HOST_RE.test(parsed.hostname)) return null;
+      const target = parsed.searchParams.get('gg.content');
+      if (!target || /[\r\n]/.test(target)) return null;
+      const targetUrl = new URL(target);
+      if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') return null;
+      if (GUMGUM_HOST_RE.test(targetUrl.hostname)) return null;
+      return targetUrl.toString();
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const unwrapPlaylist = (text) => {
+    if (
+      typeof text !== 'string' ||
+      !text.includes('#EXTM3U') ||
+      !text.includes('gumgum.com/') ||
+      !text.includes('gg.content=')
+    ) {
+      return text;
+    }
+
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const rawLines = text.split(/\r?\n/);
+    const hasRealKey = rawLines.some(
+      (line) => line.trim().startsWith('#EXT-X-KEY:') && !KEY_NONE_RE.test(line.trim())
+    );
+
+    const unwrappedLines = new Array(rawLines.length);
+    const wasUnwrapped = new Array(rawLines.length).fill(false);
+    let unwrappedCount = 0;
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const replacement = extractContentUrl(rawLines[i]);
+      if (replacement) {
+        unwrappedLines[i] = replacement;
+        wasUnwrapped[i] = true;
+        unwrappedCount++;
+      } else {
+        unwrappedLines[i] = rawLines[i];
+      }
+    }
+
+    if (unwrappedCount === 0) return text;
+
+    const nextUriUnwrapped = (startIdx) => {
+      for (let j = startIdx + 1; j < rawLines.length; j++) {
+        const trimmed = rawLines[j].trim();
+        if (isSkippableTagBeforeUri(trimmed)) continue;
+        if (trimmed.startsWith('#')) return false;
+        return wasUnwrapped[j];
+      }
+      return false;
+    };
+
+    const prevUriUnwrapped = (startIdx) => {
+      for (let j = startIdx - 1; j >= 0; j--) {
+        const trimmed = rawLines[j].trim();
+        if (trimmed === '') continue;
+        if (trimmed.startsWith('#')) return false;
+        return wasUnwrapped[j];
+      }
+      return false;
+    };
+
+    const out = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const trimmed = rawLines[i].trim();
+      if (trimmed === '#EXT-X-DISCONTINUITY' && (nextUriUnwrapped(i) || prevUriUnwrapped(i))) {
+        continue;
+      }
+      if (!hasRealKey && KEY_NONE_RE.test(trimmed) && nextUriUnwrapped(i)) {
+        continue;
+      }
+      out.push(unwrappedLines[i]);
+    }
+    return out.join(eol);
+  };
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input) {
+      const url = typeof input === 'string'
+        ? input
+        : (input && typeof input.url === 'string'
+            ? input.url
+            : (input && typeof input.href === 'string' ? input.href : ''));
+      const promise = origFetch.apply(this, arguments);
+      if (!isPlaylistUrl(url)) return promise;
+      return promise.then((resp) => {
+        try {
+          const clone = resp.clone();
+          return clone.text().then((text) => {
+            const nextText = unwrapPlaylist(text);
+            if (nextText === text) return resp;
+            const next = new Response(nextText, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: resp.headers
+            });
+            if (resp.url) {
+              try { Object.defineProperty(next, 'url', { value: resp.url, configurable: true }); } catch (_) {}
+            }
+            return next;
+          }).catch(() => resp);
+        } catch (e) { return resp; }
+      });
+    };
+    try { Object.defineProperty(window.fetch, 'name', { value: origFetch.name || 'fetch', configurable: true }); } catch (e) {}
+    window.fetch.toString = () => origFetch.toString();
+  }
+
+  const OrigXHR = window.XMLHttpRequest;
+  if (typeof OrigXHR === 'function') {
+    function PatchedXHR() {
+      const xhr = new OrigXHR();
+      let watchedUrl = '';
+      let responseOverridden = false;
+      const nativeOpen = xhr.open;
+      const origOpen = nativeOpen.bind(xhr);
+      xhr.open = function(method, url) {
+        if (responseOverridden) {
+          delete xhr.responseText;
+          delete xhr.response;
+          responseOverridden = false;
+        }
+        watchedUrl = String(url || '');
+        return origOpen.apply(xhr, arguments);
+      };
+      try { Object.defineProperty(xhr.open, 'name', { value: nativeOpen.name || 'open', configurable: true }); } catch (e) {}
+      xhr.open.toString = () => nativeOpen.toString();
+      xhr.addEventListener('readystatechange', function() {
+        if (xhr.readyState !== 4 || !isPlaylistUrl(watchedUrl)) return;
+        if (xhr.responseType && xhr.responseType !== 'text') return;
+        try {
+          const text = xhr.responseText;
+          const nextText = unwrapPlaylist(text);
+          if (nextText === text) return;
+          responseOverridden = true;
+          Object.defineProperty(xhr, 'responseText', { value: nextText, configurable: true });
+          Object.defineProperty(xhr, 'response',     { value: nextText, configurable: true });
+        } catch (e) {}
+      });
+      return xhr;
+    }
+    PatchedXHR.prototype = OrigXHR.prototype;
+    try { Object.setPrototypeOf(PatchedXHR, OrigXHR); } catch (e) {}
+    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
+      if (key in OrigXHR) {
+        try {
+          Object.defineProperty(PatchedXHR, key, {
+            value: OrigXHR[key],
+            writable: false,
+            enumerable: true,
+            configurable: true
+          });
+        } catch (e) {}
+      }
+    }
+    try { Object.defineProperty(PatchedXHR, 'name', { value: OrigXHR.name || 'XMLHttpRequest', configurable: true }); } catch (e) {}
+    PatchedXHR.toString = () => OrigXHR.toString();
+    Object.defineProperty(window, 'XMLHttpRequest', { value: PatchedXHR, writable: true, configurable: true });
+  }
+}
+
+
+/**
+ * Signals videojs-contrib-ads to skip preroll/postroll waits immediately
+ * (and zeros prerollTimeout/postrollTimeout) when ad schedules are blocked,
+ * without touching players that do not have contrib-ads initialized.
+ */
+export function videojsNoAds() {
+  if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
+
+  const hookedPlayers = new WeakSet();
+
+  const getPlayer = (target) => {
+    if (!target || typeof target !== 'object') return null;
+    try {
+      if (target.player && typeof target.player === 'object') return target.player;
+    } catch (e) {}
+    try {
+      if (typeof target.closest === 'function') {
+        const host = target.closest('video-js, .video-js');
+        if (host && host.player && typeof host.player === 'object') return host.player;
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const skipContribAds = (player) => {
+    if (!player || typeof player !== 'object') return;
+    let ads;
+    try { ads = player.ads; } catch (e) { return; }
+    if (!ads || typeof ads !== 'object') return;
+
+    try {
+      if (ads.settings && typeof ads.settings === 'object') {
+        ads.settings.prerollTimeout = 0;
+        ads.settings.postrollTimeout = 0;
+      }
+    } catch (e) {}
+
+    let inBreak = false;
+    let resuming = false;
+    try { inBreak = typeof ads.inAdBreak === 'function' && !!ads.inAdBreak(); } catch (e) {}
+    try { resuming = typeof ads.isContentResuming === 'function' && !!ads.isContentResuming(); } catch (e) {}
+
+    if (!inBreak && !resuming && typeof player.trigger === 'function') {
+      try {
+        if (!ads.nopreroll_) player.trigger('nopreroll');
+      } catch (e) {}
+      try {
+        if (!ads.nopostroll_) player.trigger('nopostroll');
+      } catch (e) {}
+    }
+
+    if (!hookedPlayers.has(player) && typeof player.on === 'function') {
+      hookedPlayers.add(player);
+      try {
+        player.on('contentchanged', () => {
+          skipContribAds(player);
+          Promise.resolve().then(() => skipContribAds(player));
+        });
+      } catch (e) {}
+    }
+  };
+
+  const onMediaEvent = (event) => {
+    const player = getPlayer(event && event.target);
+    if (player) skipContribAds(player);
+  };
+
+  document.addEventListener('loadstart', onMediaEvent, true);
+  document.addEventListener('play', onMediaEvent, true);
+  document.addEventListener('ended', onMediaEvent, true);
+}
+
+/**
+ * Promotes Warner Bros Discovery (WBD) Bolt playbackInfo.fallback (clean
+ * single-video DASH manifest and empty ssaiInfo breaks) over SSAI-stitched
+ * manifests on both VOD and Live TV while preserving result.fallback (Bolt's
+ * H(e, t) reads e.fallback.ssaiInfo without optional chaining) and DRM/CDN
+ * metadata.
+ */
+export function wbdBoltSsai() {
+  const promoteFallback = (result) => {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+    const manifest = result.manifest;
+    const fb = result.fallback;
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return result;
+    if (!fb || typeof fb !== 'object' || Array.isArray(fb)) return result;
+    const fbManifest = fb.manifest;
+    if (!fbManifest || typeof fbManifest !== 'object' || Array.isArray(fbManifest)) return result;
+    if (manifest.type !== 'ssai' || fbManifest.type !== 'single-video') return result;
+    if (typeof fbManifest.url !== 'string' || !/^https?:\/\//i.test(fbManifest.url)) return result;
+
+    try {
+      result.manifest = fbManifest;
+      if (fb.ssaiInfo && typeof fb.ssaiInfo === 'object' && !Array.isArray(fb.ssaiInfo)) {
+        result.ssaiInfo = fb.ssaiInfo;
+      }
+      if (Array.isArray(fb.videos)) result.videos = fb.videos;
+      if (fb.cdn && typeof fb.cdn === 'object' && !Array.isArray(fb.cdn)) result.cdn = fb.cdn;
+      if (fb.drm && typeof fb.drm === 'object' && !Array.isArray(fb.drm)) result.drm = fb.drm;
+      if (Array.isArray(fb.capabilities)) result.capabilities = fb.capabilities;
+      if (Object.prototype.hasOwnProperty.call(fb, 'playlistId')) result.playlistId = fb.playlistId;
+    } catch (_) {}
+
+    return result;
+  };
+
+  const origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    return promoteFallback(origParse.call(this, text, reviver));
+  };
+  try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
+  JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      return result && typeof result.then === 'function'
+        ? result.then(promoteFallback)
+        : promoteFallback(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
+}
 
 /**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
@@ -2242,19 +3219,46 @@ export function jsonPrune(args) {
     return true;
   };
 
-  const origParse = JSON.parse;
-  JSON.parse = function(text, reviver) {
-    const result = origParse.call(this, text, reviver);
+  const pruneObject = (result) => {
     if (!result || typeof result !== 'object') return result;
 
     for (const parts of paths) {
-      // A reviver may return frozen objects. Pruning must not break valid JSON.
+      // A reviver or caller may return frozen objects. Pruning must not break valid JSON.
       try { walk(result, parts, 0, true); } catch (_) {}
     }
     return result;
   };
+
+  const origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    return pruneObject(origParse.call(this, text, reviver));
+  };
   try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
   JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      return result && typeof result.then === 'function'
+        ? result.then(pruneObject)
+        : pruneObject(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
 }
 
 // ─── SCRIPTLET MAP ─────
@@ -2303,6 +3307,13 @@ export const SCRIPTLET_MAP = new Map([
   ['acis',                    abortCurrentScript], // uBlock alias
   ['prevent-element-src-loading', preventElementSrcLoading],
   ['m3u-prune',               m3uPrune],
+  ['mpd-prune',               mpdPrune],
+  ['pluto-vod-session',       plutoVodSession],
+  ['sling-vod-ssai',          slingVodSsai],
+  ['google-ima',              googleIma],
+  ['gumgum-hls-unwrap',       gumgumHlsUnwrap],
+  ['videojs-no-ads',          videojsNoAds],
+  ['wbd-bolt-ssai',           wbdBoltSsai],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

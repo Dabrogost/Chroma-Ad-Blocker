@@ -453,9 +453,7 @@
 
   // Domains where the secure bridge and pristine API wrappers are provisioned.
   const BRIDGE_DOMAINS = [
-    'youtube.com', 'amazon.com', 'amazon.de', 'amazon.co.uk',
-    'amazon.co.jp', 'amazon.ca', 'amazon.fr', 'amazon.it',
-    'amazon.es', 'primevideo.com',
+    'youtube.com',
     'bellyfull.net', 'allrecipes.com', 'foodnetwork.com', 'epicurious.com',
     'bbcgoodfood.com', 'thekitchn.com', 'seriouseats.com', 'recipetineats.com',
     'smittenkitchen.com', 'budgetbytes.com', 'pinchofyum.com',

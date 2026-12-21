@@ -76,3 +76,147 @@ crack-streams.st,footy4u.st##a[href^="https://knowacaliforniafarmer.com/"]
 bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(protect-stylesheets)
 bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(prevent-innerhtml-clear)
 bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(release-scroll-lock)
+
+! Plex: prune VOD VMAP ad descriptors from playQueues responses so the player
+! skips IMA ad breaks and does not trigger the ad-blocker gate when ima3.js
+! or doubleclick.com are blocked.
+plex.tv##+js(json-prune, MediaContainer.Metadata.[].Ad)
+
+! Pluto TV: prune stitched VOD ad periods from static multi-period DASH manifests
+! and clear VOD adBreaks/creative clips from v3/session.json so playback, scrub bar,
+! and seeking stay synchronized without touching Live TV dynamic streams.
+pluto.tv##+js(mpd-prune, /id3\(p=clik\b|ad(?:%2F|[/])creative(?:%2F|[/])|_ad_bumper_/i, /[/]stitch[/]dash[/].*\.mpd(?:\?|$)/i)
+pluto.tv##+js(pluto-vod-session)
+
+! Prime Video: prune Remote ad breaks and pause ads from GetVodPlaybackResources
+! responses (parsed via JSON.parse) and block Regolith ad endpoints as fallback.
+primevideo.com,amazon.com,amazon.co.uk,amazon.de,amazon.ca,amazon.co.jp,amazon.fr,amazon.it,amazon.es,amazon.com.au##+js(json-prune, vodPlaylistedPlaybackUrls.result.playbackUrls.intraTitlePlaylist.[-].urlsInPriorityOrder vodPlaylistedPlaybackUrls.result.playbackUrls.pauseAdsResolution vodPlaylistedPlaybackUrls.result.playbackUrls.pauseBehavior vodPlaybackUrls.result.playbackUrls.cuepoints)
+||primevideo.com/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.com|amazon.co.uk|amazon.de|amazon.ca|amazon.co.jp|amazon.fr|amazon.it|amazon.es|amazon.com.au
+||amazon.com/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.com
+||amazon.co.uk/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.co.uk
+||amazon.de/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.de
+||amazon.co.jp/cdp/getVideoAds$xhr,domain=primevideo.com|amazon.co.jp
+||regolith.prime-video.amazon.dev/getAds$xhr,domain=primevideo.com|amazon.com|amazon.co.uk|amazon.de|amazon.ca|amazon.co.jp|amazon.fr|amazon.it|amazon.es|amazon.com.au
+
+! Fandango at Home (Vudu): prune AVOD midRollSpotSecond schedules from
+! advertContentResponse / advertContentMidRollGet JSON payloads while
+! preserving pre-roll advertStreamingSessions (enforced server-side via DRM
+! license entitlement) and contentSearch definitions.
+athome.fandango.com,vudu.com##+js(json-prune, advertContent.[].midRollSpotSecond midRollSpotSecond)
+
+! Sling TV: disable VOD SSAI ad insertion and pause ads on /stream/auth
+! responses while leaving Live TV and DVR streams untouched.
+sling.com##+js(sling-vod-ssai)
+
+! Cineverse / Matchpoint family (Midnight Pulp, Cineverse, AsianCrush,
+! RetroCrush, Dove Channel, Fandor, Screambox): prune CSAI ad cuepoints,
+! ad tag URLs, and bumper pre-rolls from decrypted playback metadata
+! (parsed via JSON.parse) so videojs-ima / videojs-contrib-ads is skipped,
+! and unwrap GumGum SSAI HLS segment URLs back to original content.
+midnightpulp.com,cineverse.com,asiancrush.com,retrocrush.tv,dovechannel.com,fandor.com,screambox.com##+js(json-prune, cuepoints pre_roll_url mid_roll_url bumper_url)
+midnightpulp.com,cineverse.com,asiancrush.com,retrocrush.tv,dovechannel.com,fandor.com,screambox.com##+js(gumgum-hls-unwrap)
+
+! Filmzie: allow first-party DetectAdblock /js/ads.js probe, stub Google IMA
+! so videojs-ima exits preroll cleanly when ima3.js is blocked, block the
+! nuload.net ad wrapper and Filmzie VMAP ad endpoint, and hide empty GPT slots.
+@@||filmzie.com/js/ads.js$script,domain=filmzie.com
+||nuload.net^$domain=filmzie.com
+||filmzie.com/api/v1/video/stream/*/ad/vmap$xhr,domain=filmzie.com
+filmzie.com##[id^="div-gpt-"]
+filmzie.com##+js(google-ima)
+
+! JustWatch TV: prune first-party Sponsored Recommendation pre-roll (sendSraBid),
+! native video/banner ad cards (getAd), player IMA vastTag/availableAdBreaks,
+! SR mid-roll overlays (adBreaks), and HLS SSAI-stitched manifestUrlSignedVariants
+! (falling back natively to clean manifestContent + Cloud-CDN-Cookie). Block
+! sr-assets2.justwatch.com ad creatives and hide MrrBanner / empty ad-unit slots.
+justwatch.com##+js(json-prune, data.sendSraBid.ad data.getAd.ads data.getPlayInformation.vastTag data.getPlayInformation.availableAdBreaks data.getPlayInformation.adBreaks data.getPlayInformation.streams.[].manifestUrlSignedVariants)
+||sr-assets2.justwatch.com^$domain=justwatch.com
+justwatch.com##.layout-container:has(> .mrr-banner-link)
+justwatch.com##.ad-unit
+
+! Hulu VOD: prune SSAI ad and bumper periods from static multi-period DASH
+! manifests (hulu-vod.manifest.edge.bamgrid.com/hulu/v2/vod/dash/.../manifest.mpd)
+! and strip podded ad breaks and pause ads from play.hulu.com/v6/playlist while
+! leaving Live TV (dynamic manifests) and content periods intact.
+hulu.com##+js(mpd-prune, /<hulu:SegmentType\b[^>]*\bvalue=["'](?:ad|bumper)["']/i, /[/]vod[/]dash[/].*[/]manifest\.mpd(?:\?|$)/i)
+hulu.com##+js(json-prune, breaks.[-].pod custom_breaks_data.[-].pod pause_ads)
+
+! Disney+ VOD: prune SGAI ad session (getPodUrl/getPauseUrl), interstitial ad
+! points (including scrub-bar ad indicators and brand bumpers), and forced ad
+! seek-enforcement breaks from ctr-regular playback responses while preserving
+! stream.insertion as an object (avoiding HivePlayer null-dereference) and
+! keeping playback sources, editorial markers, and DRM intact.
+disneyplus.com##+js(json-prune, stream.insertion.adSession stream.insertion.points.[-].id stream.insertion.breaks.[-].content)
+
+! BuzzFeed TV (formerly LocalNow): block VMAP ad schedules for VOD movies/shows
+! (/vmap/) and MyMix clips (/Advertising/GetPreRoll) plus the MediaTailor
+! Hybrid_Web ad-pod fallback, and signal nopreroll/nopostroll to Video.js
+! contrib-ads so playback starts immediately without the 5-second adtimeout wait.
+||data-store-trans-cdn.api.cms.amdvids.com/vmap/$xhr,domain=buzzfeedtv.com|localnow.com
+||prod.localnowapi.com/vod/api/v2/Advertising/GetPreRoll$xhr,domain=buzzfeedtv.com|localnow.com
+||mediatailor.us-east-1.amazonaws.com/v1/master/*/Hybrid_Web/$xhr,domain=buzzfeedtv.com|localnow.com
+buzzfeedtv.com,localnow.com##+js(videojs-no-ads)
+
+! The CW: neutralize Admiral v1/v4 inline loaders, inline Failsafe modal,
+! __apEarly fetch/XHR recovery hijacker, and the player-disposing
+! admiral("after", "measure.detected", ...) callback without touching the
+! CWPersona/MyCW inline script; block Admiral rotating recovery domains and
+! TrueX VAST fallback; allow only GTM container GTM-NG34759 because it
+! injects the Brightcove player scripts (bcindex.bundle.js / bc-video-1.js).
+cwtv.com##+js(set-constant, admiral, noopFunc)
+cwtv.com##+js(set-constant, admrlLoaded, true)
+cwtv.com##+js(rmnt, script, /admiral-engaged|succeedscene\.com|Disable Your Adblocker|__apEarlyInstalled|purpose:failsafe/)
+cwtv.com##+js(acs, document.createElement, /admiral-engaged|succeedscene\.com|Disable Your Adblocker|__apEarlyInstalled|purpose:failsafe/)
+@@||www.googletagmanager.com/gtm.js?id=GTM-NG34759$script,domain=cwtv.com
+||dragonlace.net^$domain=cwtv.com
+||alchemyjewels.com^$domain=cwtv.com
+||succeedscene.com^$domain=cwtv.com
+||get.truex.com^$domain=cwtv.com
+
+! CBS: prune freeWheelAds and daistreamKey from inline presetPlayerParams JSON
+! so CbsAviaPlayer skips FreeWheel CSAI on VOD and the Google DAI SDK on Live TV
+! (preventing fatal AD_ADAPTER_ERROR 4400 when pal.js / mssl.fwmrm.net /
+! ima3_dai.js are blocked). VOD plays the clean single-period DASH stream and
+! Live TV plays the direct assetURL / streamingUrl HLS master via hls.js.
+! Also block first-party Admiral bootstrap and CBS ad creative CDN, and
+! neutralize Admiral globals.
+cbs.com##+js(json-prune, freeWheelAds liveStreamMetadata.daistreamKey apiMetadata.daistreamKey metaData.daistreamKey daistreamKey)
+cbs.com##+js(set-constant, admiral, noopFunc)
+cbs.com##+js(set-constant, admrlLoaded, true)
+||cbs.com/xhr/admiral/$script,domain=cbs.com
+||ads.play.cbsi.video^$domain=cbs.com
+
+! CNN (WBD Bolt): promote playbackInfo.fallback (single-video ad-free DASH
+! manifest and empty ssaiInfo breaks) over SSAI-stitched manifests on both
+! VOD and Live TV while preserving fallback and DRM/CDN metadata, and block
+! DiscoMax GMSS ad beacon/preroll endpoints without blocking Widevine DRM
+! (busy.any-any.prd.api.discomax.com/drm-proxy/).
+cnn.com##+js(wbd-bolt-ssai)
+||prd.api.discomax.com/tracker/$xhr,domain=cnn.com
+||prd.api.discomax.com/global-manifest-stitcher-service/$xhr,domain=cnn.com
+
+! Weather.com: neutralize Admiral v4 bootstrap (bigpawdesigns.com /
+! succeedscene.com / __apEarlyInstalled / purpose:failsafe) via acs without
+! touching Next.js __next_f RSC hydration chunks, block Admiral rotating
+! domains, and collapse empty Ad/Taboola placeholder boxes (min-h-[250px/600px]).
+weather.com##+js(set-constant, admiral, noopFunc)
+weather.com##+js(set-constant, admrlLoaded, true)
+weather.com##+js(acs, document.createElement, /bigpawdesigns\.com|succeedscene\.com|__apEarlyInstalled|purpose:failsafe/)
+||bigpawdesigns.com^$domain=weather.com
+||succeedscene.com^$domain=weather.com
+weather.com##[data-block-type="Ad"]
+weather.com##[data-block-type="Taboola"]
+weather.com##section.adContainer[aria-label="Advertisement"]
+
+! Yahoo (all subdomains, including sports.yahoo.com, finance.yahoo.com,
+! news.yahoo.com): clear the Next.js __next_s ad-shield-container inline
+! script before bootstrap, abort any dynamically executed ad-shield-container
+! synchronously at its initial window.fetch read or document.createElement call
+! before it can inject s.yimg.com/du/site/* (Ad-Shield recovery/reload loop) or
+! arm its onload/onerror body-wipe payloads, and block s.yimg.com/du/site/ at
+! the network layer without touching Next.js __next_f RSC chunks or video playback.
+yahoo.com##+js(rmnt, script, /self\.__next_s[\s\S]*ad-shield-container/)
+yahoo.com##+js(acs, fetch, /s\.yimg\.com\/du\/site\/|__benjiAdblockTimings/)
+yahoo.com##+js(acs, document.createElement, /s\.yimg\.com\/du\/site\/|__benjiAdblockTimings/)
+||s.yimg.com/du/site/$script,domain=yahoo.com
