@@ -136,7 +136,7 @@ Before sharing a build, complete this checklist from a clean working tree or rev
 - [ ] The ZIP size and SHA-256 exactly match the values in that `updates.json`.
 - [ ] `updates.json` signature key ID matches `chroma-update-signing-2026-06`.
 - [ ] Fresh unpacked install from the generated package contents.
-- [ ] Guided updater test from the previous release to the candidate build, including folder selection, package inspection, dry-run plan, write probe, install, and **Reload Chroma**.
+- [ ] Guided updater test from the previous release to the candidate build, including **Prepare Update** (folder selection/reconnection, package inspection, dry-run plan, and write probe), **Install Update**, and **Reload Chroma** (plus **Manual step controls** smoke check).
 - [ ] Current-version updater test after reload: **Settings -> Updates** should show **Chroma Is Current** without presenting an in-progress install flow.
 - [ ] Manual fallback update test by extracting the release ZIP over the existing unpacked folder.
 - [ ] YouTube normal video test.

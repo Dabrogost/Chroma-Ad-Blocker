@@ -44,7 +44,7 @@ For public architecture, security, testing, and release references, use the [com
 
 ## Quick Start
 
-1. Download `chroma-ad-blocker-vX.Y.Z.zip` from the latest [GitHub Release](https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/latest), and extract it. Choose the Chroma package rather than GitHub's source-code archive.
+1. Download `chroma-ad-blocker-vX.Y.Z.zip` from the latest [GitHub Release](https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/latest), and extract it to a permanent folder you will keep — such as `Documents\Chroma-Ad-Blocker` (or `~/Documents/Chroma-Ad-Blocker`). **Do not install Chroma inside `Downloads` or system-protected folders**, because Chromium blocks browser folder-write access there and the guided updater will not be able to update it. Choose the Chroma package rather than GitHub's source-code archive.
 2. Open `chrome://extensions` in Chrome or `edge://extensions` in Microsoft Edge.
 3. Toggle on **Developer Mode** in the top-right corner.
 4. Click **Load unpacked** and select the extracted folder that contains `manifest.json`.
@@ -53,7 +53,7 @@ For public architecture, security, testing, and release references, use the [com
    - **Chrome 122-137**: The **Developer Mode** toggle from step 3 enables the `userScripts` API.
 6. Done. Network rules become active immediately. Reload tabs that were already open so Chroma's page-side cosmetic, scriptlet, and platform handlers can initialize. Browser-restricted pages remain outside extension access. Pin Chroma from the extensions menu to access the popup.
 
-When an update is available, open **Settings -> Updates** and follow the guided updater. Chroma verifies the release package before installation. Select your existing Chroma folder, review the install plan, install the update, and click **Reload Chroma**.
+When an update is available, open **Settings -> Updates** and follow the guided updater. Click **Prepare Update** (Chroma selects or reconnects your installed folder, downloads and verifies the signed release package, builds the dry-run install plan, and checks write access), review the install plan, click **Install Update**, and click **Reload Chroma**.
 
 For installation, updates, and the configuration reference, see [Installation & Configuration](docs/INSTALL.md). For site controls and fixing broken pages, start with [Everyday Use & Troubleshooting](docs/EVERYDAY_USE.md).
 
