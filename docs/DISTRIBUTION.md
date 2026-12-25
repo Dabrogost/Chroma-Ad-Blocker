@@ -34,7 +34,7 @@ Release versions must use exactly three numeric components: `X.Y.Z`.
 - Upload the generated `chroma-ad-blocker-vX.Y.Z.zip`.
 - Keep `package.json` and public version references synchronized for project consistency.
 
-Do not publish two-component or four-component release versions even though Chrome's manifest format and the current package parser accept additional dotted forms. Chroma's guided-update comparison currently evaluates the first three components, so the release policy is deliberately stricter.
+Do not publish two-component or four-component release versions even though Chrome's manifest format and the guided updater accept up to four numeric components. Keeping releases strictly on `X.Y.Z` keeps version tags, package names, and docs consistent.
 
 ## Update Signing Key
 
@@ -62,7 +62,7 @@ npm.cmd run package:extension
 if ($LASTEXITCODE -ne 0) { return }
 ```
 
-Only a successful required-signing run produces a release candidate. The current script constructs, verifies, and writes the ZIP before it loads and validates the private signing key. If signing then fails, a new ZIP can remain in `dist/` while `updates.json` is missing or belongs to an earlier run. Treat any nonzero exit as a failed build and upload neither artifact; correct the key problem, rerun successfully, and verify that the ZIP and signed manifest are the pair from that successful run.
+Only a successful required-signing run produces a release candidate. The package script validates trust-anchor alignment and loads, validates, and signs with the private key before writing `dist/chroma-ad-blocker-v<version>.zip` and `dist/updates.json`. Still treat any nonzero exit as a failed build and upload neither artifact; correct the key problem, rerun successfully, and verify that the ZIP and signed manifest are the pair from that successful run.
 
 ## Guide Generation
 

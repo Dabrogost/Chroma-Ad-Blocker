@@ -43,10 +43,11 @@ function countMessages(messages, type) {
   return messages.filter(message => message.type === type).length;
 }
 
-function assertNextUpdaterAction(doc, expectedId) {
+function assertNextUpdaterAction(doc, expectedId, expectedStepOverride = undefined) {
   const buttonIds = [
     'checkLatestReleaseBtn',
     'chooseInstallFolderBtn',
+    'prepareUpdateBtn',
     'inspectPackageBtn',
     'buildInstallPlanBtn',
     'runFolderProbeBtn',
@@ -55,13 +56,16 @@ function assertNextUpdaterAction(doc, expectedId) {
   ];
   const stepByButtonId = {
     chooseInstallFolderBtn: 'updaterStepFolder',
+    prepareUpdateBtn: 'updaterStepPackage',
     inspectPackageBtn: 'updaterStepPackage',
     buildInstallPlanBtn: 'updaterStepPlan',
     runFolderProbeBtn: 'updaterStepWrite',
     installUpdateBtn: 'updaterStepInstall',
     reloadChromaBtn: 'updaterStepInstall'
   };
-  const expectedStepId = expectedId ? stepByButtonId[expectedId] : null;
+  const expectedStepId = expectedStepOverride !== undefined
+    ? expectedStepOverride
+    : (expectedId ? stepByButtonId[expectedId] : null);
 
   buttonIds.forEach(buttonId => {
     const button = doc.querySelector(`#${buttonId}`);
@@ -183,7 +187,10 @@ function createStreamingZipResponse(buffer, { chunkSize = 1024, onRead = () => {
 
 function createSavedHandleIndexedDb(savedHandle) {
   let storedHandle = savedHandle;
+  let deleteCalls = 0;
   return {
+    _getStoredHandle: () => storedHandle,
+    _getDeleteCalls: () => deleteCalls,
     open: () => {
       const openRequest = {};
       const db = {
@@ -203,6 +210,13 @@ function createSavedHandleIndexedDb(savedHandle) {
               },
               put: value => {
                 storedHandle = value;
+                if (mode === 'readwrite') {
+                  setTimeout(() => tx.oncomplete?.(), 0);
+                }
+              },
+              delete: () => {
+                deleteCalls += 1;
+                storedHandle = null;
                 if (mode === 'readwrite') {
                   setTimeout(() => tx.oncomplete?.(), 0);
                 }
@@ -665,7 +679,7 @@ test('settings page proxy and zapper management safety', async (t) => {
     await settleDomAsyncWork(20);
 
     assert.strictEqual(doc.querySelector('#updaterPanel').classList.contains('updater-panel--current'), false);
-    assertNextUpdaterAction(doc, 'inspectPackageBtn');
+    assertNextUpdaterAction(doc, 'prepareUpdateBtn');
   });
 
   await t.test('updater keeps current-version layout and copy while a forced update check is pending', async () => {
@@ -1128,13 +1142,13 @@ test('settings page proxy and zapper management safety', async (t) => {
     assertNextUpdaterAction(doc, 'chooseInstallFolderBtn');
     doc.querySelector('#chooseInstallFolderBtn').click();
     await settleDomAsyncWork(60);
-    assertNextUpdaterAction(doc, 'inspectPackageBtn');
+    assertNextUpdaterAction(doc, 'prepareUpdateBtn', 'updaterStepPackage');
     doc.querySelector('#inspectPackageBtn').click();
     await settleDomAsyncWork(80);
-    assertNextUpdaterAction(doc, 'buildInstallPlanBtn');
+    assertNextUpdaterAction(doc, 'prepareUpdateBtn', 'updaterStepPlan');
     doc.querySelector('#buildInstallPlanBtn').click();
     await settleDomAsyncWork(80);
-    assertNextUpdaterAction(doc, 'runFolderProbeBtn');
+    assertNextUpdaterAction(doc, 'prepareUpdateBtn', 'updaterStepWrite');
     doc.querySelector('#runFolderProbeBtn').click();
     await settleDomAsyncWork(60);
     assertNextUpdaterAction(doc, 'installUpdateBtn');
@@ -1602,7 +1616,7 @@ test('settings page proxy and zapper management safety', async (t) => {
     await settleDomTimerWork(8);
 
     assert.strictEqual(doc.querySelector('#chooseInstallFolderBtn').textContent, 'Change Chroma Folder');
-    assertNextUpdaterAction(doc, 'inspectPackageBtn');
+    assertNextUpdaterAction(doc, 'prepareUpdateBtn');
     assert.strictEqual(doc.querySelector('#buildInstallPlanBtn').disabled, false);
     assert.strictEqual(doc.querySelector('#runFolderProbeBtn').disabled, false);
     assert.ok(doc.querySelector('#updaterStepFolder').classList.contains('updater-step--ok'));
@@ -1652,6 +1666,1009 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.deepStrictEqual(harness.reloadCalls, []);
     assert.strictEqual(harness.tabsCreated.length, 1);
     assert.strictEqual(harness.tabsCreated[0].url, 'chrome://extensions/');
+  });
+
+  await t.test('updater handles case-only renames, file-to-dir swaps, and empty directory pruning safely', async () => {
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      { name: 'docs/tos.md', content: 'new terms', method: 0 },
+      { name: 'swap/entry.js', content: 'now inside dir', method: 0 }
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(entry => ({ path: entry.name, size: Buffer.byteLength(entry.content) }));
+    const hash = await sha256Hex(zip);
+
+    // Case-insensitive directory mock simulating Windows/macOS filesystems
+    function createCaseInsensitiveDir(initialFiles) {
+      const root = { kind: 'directory', children: new Map() };
+      const keyOf = name => name.toLowerCase();
+      for (const [rel, text] of Object.entries(initialFiles)) {
+        const parts = rel.split('/');
+        let dir = root;
+        for (const p of parts.slice(0, -1)) {
+          const k = keyOf(p);
+          if (!dir.children.has(k)) dir.children.set(k, { name: p, node: { kind: 'directory', children: new Map() } });
+          dir = dir.children.get(k).node;
+        }
+        const leaf = parts[parts.length - 1];
+        dir.children.set(keyOf(leaf), { name: leaf, node: { kind: 'file', data: new TextEncoder().encode(text) } });
+      }
+      function wrapDir(node) {
+        return {
+          kind: 'directory',
+          queryPermission: async () => 'granted',
+          requestPermission: async () => 'granted',
+          entries: async function* () {
+            for (const { name, node: child } of node.children.values()) {
+              yield [name, child.kind === 'directory' ? wrapDir(child) : wrapFile(child)];
+            }
+          },
+          getDirectoryHandle: async (name, { create = false } = {}) => {
+            const existing = node.children.get(keyOf(name));
+            if (existing) {
+              if (existing.node.kind !== 'directory') {
+                const err = new Error(`${name} is a file`);
+                err.name = 'TypeMismatchError';
+                throw err;
+              }
+              return wrapDir(existing.node);
+            }
+            if (!create) { const e = new Error(name); e.name = 'NotFoundError'; throw e; }
+            const dir = { kind: 'directory', children: new Map() };
+            node.children.set(keyOf(name), { name, node: dir });
+            return wrapDir(dir);
+          },
+          getFileHandle: async (name, { create = false } = {}) => {
+            const existing = node.children.get(keyOf(name));
+            if (existing) {
+              if (existing.node.kind !== 'file') {
+                const err = new Error(`${name} is a directory`);
+                err.name = 'TypeMismatchError';
+                throw err;
+              }
+              return wrapFile(existing.node);
+            }
+            if (!create) { const e = new Error(name); e.name = 'NotFoundError'; throw e; }
+            const file = { kind: 'file', data: new Uint8Array(0) };
+            node.children.set(keyOf(name), { name, node: file });
+            return wrapFile(file);
+          },
+          removeEntry: async (name, { recursive = false } = {}) => {
+            const existing = node.children.get(keyOf(name));
+            if (!existing) { const e = new Error(name); e.name = 'NotFoundError'; throw e; }
+            if (existing.node.kind === 'directory' && existing.node.children.size > 0 && !recursive) {
+              const e = new Error(`not empty: ${name}`);
+              e.name = 'InvalidModificationError';
+              throw e;
+            }
+            node.children.delete(keyOf(name));
+          }
+        };
+      }
+      function wrapFile(fileNode) {
+        return {
+          kind: 'file',
+          getFile: async () => ({
+            size: fileNode.data.byteLength,
+            text: async () => new TextDecoder().decode(fileNode.data),
+            arrayBuffer: async () => fileNode.data.buffer.slice(fileNode.data.byteOffset, fileNode.data.byteOffset + fileNode.data.byteLength)
+          }),
+          createWritable: async () => {
+            let pending = null;
+            return {
+              write: async data => { pending = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data); },
+              close: async () => { if (pending !== null) fileNode.data = pending; },
+              abort: async () => { pending = null; }
+            };
+          }
+        };
+      }
+      function listAll(node = root, prefix = '') {
+        const files = [];
+        const dirs = [];
+        for (const { name, node: child } of node.children.values()) {
+          const full = prefix ? `${prefix}/${name}` : name;
+          if (child.kind === 'directory') {
+            dirs.push(full);
+            const sub = listAll(child, full);
+            files.push(...sub.files);
+            dirs.push(...sub.dirs);
+          } else {
+            files.push(full);
+          }
+        }
+        return { files, dirs };
+      }
+      return { handle: wrapDir(root), listAll };
+    }
+
+    const fsMock = createCaseInsensitiveDir({
+      'manifest.json': JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' }),
+      'docs/ToS.md': 'old terms',
+      'swap': 'old file that becomes a directory',
+      'stale/legacy.js': 'to be removed',
+      'keepdir/old.js': 'to be removed',
+      'keepdir/.DS_Store': 'ignored os file'
+    });
+
+    const harness = createSettingsHarness({
+      fetch: async url => ({
+        ok: true,
+        arrayBuffer: async () => exactArrayBuffer(zip),
+        headers: { get: () => String(zip.byteLength) },
+        url
+      }),
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    harness.sandbox.showDirectoryPicker = async () => fsMock.handle;
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    doc.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(60);
+    doc.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(80);
+    doc.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(60);
+    doc.querySelector('#installUpdateBtn').click();
+    await settleDomTimerWork(10);
+
+    const tree = fsMock.listAll();
+    assert.ok(doc.querySelector('#updaterStepInstall').classList.contains('updater-step--ok'));
+    assert.ok(tree.files.includes('docs/tos.md'), 'case-renamed file must survive install');
+    assert.ok(tree.files.includes('swap/entry.js'), 'file-to-directory swap must succeed');
+    assert.strictEqual(tree.dirs.includes('stale'), false, 'empty removed directory must be pruned');
+    assert.ok(tree.dirs.includes('keepdir') && tree.files.includes('keepdir/.DS_Store'), 'directory with ignored file must not be pruned');
+  });
+
+  await t.test('updater aborts writable stream on probe error and restores manifest.json last on rollback', async () => {
+    const harness = createSettingsHarness();
+    let probeAborted = false;
+    const failingProbeDir = {
+      queryPermission: async () => 'granted',
+      getFileHandle: async () => ({
+        createWritable: async () => ({
+          write: async () => { throw new Error('disk full'); },
+          close: async () => {},
+          abort: async () => { probeAborted = true; }
+        })
+      }),
+      removeEntry: async () => {}
+    };
+
+    const probeResult = await harness.sandbox.ChromaUpdaterUI._test.runWriteProbe(failingProbeDir);
+    assert.strictEqual(probeResult.ok, false);
+    assert.strictEqual(probeAborted, true);
+
+    // Verify rollback restores manifest.json last and incomplete rollback disarms installUpdateBtn
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      { name: 'background/background.js', content: 'new background', method: 0 },
+      { name: 'ui/popup.html', content: 'new popup', method: 0 },
+      { name: 'ui/settings.html', content: 'new settings', method: 0 }
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(entry => ({ path: entry.name, size: Buffer.byteLength(entry.content) }));
+    const hash = await sha256Hex(zip);
+    const harness2 = createSettingsHarness({
+      fetch: async url => ({
+        ok: true,
+        arrayBuffer: async () => exactArrayBuffer(zip),
+        headers: { get: () => String(zip.byteLength) },
+        url
+      }),
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    const directory = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      {
+        failWritesFor: ['ui/settings.html'],
+        files: [
+          { path: 'background/background.js', content: 'old background' },
+          { path: 'ui/popup.html', content: 'old popup' },
+          { path: 'ui/settings.html', content: 'old settings' }
+        ]
+      }
+    );
+    harness2.sandbox.showDirectoryPicker = async () => directory;
+    await harness2.sandbox.ChromaApp.initSharedUI();
+    harness2.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc = harness2.dom.window.document;
+    doc.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(60);
+    doc.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(80);
+    doc.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(60);
+    const writesBefore = directory._writes.length;
+    doc.querySelector('#installUpdateBtn').click();
+    await settleDomTimerWork(10);
+
+    const rootRestoreWrites = directory._writes
+      .slice(writesBefore)
+      .map(w => w.path)
+      .filter(p => !p.startsWith('.chroma-update-backup-'));
+    // After background/background.js & ui/popup.html fail on ui/settings.html, rollback restores manifest.json last
+    assert.strictEqual(rootRestoreWrites[rootRestoreWrites.length - 1], 'manifest.json');
+  });
+
+  await t.test('updater disarms install button on incomplete rollback and stale release re-check', async () => {
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      { name: 'background/background.js', content: 'new background', method: 0 },
+      { name: 'ui/popup.html', content: 'new popup', method: 0 }
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(entry => ({ path: entry.name, size: Buffer.byteLength(entry.content) }));
+    const hash = await sha256Hex(zip);
+    let releaseCheckResponse = { updateAvailable: false, assetStatus: 'unavailable' };
+
+    const harness = createSettingsHarness({
+      fetch: async url => ({
+        ok: true,
+        arrayBuffer: async () => exactArrayBuffer(zip),
+        headers: { get: () => String(zip.byteLength) },
+        url
+      }),
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    const origNotify = harness.sandbox.notifyBackground;
+    harness.sandbox.notifyBackground = msg => {
+      if (msg.type === 'UPDATE_CHECK' && msg.options?.force === true) {
+        harness.messages.push(msg);
+        return Promise.resolve(releaseCheckResponse);
+      }
+      return origNotify(msg);
+    };
+
+    const directory = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      {
+        failWritesFor: ['ui/popup.html'],
+        files: [{ path: 'background/background.js', content: 'old background' }]
+      }
+    );
+    const bgDir = await directory.getDirectoryHandle('background');
+    const bgFile = await bgDir.getFileHandle('background.js');
+    const origCreateWritable = bgFile.createWritable.bind(bgFile);
+    let bgWrites = 0;
+    bgFile.createWritable = async () => {
+      bgWrites += 1;
+      if (bgWrites >= 2) throw new Error('restore locked');
+      return origCreateWritable();
+    };
+    harness.sandbox.showDirectoryPicker = async () => directory;
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    doc.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(60);
+    doc.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(80);
+    doc.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(60);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, false);
+
+    // 1) Failed Check Latest Release disarms install button
+    doc.querySelector('#checkLatestReleaseBtn').click();
+    await settleDomAsyncWork(60);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, true);
+    assert.strictEqual(doc.querySelector('#updaterPlanSummary').hidden, true);
+
+    // Re-arm and check newer version v1.0.3 disarms stale v1.0.2 install button
+    doc.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(80);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, false);
+
+    releaseCheckResponse = {
+      updateAvailable: true,
+      latestVersion: '1.0.3',
+      release: { version: '1.0.3', tagName: 'v1.0.3' },
+      assetStatus: 'found',
+      asset: {
+        name: 'chroma-ad-blocker-v1.0.3.zip',
+        downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.3/chroma-ad-blocker-v1.0.3.zip',
+        size: 100
+      },
+      updateManifestStatus: 'found',
+      updateManifestAsset: {
+        name: 'updates.json',
+        downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.3/updates.json',
+        size: 50
+      }
+    };
+    doc.querySelector('#checkLatestReleaseBtn').click();
+    await settleDomAsyncWork(60);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, true);
+
+    // Re-arm and trigger incomplete rollback -> must disarm install button
+    doc.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(80);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, false);
+    doc.querySelector('#installUpdateBtn').click();
+    await settleDomTimerWork(10);
+    assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Rollback Incomplete/i);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, true);
+    assert.strictEqual(doc.querySelector('#updaterPlanSummary').hidden, true);
+  });
+
+  await t.test('updater allows choosing a different folder when reconnect permission is denied and clears invalid saved handles', async () => {
+    const oldDir = createMockInstallDirectory({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' });
+    oldDir.requestPermission = async () => 'denied';
+    const newDir = createMockInstallDirectory({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' });
+    let pickerCalls = 0;
+
+    const harness = createSettingsHarness();
+    const idb = createSavedHandleIndexedDb(oldDir);
+    harness.sandbox.indexedDB = idb;
+    harness.sandbox.showDirectoryPicker = async () => {
+      pickerCalls += 1;
+      return newDir;
+    };
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomTimerWork(6);
+
+    const doc = harness.dom.window.document;
+    const diffBtn = doc.querySelector('#chooseDifferentFolderBtn');
+    assert.strictEqual(diffBtn.hidden, false);
+    assert.strictEqual(diffBtn.disabled, false);
+
+    // Deny reconnect -> Choose Different Folder remains available
+    doc.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomTimerWork(6);
+    assert.strictEqual(pickerCalls, 0);
+    assert.strictEqual(diffBtn.hidden, false);
+
+    // Click Choose Different Folder -> opens picker directly and verifies new folder
+    diffBtn.click();
+    await settleDomTimerWork(6);
+    assert.strictEqual(pickerCalls, 1);
+    assert.strictEqual(diffBtn.hidden, true);
+    assert.ok(doc.querySelector('#updaterStepFolder').classList.contains('updater-step--ok'));
+    assert.strictEqual(idb._getStoredHandle(), newDir);
+
+    // Invalid remembered handle during restore is cleared from IndexedDB without breaking Current mode
+    const invalidDir = createMockInstallDirectory({ manifest_version: 3, name: 'Other Extension', version: '1.0.1' });
+    invalidDir.queryPermission = async () => 'granted';
+    const harness2 = createSettingsHarness({
+      responses: { UPDATE_CHECK: { updateAvailable: false } }
+    });
+    const idb2 = createSavedHandleIndexedDb(invalidDir);
+    harness2.sandbox.indexedDB = idb2;
+    harness2.sandbox.showDirectoryPicker = async () => newDir;
+
+    await harness2.sandbox.ChromaApp.initSharedUI();
+    harness2.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomTimerWork(8);
+
+    const doc2 = harness2.dom.window.document;
+    assert.strictEqual(idb2._getDeleteCalls(), 1);
+    assert.strictEqual(idb2._getStoredHandle(), null);
+    assert.ok(doc2.querySelector('#updaterPanel').classList.contains('updater-panel--current'));
+    assert.match(doc2.querySelector('#updaterStatusTitle').textContent, /Chroma Is Current/);
+  });
+
+  await t.test('updater prevents init race and late passive check clobbering, and polishes release/probe/plan error states', async () => {
+    // 1) Passive UPDATE_CHECK resolved before restoreSavedInstallFolder (permissionNeeded) keeps Chroma Is Current
+    const permDir = createMockInstallDirectory({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' });
+    const harness = createSettingsHarness({
+      responses: { UPDATE_CHECK: { updateAvailable: false } }
+    });
+    harness.sandbox.indexedDB = createSavedHandleIndexedDb(permDir);
+    harness.sandbox.showDirectoryPicker = async () => permDir;
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomTimerWork(8);
+
+    const doc = harness.dom.window.document;
+    assert.ok(doc.querySelector('#updaterPanel').classList.contains('updater-panel--current'));
+    assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Chroma Is Current/);
+    assert.strictEqual(doc.querySelector('#chooseDifferentFolderBtn').hidden, false);
+
+    // 2) Late passive { updateAvailable: false } cannot clobber a completed forced inspectLatestPackage
+    const harness2 = createSettingsHarness({
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: { name: 'chroma-ad-blocker-v1.0.2.zip' },
+          package: { version: '1.0.2', entryCount: 5, downloadBytes: 1024, sha256: 'a'.repeat(64), verifiedBy: 'signed-updates.json', files: [{ path: 'manifest.json', size: 10 }] }
+        }
+      }
+    });
+    await harness2.sandbox.ChromaApp.initSharedUI();
+    harness2.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc2 = harness2.dom.window.document;
+    doc2.querySelector('#inspectPackageBtn').click();
+    await settleDomAsyncWork(60);
+    assert.match(doc2.querySelector('#updaterStatusTitle').textContent, /Package v1\.0\.2 Verified/);
+
+    harness2.dom.window.dispatchEvent(new harness2.dom.window.CustomEvent('chroma:update-check-result', {
+      detail: { updateAvailable: false, assetStatus: 'none' }
+    }));
+    await settleDomAsyncWork(20);
+    assert.match(doc2.querySelector('#updaterStatusTitle').textContent, /Package v1\.0\.2 Verified/);
+    assert.strictEqual(doc2.querySelector('#updaterPanel').classList.contains('updater-panel--current'), false);
+
+    // 3) missing_update_manifest sets updaterStepRelease to error; failed write probe updates status title/desc; NotAllowedError in plan transitions to permissionNeeded
+    const harness3 = createSettingsHarness({
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: false,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          code: 'missing_update_manifest',
+          reason: 'Latest release is missing updates.json'
+        }
+      }
+    });
+    const probeFailDir = createMockInstallDirectory({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' });
+    probeFailDir.requestPermission = async () => 'denied';
+    harness3.sandbox.showDirectoryPicker = async () => probeFailDir;
+
+    await harness3.sandbox.ChromaApp.initSharedUI();
+    harness3.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc3 = harness3.dom.window.document;
+    doc3.querySelector('#inspectPackageBtn').click();
+    await settleDomAsyncWork(60);
+    assert.ok(doc3.querySelector('#updaterStepRelease').classList.contains('updater-step--error'));
+
+    doc3.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(60);
+    doc3.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(60);
+    assert.ok(doc3.querySelector('#updaterStepWrite').classList.contains('updater-step--error'));
+    assert.match(doc3.querySelector('#updaterStatusTitle').textContent, /Write Probe Failed/);
+
+    // NotAllowedError during buildSelectedInstallPlan transitions to permissionNeeded
+    harness3.sandbox.notifyBackground = async () => ({
+      ok: true,
+      updateAvailable: true,
+      latestVersion: '1.0.2',
+      package: { version: '1.0.2', entryCount: 1, downloadBytes: 100, files: [{ path: 'manifest.json', size: 10 }] }
+    });
+    probeFailDir.entries = async function* () {
+      const err = new Error('revoked');
+      err.name = 'NotAllowedError';
+      throw err;
+    };
+    doc3.querySelector('#buildInstallPlanBtn').click();
+    await settleDomAsyncWork(60);
+    assert.strictEqual(doc3.querySelector('#chooseInstallFolderBtn').textContent, 'Reconnect Chroma Folder');
+    assert.strictEqual(doc3.querySelector('#chooseDifferentFolderBtn').hidden, false);
+    assert.match(doc3.querySelector('#updaterStatusTitle').textContent, /Folder Permission Needed/);
+  });
+
+  await t.test('updater runs bounded parallel writes, deduplicates directory creation, and drains in-flight writes before rollback', async () => {
+    const ruleEntries = Array.from({ length: 12 }, (_, idx) => ({
+      name: `rules/rule_${String(idx).padStart(2, '0')}.json`,
+      content: `[{"id":${idx}}]`,
+      method: 0
+    }));
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      ...ruleEntries
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(entry => ({ path: entry.name, size: Buffer.byteLength(entry.content) }));
+    const hash = await sha256Hex(zip);
+
+    // Part 1: Verify bounded concurrency (2..6 in-flight), deduplicated getDirectoryHandle, and manifest.json written last
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let manifestInFlightCount = -1;
+    let rulesDirCreateCalls = 0;
+    const directory = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      { files: ruleEntries.map(e => ({ path: e.name, content: '[]' })) }
+    );
+    const origGetDir = directory.getDirectoryHandle.bind(directory);
+    directory.getDirectoryHandle = async (name, options = {}) => {
+      if (name === 'rules' && options.create) rulesDirCreateCalls += 1;
+      const dir = await origGetDir(name, options);
+      if (name === 'rules' && !dir._wrappedForConcurrency) {
+        dir._wrappedForConcurrency = true;
+        const origGetFile = dir.getFileHandle.bind(dir);
+        dir.getFileHandle = async (fileName, fileOpts) => {
+          const fh = await origGetFile(fileName, fileOpts);
+          if (!fh._wrappedForConcurrency) {
+            fh._wrappedForConcurrency = true;
+            const origCW = fh.createWritable.bind(fh);
+            fh.createWritable = async () => {
+              const w = await origCW();
+              const origWrite = w.write.bind(w);
+              w.write = async val => {
+                inFlight += 1;
+                if (inFlight > maxInFlight) maxInFlight = inFlight;
+                await new Promise(r => setTimeout(r, 8));
+                try {
+                  return await origWrite(val);
+                } finally {
+                  inFlight -= 1;
+                }
+              };
+              return w;
+            };
+          }
+          return fh;
+        };
+      }
+      return dir;
+    };
+    const manifestFh = await directory.getFileHandle('manifest.json');
+    const origManifestCW = manifestFh.createWritable.bind(manifestFh);
+    manifestFh.createWritable = async () => {
+      manifestInFlightCount = inFlight;
+      return origManifestCW();
+    };
+
+    const harness = createSettingsHarness({
+      fetch: async url => ({
+        ok: true,
+        arrayBuffer: async () => exactArrayBuffer(zip),
+        headers: { get: () => String(zip.byteLength) },
+        url
+      }),
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    harness.sandbox.showDirectoryPicker = async () => directory;
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    doc.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(80);
+    const plan1 = await harness.sandbox.ChromaUpdaterUI._test.buildSelectedInstallPlan();
+    assert.strictEqual(plan1.ok, true, plan1.reason);
+    doc.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(80);
+    const installResult1 = await harness.sandbox.ChromaUpdaterUI._test.installSelectedUpdate();
+    assert.strictEqual(installResult1.ok, true, installResult1.reason);
+
+    assert.ok(doc.querySelector('#updaterStepInstall').classList.contains('updater-step--ok'));
+    assert.ok(maxInFlight >= 2 && maxInFlight <= 6, `expected bounded concurrency in [2..6], got ${maxInFlight}`);
+    assert.strictEqual(rulesDirCreateCalls, 1, `expected rules/ directory to be created/resolved once during install writes, got ${rulesDirCreateCalls}`);
+    assert.strictEqual(manifestInFlightCount, 0, 'manifest.json must wait until all parallel writes finish');
+
+    // Part 2: When one parallel write fails, rollback must wait for all in-flight sibling writes to settle first
+    let siblingInFlight = 0;
+    let inFlightWhenRollbackStarted = -1;
+    const rollbackDir = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      { files: ruleEntries.slice(0, 4).map(e => ({ path: e.name, content: 'old' })) }
+    );
+    const rbZipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      ...ruleEntries.slice(0, 4)
+    ];
+    const rbZip = makeZip(rbZipEntries);
+    const rbFiles = rbZipEntries.map(e => ({ path: e.name, size: Buffer.byteLength(e.content) }));
+    const rbHash = await sha256Hex(rbZip);
+
+    const rulesDir = await rollbackDir.getDirectoryHandle('rules');
+    let rule00Writes = 0;
+    const rule00Fh = await rulesDir.getFileHandle('rule_00.json');
+    const origR00CW = rule00Fh.createWritable.bind(rule00Fh);
+    rule00Fh.createWritable = async () => {
+      rule00Writes += 1;
+      const w = await origR00CW();
+      if (rule00Writes === 1) {
+        const origW = w.write.bind(w);
+        w.write = async val => {
+          siblingInFlight += 1;
+          await new Promise(r => setTimeout(r, 25));
+          try {
+            return await origW(val);
+          } finally {
+            siblingInFlight -= 1;
+          }
+        };
+      } else if (rule00Writes === 2 && inFlightWhenRollbackStarted === -1) {
+        inFlightWhenRollbackStarted = siblingInFlight;
+      }
+      return w;
+    };
+    const rule01Fh = await rulesDir.getFileHandle('rule_01.json');
+    const origR01CW = rule01Fh.createWritable.bind(rule01Fh);
+    let rule01Writes = 0;
+    rule01Fh.createWritable = async () => {
+      rule01Writes += 1;
+      const w = await origR01CW();
+      if (rule01Writes === 1) {
+        w.write = async () => {
+          await new Promise(r => setTimeout(r, 5));
+          throw new Error('simulated mid-batch failure');
+        };
+      }
+      return w;
+    };
+
+    const harness2 = createSettingsHarness({
+      fetch: async url => ({
+        ok: true,
+        arrayBuffer: async () => exactArrayBuffer(rbZip),
+        headers: { get: () => String(rbZip.byteLength) },
+        url
+      }),
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: rbFiles.length,
+            downloadBytes: rbZip.byteLength,
+            sha256: rbHash,
+            verifiedBy: 'signed-updates.json',
+            files: rbFiles
+          }
+        }
+      }
+    });
+    harness2.sandbox.showDirectoryPicker = async () => rollbackDir;
+    await harness2.sandbox.ChromaApp.initSharedUI();
+    harness2.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc2 = harness2.dom.window.document;
+    doc2.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(80);
+    const plan2 = await harness2.sandbox.ChromaUpdaterUI._test.buildSelectedInstallPlan();
+    assert.strictEqual(plan2.ok, true, plan2.reason);
+    doc2.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(80);
+    const installResult2 = await harness2.sandbox.ChromaUpdaterUI._test.installSelectedUpdate();
+    assert.strictEqual(installResult2.ok, false);
+
+    assert.strictEqual(inFlightWhenRollbackStarted, 0, 'rollback must wait until all in-flight parallel writes finish');
+    assert.strictEqual(rollbackDir._readText('rules/rule_00.json'), 'old');
+    assert.strictEqual(rollbackDir._readText('rules/rule_01.json'), 'old');
+    assert.match(doc2.querySelector('#updaterStatusTitle').textContent, /Install Rolled Back/);
+  });
+
+  await t.test('updater installs from staged IndexedDB package without a second fetch and falls back cleanly on cache mismatch', async () => {
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      { name: 'background/background.js', content: 'cached background', method: 0 }
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(e => ({ path: e.name, size: Buffer.byteLength(e.content) }));
+    const hash = await sha256Hex(zip);
+
+    function createMultiDbIndexedDb(initialDbs = {}) {
+      const dbs = new Map();
+      for (const [dbName, entries] of Object.entries(initialDbs)) {
+        dbs.set(dbName, new Map(Object.entries(entries)));
+      }
+      return {
+        _dbs: dbs,
+        open: dbName => {
+          if (!dbs.has(dbName)) dbs.set(dbName, new Map());
+          const storeMap = dbs.get(dbName);
+          const req = {};
+          const db = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: () => {},
+            close: () => {},
+            transaction: (_storeName, mode) => {
+              const tx = {
+                objectStore: () => ({
+                  get: key => {
+                    const getReq = {};
+                    queueMicrotask(() => {
+                      getReq.result = storeMap.get(key);
+                      getReq.onsuccess?.();
+                      if (mode === 'readonly') tx.oncomplete?.();
+                    });
+                    return getReq;
+                  },
+                  put: (value, key) => {
+                    storeMap.set(key, value);
+                    queueMicrotask(() => tx.oncomplete?.());
+                  },
+                  delete: key => {
+                    storeMap.delete(key);
+                    queueMicrotask(() => tx.oncomplete?.());
+                  }
+                }),
+                oncomplete: null,
+                onerror: null,
+                onabort: null
+              };
+              return tx;
+            }
+          };
+          queueMicrotask(() => {
+            req.result = db;
+            req.onsuccess?.();
+          });
+          return req;
+        }
+      };
+    }
+
+    // Part 1: Staged package matches -> 0 network fetches and cache cleared after success
+    let fetchCalls = 0;
+    const idb1 = createMultiDbIndexedDb({
+      'chroma-updater-cache': {
+        stagedZip: {
+          kind: 'chroma-staged-update-package',
+          version: '1.0.2',
+          sha256: hash,
+          downloadBytes: zip.byteLength,
+          bytes: exactArrayBuffer(zip)
+        }
+      }
+    });
+    const dir1 = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      { files: [{ path: 'background/background.js', content: 'old background' }] }
+    );
+    const harness1 = createSettingsHarness({
+      fetch: async () => {
+        fetchCalls += 1;
+        throw new Error('should not fetch when staged ZIP matches');
+      },
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    harness1.sandbox.indexedDB = idb1;
+    harness1.sandbox.showDirectoryPicker = async () => dir1;
+
+    await harness1.sandbox.ChromaApp.initSharedUI();
+    harness1.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc1 = harness1.dom.window.document;
+    doc1.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(80);
+    const plan1 = await harness1.sandbox.ChromaUpdaterUI._test.buildSelectedInstallPlan();
+    assert.strictEqual(plan1.ok, true);
+    doc1.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(80);
+    const res1 = await harness1.sandbox.ChromaUpdaterUI._test.installSelectedUpdate();
+    assert.strictEqual(res1.ok, true, res1.reason);
+    assert.strictEqual(fetchCalls, 0);
+    assert.strictEqual(dir1._readText('background/background.js'), 'cached background');
+    assert.strictEqual(idb1._dbs.get('chroma-updater-cache')?.has('stagedZip'), false, 'staged ZIP should be cleared after successful install');
+
+    // Part 2: Corrupted staged ZIP -> detects mismatch, clears bad entry, falls back to fetch
+    const corrupted = Buffer.from(zip);
+    corrupted[corrupted.length - 1] ^= 0xff;
+    let fallbackFetches = 0;
+    const idb2 = createMultiDbIndexedDb({
+      'chroma-updater-cache': {
+        stagedZip: {
+          kind: 'chroma-staged-update-package',
+          version: '1.0.2',
+          sha256: hash,
+          downloadBytes: corrupted.byteLength,
+          bytes: exactArrayBuffer(corrupted)
+        }
+      }
+    });
+    const dir2 = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      { files: [{ path: 'background/background.js', content: 'old background' }] }
+    );
+    const harness2 = createSettingsHarness({
+      fetch: async url => {
+        fallbackFetches += 1;
+        return {
+          ok: true,
+          arrayBuffer: async () => exactArrayBuffer(zip),
+          headers: { get: () => String(zip.byteLength) },
+          url
+        };
+      },
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    harness2.sandbox.indexedDB = idb2;
+    harness2.sandbox.showDirectoryPicker = async () => dir2;
+
+    await harness2.sandbox.ChromaApp.initSharedUI();
+    harness2.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc2 = harness2.dom.window.document;
+    doc2.querySelector('#chooseInstallFolderBtn').click();
+    await settleDomAsyncWork(80);
+    const plan2 = await harness2.sandbox.ChromaUpdaterUI._test.buildSelectedInstallPlan();
+    assert.strictEqual(plan2.ok, true);
+    doc2.querySelector('#runFolderProbeBtn').click();
+    await settleDomAsyncWork(80);
+    const res2 = await harness2.sandbox.ChromaUpdaterUI._test.installSelectedUpdate();
+    assert.strictEqual(res2.ok, true, res2.reason);
+    assert.strictEqual(fallbackFetches, 1);
+    assert.strictEqual(dir2._readText('background/background.js'), 'cached background');
+  });
+
+  await t.test('updater one-click Prepare Update runs folder pick/reconnect, inspect, plan, and write probe in one step', async () => {
+    const zipEntries = [
+      { name: 'manifest.json', content: JSON.stringify({ manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.2' }), method: 0 },
+      { name: 'background/background.js', content: 'new background', method: 0 }
+    ];
+    const zip = makeZip(zipEntries);
+    const packageFiles = zipEntries.map(e => ({ path: e.name, size: Buffer.byteLength(e.content) }));
+    const hash = await sha256Hex(zip);
+
+    const directory = createMockInstallDirectory(
+      { manifest_version: 3, name: 'Chroma Ad-Blocker', version: '1.0.1' },
+      { files: [{ path: 'background/background.js', content: 'old background' }] }
+    );
+    const harness = createSettingsHarness({
+      responses: {
+        UPDATE_PACKAGE_INSPECT: {
+          ok: true,
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip'
+          },
+          package: {
+            version: '1.0.2',
+            entryCount: packageFiles.length,
+            downloadBytes: zip.byteLength,
+            sha256: hash,
+            verifiedBy: 'signed-updates.json',
+            files: packageFiles
+          }
+        }
+      }
+    });
+    harness.sandbox.showDirectoryPicker = async () => directory;
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    harness.sandbox.ChromaUpdaterUI.initUpdaterPanel();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    assert.strictEqual(doc.querySelector('#prepareUpdateBtn').disabled, false);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, true);
+    assert.strictEqual(doc.querySelector('#updaterAdvancedSteps').open, false);
+
+    // One call to prepareSelectedUpdate picks folder, verifies package, builds plan, and runs write probe
+    const prep = await harness.sandbox.ChromaUpdaterUI._test.prepareSelectedUpdate();
+    assert.strictEqual(prep.ok, true, prep.reason);
+    assert.ok(doc.querySelector('#updaterStepFolder').classList.contains('updater-step--ok'));
+    assert.ok(doc.querySelector('#updaterStepRelease').classList.contains('updater-step--ok'));
+    assert.ok(doc.querySelector('#updaterStepPackage').classList.contains('updater-step--ok'));
+    assert.ok(doc.querySelector('#updaterStepPlan').classList.contains('updater-step--ok'));
+    assert.ok(doc.querySelector('#updaterStepWrite').classList.contains('updater-step--ok'));
+    assert.strictEqual(doc.querySelector('#updaterPlanSummary').hidden, false);
+    assert.strictEqual(doc.querySelector('#installUpdateBtn').disabled, false);
+    assertNextUpdaterAction(doc, 'installUpdateBtn');
+    assert.match(doc.querySelector('#updaterStatusTitle').textContent, /Ready to Install v1\.0\.2/);
   });
 
   await t.test('proxy credential UI never hydrates password fields from stored config', () => {

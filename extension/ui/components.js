@@ -499,23 +499,25 @@ const ChromaComponents = (() => {
             <div class="updater-action-group__label">Folder</div>
             <div class="updater-action-buttons">
               <button class="reset-btn compact-action-btn action-btn" id="chooseInstallFolderBtn" type="button">Choose Chroma Folder</button>
-            </div>
-          </div>
-          <div class="updater-action-group updater-action-group--package">
-            <div class="updater-action-group__label">Package</div>
-            <div class="updater-action-buttons">
-              <button class="reset-btn compact-action-btn action-btn" id="inspectPackageBtn" type="button">Inspect Package ZIP</button>
-              <button class="reset-btn compact-action-btn action-btn" id="buildInstallPlanBtn" type="button">Build Install Plan</button>
-              <button class="reset-btn compact-action-btn action-btn" id="runFolderProbeBtn" type="button" disabled>Run Write Probe</button>
+              <button class="reset-btn compact-action-btn action-btn" id="chooseDifferentFolderBtn" type="button" hidden>Choose Different Folder</button>
             </div>
           </div>
           <div class="updater-action-group updater-action-group--install">
-            <div class="updater-action-group__label">Install</div>
+            <div class="updater-action-group__label">Update</div>
             <div class="updater-action-buttons">
+              <button class="reset-btn compact-action-btn action-btn" id="prepareUpdateBtn" type="button">Prepare Update</button>
               <button class="reset-btn compact-action-btn action-btn action-btn--primary" id="installUpdateBtn" type="button" disabled>Install Update</button>
             </div>
           </div>
         </div>
+        <details class="updater-advanced" id="updaterAdvancedSteps">
+          <summary class="updater-advanced__summary">Manual step controls</summary>
+          <div class="updater-advanced__buttons">
+            <button class="reset-btn compact-action-btn action-btn" id="inspectPackageBtn" type="button">Inspect Package ZIP</button>
+            <button class="reset-btn compact-action-btn action-btn" id="buildInstallPlanBtn" type="button">Build Install Plan</button>
+            <button class="reset-btn compact-action-btn action-btn" id="runFolderProbeBtn" type="button" disabled>Run Write Probe</button>
+          </div>
+        </details>
         <div class="updater-plan" id="updaterPlanSummary" hidden>
           <div class="updater-plan__counts" aria-label="Install plan summary">
             <div class="updater-plan__count">
