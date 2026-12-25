@@ -34,7 +34,7 @@ Release versions must use exactly three numeric components: `X.Y.Z`.
 - Upload the generated `chroma-ad-blocker-vX.Y.Z.zip`.
 - Keep `package.json` and public version references synchronized for project consistency.
 
-Do not publish two-component or four-component release versions even though Chrome's manifest format and the current package parser accept additional dotted forms. Chroma's guided-update comparison currently evaluates the first three components, so the release policy is deliberately stricter.
+Do not publish two-component or four-component release versions even though Chrome's manifest format and the guided updater accept up to four numeric components. Keeping releases strictly on `X.Y.Z` keeps version tags, package names, and docs consistent.
 
 ## Update Signing Key
 
@@ -62,7 +62,7 @@ npm.cmd run package:extension
 if ($LASTEXITCODE -ne 0) { return }
 ```
 
-Only a successful required-signing run produces a release candidate. The current script constructs, verifies, and writes the ZIP before it loads and validates the private signing key. If signing then fails, a new ZIP can remain in `dist/` while `updates.json` is missing or belongs to an earlier run. Treat any nonzero exit as a failed build and upload neither artifact; correct the key problem, rerun successfully, and verify that the ZIP and signed manifest are the pair from that successful run.
+Only a successful required-signing run produces a release candidate. The package script validates trust-anchor alignment and loads, validates, and signs with the private key before writing `dist/chroma-ad-blocker-v<version>.zip` and `dist/updates.json`. Still treat any nonzero exit as a failed build and upload neither artifact; correct the key problem, rerun successfully, and verify that the ZIP and signed manifest are the pair from that successful run.
 
 ## Guide Generation
 
@@ -136,7 +136,7 @@ Before sharing a build, complete this checklist from a clean working tree or rev
 - [ ] The ZIP size and SHA-256 exactly match the values in that `updates.json`.
 - [ ] `updates.json` signature key ID matches `chroma-update-signing-2026-06`.
 - [ ] Fresh unpacked install from the generated package contents.
-- [ ] Guided updater test from the previous release to the candidate build, including folder selection, package inspection, dry-run plan, write probe, install, and **Reload Chroma**.
+- [ ] Guided updater test from the previous release to the candidate build, including **Prepare Update** (folder selection/reconnection, package inspection, dry-run plan, and write probe), **Install Update**, and **Reload Chroma** (plus **Manual step controls** smoke check).
 - [ ] Current-version updater test after reload: **Settings -> Updates** should show **Chroma Is Current** without presenting an in-progress install flow.
 - [ ] Manual fallback update test by extracting the release ZIP over the existing unpacked folder.
 - [ ] YouTube normal video test.

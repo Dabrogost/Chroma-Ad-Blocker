@@ -664,4 +664,374 @@ test('update package ZIP inspection', async (t) => {
     assert.strictEqual(result.code, 'release_unavailable');
     assert.match(result.reason, /metadata could not be reached/i);
   });
+
+  await t.test('rejects case-insensitive duplicate ZIP entries for cross-platform safety', async () => {
+    const api = loadUpdatePackage();
+    const zip = makePackageZip({
+      extraEntries: [
+        { name: 'docs/ToS.md', content: 'A' },
+        { name: 'docs/tos.md', content: 'B' }
+      ]
+    });
+
+    const result = await api.inspectUpdateZip(exactArrayBuffer(zip), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' }
+    });
+
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.code, 'duplicate_zip_entry');
+  });
+
+  await t.test('rejects tmp/ and temp/ directories consistently with package builder', async () => {
+    const api = loadUpdatePackage();
+    const zip = makePackageZip({
+      extraEntries: [{ name: 'tmp/scratch.js', content: 'x' }]
+    });
+    const result = await api.inspectUpdateZip(exactArrayBuffer(zip), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' }
+    });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.code, 'forbidden_zip_path');
+  });
+
+  await t.test('handles EOCD magic bytes inside trailing ZIP comment and rejects local header mismatches', async () => {
+    const api = loadUpdatePackage();
+    const baseZip = makePackageZip();
+    const fakeComment = Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const zipWithComment = Buffer.concat([baseZip, fakeComment]);
+    // Update the real EOCD comment length field (last 2 bytes of baseZip)
+    zipWithComment.writeUInt16LE(fakeComment.length, baseZip.length - 2);
+
+    const commentRes = await api.inspectUpdateZip(exactArrayBuffer(zipWithComment), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' }
+    });
+    assert.strictEqual(commentRes.ok, true);
+
+    // Tamper local header filename of first entry (manifest.json -> xanifest.json)
+    const tampered = Buffer.from(baseZip);
+    const localNameOffset = 30;
+    assert.strictEqual(tampered.subarray(localNameOffset, localNameOffset + 13).toString('utf8'), 'manifest.json');
+    tampered[localNameOffset] = 'x'.charCodeAt(0);
+    const mismatchRes = await api.inspectUpdateZip(exactArrayBuffer(tampered), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' }
+    });
+    assert.strictEqual(mismatchRes.ok, false);
+    assert.strictEqual(mismatchRes.code, 'invalid_zip');
+    assert.match(mismatchRes.reason, /filename mismatch/i);
+  });
+
+  await t.test('enforces streaming cap during inflateRaw for zip-bomb defense', async () => {
+    const api = loadUpdatePackage();
+    const manifest = makeManifest('1.0.2');
+    const bigPayload = Buffer.alloc(256 * 1024, 0);
+    const zip = makeZip([
+      { name: 'manifest.json', content: JSON.stringify(manifest) },
+      { name: 'background/background.js', content: "'use strict';" },
+      { name: 'ui/popup.html', content: '<!doctype html>' },
+      { name: 'ui/settings.html', content: '<!doctype html>' },
+      { name: 'icons/icon16.png', content: 'png' },
+      { name: 'content/content.js', content: "'use strict';" },
+      { name: 'content/content.css', content: 'body{}' },
+      { name: 'rules/rules_custom.json', content: '[]' },
+      { name: 'bomb.bin', content: bigPayload }
+    ]);
+    // Overwrite bomb.bin's central directory uncompressedSize to 10 bytes
+    const cdStart = zip.readUInt32LE(zip.length - 6);
+    const bombNameIdx = zip.indexOf(Buffer.from('bomb.bin'), cdStart);
+    assert.ok(bombNameIdx > cdStart);
+    const bombCdOffset = bombNameIdx - 46;
+    zip.writeUInt32LE(10, bombCdOffset + 24);
+
+    const res = await api.inspectUpdateZip(exactArrayBuffer(zip), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' }
+    });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.code, 'zip_too_large');
+  });
+
+  await t.test('streams and cancels oversized updates.json without calling arrayBuffer()', async () => {
+    let arrayBufferCalled = false;
+    let readerCancelled = false;
+    const chunk = new Uint8Array(40 * 1024);
+    let readCount = 0;
+    const api = loadUpdatePackage({
+      checkForUpdate: async () => ({
+        updateAvailable: true,
+        latestVersion: '1.0.2',
+        asset: {
+          name: 'chroma-ad-blocker-v1.0.2.zip',
+          downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip',
+          size: 100
+        },
+        assetStatus: 'found',
+        updateManifestAsset: {
+          name: 'updates.json',
+          downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/updates.json',
+          size: 0
+        },
+        updateManifestStatus: 'found'
+      }),
+      fetch: async () => ({
+        ok: true,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            read: async () => {
+              readCount += 1;
+              if (readCount <= 3) return { done: false, value: chunk };
+              return { done: true, value: undefined };
+            },
+            cancel: async () => { readerCancelled = true; },
+            releaseLock: () => {}
+          })
+        },
+        arrayBuffer: async () => {
+          arrayBufferCalled = true;
+          return new ArrayBuffer(0);
+        }
+      })
+    });
+
+    const result = await api.inspectLatestUpdatePackage({ force: true });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.code, 'update_manifest_too_large');
+    assert.strictEqual(arrayBufferCalled, false);
+    assert.strictEqual(readerCancelled, true);
+  });
+
+  await t.test('reports malformed base64url and wrong-length signatures as invalid_update_signature', async () => {
+    const zip = makePackageZip();
+    for (const badSig of ['AAAAA', 'AAAA']) {
+      const updateManifestBytes = makeUpdateManifestBuffer(zip, {
+        signatureOverrides: { value: badSig }
+      });
+      const updateManifestAsset = makeUpdateManifestAsset(updateManifestBytes);
+      const api = loadUpdatePackage({
+        checkForUpdate: async () => ({
+          updateAvailable: true,
+          latestVersion: '1.0.2',
+          asset: {
+            name: 'chroma-ad-blocker-v1.0.2.zip',
+            downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip',
+            size: zip.byteLength
+          },
+          assetStatus: 'found',
+          updateManifestAsset,
+          updateManifestStatus: 'found'
+        }),
+        fetch: async () => ({
+          ok: true,
+          headers: { get: () => String(updateManifestBytes.byteLength) },
+          arrayBuffer: async () => exactArrayBuffer(updateManifestBytes)
+        })
+      });
+
+      const res = await api.inspectLatestUpdatePackage({ force: true });
+      assert.strictEqual(res.ok, false);
+      assert.strictEqual(res.code, 'invalid_update_signature');
+      assert.doesNotMatch(res.reason, /not valid JSON/i);
+    }
+  });
+
+  await t.test('enforces minimum_chrome_version when browser version is known and fails open when unknown', async () => {
+    const api = loadUpdatePackage();
+    const manifest = makeManifest('1.0.2');
+    manifest.minimum_chrome_version = '140';
+    const zip = makePackageZip({ manifest });
+
+    const blocked = await api.inspectUpdateZip(exactArrayBuffer(zip), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' },
+      currentBrowserVersion: '130.0.0.0'
+    });
+    assert.strictEqual(blocked.ok, false);
+    assert.strictEqual(blocked.code, 'unsupported_browser_version');
+
+    const allowed = await api.inspectUpdateZip(exactArrayBuffer(zip), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' },
+      currentBrowserVersion: '140.0.0.0'
+    });
+    assert.strictEqual(allowed.ok, true);
+
+    const failOpen = await api.inspectUpdateZip(exactArrayBuffer(zip), {
+      expectedVersion: '1.0.2',
+      currentManifest: { version: '1.0.1' }
+    });
+    assert.strictEqual(failOpen.ok, true);
+  });
+
+  await t.test('verifies signatures against secondary keys in UPDATE_TRUST.trustedKeys and reports rate limits', async () => {
+    const successor = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const succPub = successor.publicKey.export({ format: 'jwk' });
+    succPub.key_ops = ['verify'];
+    succPub.ext = true;
+    const succPriv = successor.privateKey.export({ format: 'jwk' });
+    const zip = makePackageZip();
+    const manifest = {
+      schema: 'chroma-update-manifest-v1',
+      version: '1.0.2',
+      package: { name: 'chroma-ad-blocker-v1.0.2.zip', bytes: zip.byteLength, sha256: sha256Hex(zip) }
+    };
+    const signed = signUpdateManifest(manifest, { privateJwk: succPriv, keyId: 'chroma-update-signing-2027-01' });
+    const manifestBuf = Buffer.from(JSON.stringify(signed));
+    const manifestAsset = makeUpdateManifestAsset(manifestBuf);
+
+    const sandbox = {
+      console, Blob, Response, DecompressionStream, TextDecoder, TextEncoder,
+      DataView, Uint8Array, ArrayBuffer, URL, atob: globalThis.atob, crypto: globalThis.crypto,
+      UPDATE_TRUST: {
+        schema: TEST_UPDATE_TRUST.schema,
+        signatureAlgorithm: TEST_UPDATE_TRUST.signatureAlgorithm,
+        keyId: TEST_UPDATE_TRUST.keyId,
+        publicKeyJwk: TEST_UPDATE_TRUST.publicKeyJwk,
+        trustedKeys: {
+          [TEST_UPDATE_TRUST.keyId]: TEST_UPDATE_TRUST.publicKeyJwk,
+          'chroma-update-signing-2027-01': succPub
+        }
+      },
+      checkForUpdate: async () => ({
+        updateAvailable: true,
+        latestVersion: '1.0.2',
+        asset: {
+          name: 'chroma-ad-blocker-v1.0.2.zip',
+          downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip',
+          size: zip.byteLength
+        },
+        assetStatus: 'found',
+        updateManifestAsset: manifestAsset,
+        updateManifestStatus: 'found'
+      }),
+      fetch: async url => {
+        if (url === manifestAsset.downloadUrl) {
+          return { ok: true, headers: { get: () => String(manifestBuf.byteLength) }, arrayBuffer: async () => exactArrayBuffer(manifestBuf) };
+        }
+        return { ok: true, headers: { get: () => String(zip.byteLength) }, arrayBuffer: async () => exactArrayBuffer(zip) };
+      },
+      chrome: { runtime: { getManifest: () => ({ name: 'Chroma Ad-Blocker', version: '1.0.1' }) } }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(updatePackageCode, sandbox);
+
+    const res = await sandbox.__updatePackageExports.inspectLatestUpdatePackage({ force: true });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.package.signatureKeyId, 'chroma-update-signing-2027-01');
+
+    const rateApi = loadUpdatePackage({
+      checkForUpdate: async () => ({ updateAvailable: false, latestVersion: null, assetStatus: 'rate-limited' })
+    });
+    const rateRes = await rateApi.inspectLatestUpdatePackage({ force: true });
+    assert.strictEqual(rateRes.ok, false);
+    assert.strictEqual(rateRes.code, 'release_rate_limited');
+    assert.match(rateRes.reason, /rate limit/i);
+  });
+
+  await t.test('stages verified ZIP bytes in IndexedDB cache during inspection and clears cache when current', async () => {
+    const zip = makePackageZip();
+    const updateManifestBytes = makeUpdateManifestBuffer(zip);
+    const updateManifestAsset = makeUpdateManifestAsset(updateManifestBytes);
+    const asset = {
+      name: 'chroma-ad-blocker-v1.0.2.zip',
+      downloadUrl: 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/v1.0.2/chroma-ad-blocker-v1.0.2.zip',
+      size: zip.byteLength
+    };
+    const dbStores = new Map();
+    const mockIndexedDB = {
+      open: dbName => {
+        const req = {};
+        if (!dbStores.has(dbName)) dbStores.set(dbName, new Map());
+        const storeMap = dbStores.get(dbName);
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore: () => {},
+          close: () => {},
+          transaction: (_storeName, mode) => {
+            const tx = {
+              objectStore: () => ({
+                get: key => {
+                  const getReq = {};
+                  queueMicrotask(() => {
+                    getReq.result = storeMap.get(key);
+                    getReq.onsuccess?.();
+                    if (mode === 'readonly') tx.oncomplete?.();
+                  });
+                  return getReq;
+                },
+                put: (value, key) => {
+                  storeMap.set(key, value);
+                  queueMicrotask(() => tx.oncomplete?.());
+                },
+                delete: key => {
+                  storeMap.delete(key);
+                  queueMicrotask(() => tx.oncomplete?.());
+                }
+              }),
+              oncomplete: null,
+              onerror: null,
+              onabort: null
+            };
+            return tx;
+          }
+        };
+        queueMicrotask(() => {
+          req.result = db;
+          req.onsuccess?.();
+        });
+        return req;
+      }
+    };
+
+    let updateAvailable = true;
+    const sandbox = {
+      console, Blob, Response, DecompressionStream, TextDecoder, TextEncoder,
+      DataView, Uint8Array, ArrayBuffer, URL, atob: globalThis.atob, crypto: globalThis.crypto,
+      indexedDB: mockIndexedDB,
+      UPDATE_TRUST: {
+        schema: TEST_UPDATE_TRUST.schema,
+        signatureAlgorithm: TEST_UPDATE_TRUST.signatureAlgorithm,
+        keyId: TEST_UPDATE_TRUST.keyId,
+        publicKeyJwk: TEST_UPDATE_TRUST.publicKeyJwk
+      },
+      checkForUpdate: async () => (updateAvailable ? {
+        updateAvailable: true,
+        latestVersion: '1.0.2',
+        release: { version: '1.0.2', tagName: 'v1.0.2' },
+        asset,
+        assetStatus: 'found',
+        updateManifestAsset,
+        updateManifestStatus: 'found'
+      } : { updateAvailable: false, latestVersion: null, assetStatus: 'none' }),
+      fetch: async url => {
+        if (url === updateManifestAsset.downloadUrl) {
+          return { ok: true, headers: { get: () => String(updateManifestBytes.byteLength) }, arrayBuffer: async () => exactArrayBuffer(updateManifestBytes) };
+        }
+        return { ok: true, headers: { get: () => String(zip.byteLength) }, arrayBuffer: async () => exactArrayBuffer(zip) };
+      },
+      chrome: { runtime: { getManifest: () => ({ name: 'Chroma Ad-Blocker', version: '1.0.1' }) } }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(updatePackageCode, sandbox);
+
+    const inspected = await sandbox.__updatePackageExports.inspectLatestUpdatePackage({ force: true });
+    assert.strictEqual(inspected.ok, true);
+    assert.strictEqual(inspected.package.stagedInCache, true);
+    const cached = dbStores.get('chroma-updater-cache')?.get('stagedZip');
+    assert.ok(cached);
+    assert.strictEqual(cached.kind, 'chroma-staged-update-package');
+    assert.strictEqual(cached.sha256, sha256Hex(zip));
+    assert.strictEqual(cached.bytes.byteLength, zip.byteLength);
+
+    updateAvailable = false;
+    const current = await sandbox.__updatePackageExports.inspectLatestUpdatePackage({ force: true });
+    assert.strictEqual(current.ok, true);
+    assert.strictEqual(current.updateAvailable, false);
+    assert.strictEqual(dbStores.get('chroma-updater-cache')?.has('stagedZip'), false);
+  });
 });

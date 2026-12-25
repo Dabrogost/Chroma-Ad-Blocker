@@ -163,6 +163,14 @@ test('updater UI install safety helpers', async (t) => {
     assert.strictEqual(unavailable.ok, false);
     assert.match(unavailable.reason, /could not be reached/i);
 
+    const rateLimited = api.validateReleaseMetadata({
+      updateAvailable: false,
+      latestVersion: null,
+      assetStatus: 'rate-limited'
+    }, currentManifest);
+    assert.strictEqual(rateLimited.ok, false);
+    assert.match(rateLimited.reason, /rate limit/i);
+
     const routerError = api.validateReleaseMetadata({
       ok: false,
       code: 'handler_error',

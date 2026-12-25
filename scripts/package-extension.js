@@ -332,19 +332,49 @@ function readUpdateSigningPrivateKey() {
   return JSON.parse(fs.readFileSync(keyPath, 'utf8'));
 }
 
-function readBundledUpdatePublicKey() {
-  const source = fs.readFileSync(updateTrustPath, 'utf8');
+function readBundledUpdateTrust(source = fs.readFileSync(updateTrustPath, 'utf8')) {
+  const readConst = name => {
+    const match = source.match(new RegExp(`\\bconst\\s+${name}\\s*=\\s*['"]([^'"]+)['"]`));
+    return match ? match[1] : null;
+  };
   const readField = field => {
-    const match = source.match(new RegExp(`\\b${field}: '([^']+)'`));
-    if (!match) throw new Error(`Bundled update public key is missing ${field}.`);
-    return match[1];
+    const literalMatch = source.match(new RegExp(`\\b${field}:\\s*['"]([^'"]+)['"]`));
+    if (literalMatch) return literalMatch[1];
+    const refMatch = source.match(new RegExp(`\\b${field}:\\s*([A-Za-z_$][A-Za-z0-9_$]*)`));
+    if (refMatch) {
+      const resolved = readConst(refMatch[1]);
+      if (resolved) return resolved;
+    }
+    throw new Error(`Bundled update trust anchor is missing ${field}.`);
   };
   return {
-    kty: readField('kty'),
-    crv: readField('crv'),
-    x: readField('x'),
-    y: readField('y')
+    schema: readField('schema'),
+    signatureAlgorithm: readField('signatureAlgorithm'),
+    keyId: readField('keyId'),
+    publicKeyJwk: {
+      kty: readField('kty'),
+      crv: readField('crv'),
+      x: readField('x'),
+      y: readField('y')
+    }
   };
+}
+
+function readBundledUpdatePublicKey() {
+  return readBundledUpdateTrust().publicKeyJwk;
+}
+
+function validateBundledUpdateTrust(bundledTrust = readBundledUpdateTrust()) {
+  if (bundledTrust.schema !== UPDATE_MANIFEST_SCHEMA) {
+    throw new Error(`Bundled update manifest schema (${bundledTrust.schema}) does not match package script (${UPDATE_MANIFEST_SCHEMA}).`);
+  }
+  if (bundledTrust.signatureAlgorithm !== UPDATE_SIGNATURE_ALGORITHM) {
+    throw new Error(`Bundled update signature algorithm (${bundledTrust.signatureAlgorithm}) does not match package script (${UPDATE_SIGNATURE_ALGORITHM}).`);
+  }
+  if (bundledTrust.keyId !== UPDATE_SIGNING_KEY_ID) {
+    throw new Error(`Bundled update signing keyId (${bundledTrust.keyId}) does not match package script (${UPDATE_SIGNING_KEY_ID}).`);
+  }
+  return true;
 }
 
 function publicKeyFromPrivateJwk(privateJwk) {
@@ -504,7 +534,6 @@ function main() {
     process.exit(1);
   }
 
-  fs.mkdirSync(distDir, { recursive: true });
   const files = releaseFiles();
   const zip = makeZip(files);
   const verificationErrors = [
@@ -517,7 +546,14 @@ function main() {
     process.exit(1);
   }
 
-  fs.writeFileSync(zipPath, zip);
+  validateBundledUpdateTrust();
+  const signingPrivateKey = readUpdateSigningPrivateKey();
+  if (signingPrivateKey) {
+    validateUpdateSigningPrivateKey(signingPrivateKey);
+  } else if (shouldRequireSignedUpdates()) {
+    console.error(`Missing update signing key. Set ${UPDATE_SIGNING_PRIVATE_KEY_FILE_ENV} or ${UPDATE_SIGNING_PRIVATE_KEY_JWK_ENV}, or create ${DEFAULT_UPDATE_SIGNING_PRIVATE_KEY_FILE}.`);
+    process.exit(1);
+  }
 
   const hash = crypto.createHash('sha256').update(zip).digest('hex');
   let updateManifest = buildUpdateManifest({
@@ -526,17 +562,14 @@ function main() {
     zipBytes: zip.length,
     sha256: hash
   });
-  const signingPrivateKey = readUpdateSigningPrivateKey();
   if (signingPrivateKey) {
-    validateUpdateSigningPrivateKey(signingPrivateKey);
     updateManifest = signUpdateManifest(updateManifest, signingPrivateKey);
   } else {
-    if (shouldRequireSignedUpdates()) {
-      console.error(`Missing update signing key. Set ${UPDATE_SIGNING_PRIVATE_KEY_FILE_ENV} or ${UPDATE_SIGNING_PRIVATE_KEY_JWK_ENV}, or create ${DEFAULT_UPDATE_SIGNING_PRIVATE_KEY_FILE}.`);
-      process.exit(1);
-    }
     console.warn(`Update manifest is unsigned. Guided updater verification requires a signing key at ${DEFAULT_UPDATE_SIGNING_PRIVATE_KEY_FILE} or ${UPDATE_SIGNING_PRIVATE_KEY_FILE_ENV}.`);
   }
+
+  fs.mkdirSync(distDir, { recursive: true });
+  fs.writeFileSync(zipPath, zip);
   fs.writeFileSync(updateManifestPath, `${JSON.stringify(updateManifest, null, 2)}\n`);
 
   console.log(`ZIP: ${zipPath}`);
@@ -563,8 +596,10 @@ module.exports = {
   canonicalizeUpdateManifest,
   publicKeyFromPrivateJwk,
   readBundledUpdatePublicKey,
+  readBundledUpdateTrust,
   releaseFiles,
   signUpdateManifest,
+  validateBundledUpdateTrust,
   validateUpdateSigningPrivateKey,
   readZipEntries,
   verifyReleaseEntries,

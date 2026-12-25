@@ -4,7 +4,7 @@ This guide covers installing Chroma, enabling required browser features, trouble
 
 ## Quick Start
 
-1. Open [GitHub Releases](https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/latest) and download the release asset named `chroma-ad-blocker-vX.Y.Z.zip`. The **Source code** archives are repository snapshots, not the packaged extension. Extract the release ZIP to a folder you will keep; Chrome loads Chroma from that folder.
+1. Open [GitHub Releases](https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/latest) and download the release asset named `chroma-ad-blocker-vX.Y.Z.zip`. The **Source code** archives are repository snapshots, not the packaged extension. Extract the release ZIP to a permanent folder you will keep, such as `Documents\Chroma-Ad-Blocker` (or `~/Documents/Chroma-Ad-Blocker`); Chrome loads Chroma from that folder. **Do not keep Chroma in `Downloads` or system/browser-protected folders**, because Chromium's File System Access API blocks writing to those locations and the guided updater cannot install updates there.
 2. Open `chrome://extensions` in Chrome or `edge://extensions` in Microsoft Edge.
 3. Toggle on **Developer Mode** in the top-right corner.
 4. Click **Load unpacked** and select the extracted folder that contains `manifest.json`.
@@ -23,14 +23,13 @@ Normal popup and settings loads use a cached GitHub release check for up to 6 ho
 
 When Chroma detects a newer release, the popup shows an update banner. Click it to open **Settings -> Updates**. If guided installation is available:
 
-1. Click **Check Latest Release**.
-2. Click **Choose Chroma Folder** and select the folder you originally loaded into Chrome, containing `manifest.json`. Select the installed folder, not a backup or a new download.
-3. Approve the browser's folder-access prompt.
-4. Click **Inspect Package ZIP**. Chroma downloads and verifies the signed release package automatically.
-5. Click **Build Install Plan** and review the files to be changed.
-6. Click **Run Write Probe** to confirm Chroma can write to the folder.
-7. Install the update. Chroma backs up affected files and attempts to restore them if installation fails.
-8. Click **Reload Chroma** to load the updated files. If direct reload is unavailable, Chroma opens `chrome://extensions` as a fallback.
+1. Click **Prepare Update**. In one guided step, Chroma asks you to select or reconnect your installed Chroma folder (containing `manifest.json`) if needed, downloads and verifies the signed release package, builds the dry-run install plan, and runs a write probe to confirm Chrome can write to that folder.
+   - Always select the folder Chrome currently loads, not a backup or a newly downloaded archive.
+   - If you previously moved your Chroma folder, click **Choose Different Folder** first so Chrome picks the new location.
+   - If you prefer to run folder inspection, planning, or the write probe one step at a time, expand **Manual step controls**.
+2. Review the dry-run install plan summary (`Add`, `Overwrite`, and `Remove` counts and file paths).
+3. Click **Install Update** and confirm. Chroma backs up affected files, writes the update, and attempts to restore the backup if installation fails.
+4. Click **Reload Chroma** to load the updated files. If direct reload is unavailable, Chroma opens `chrome://extensions` as a fallback.
 
 If the panel shows **Chroma Is Current**, no update is needed.
 
@@ -48,7 +47,7 @@ Manual updates do not receive the guided updater's signature verification. Downl
 4. Copy the extracted package contents over the current Chroma folder, keeping `manifest.json` at the folder root.
 5. Open `chrome://extensions` and click Chroma's refresh button.
 
-If the guided updater asks for folder access again after a browser restart, select the same installed Chroma folder and rerun the write probe.
+If the guided updater asks for folder access again after a browser restart, click **Prepare Update** (or **Reconnect Chroma Folder** in **Manual step controls**) and approve access to the same installed Chroma folder. If you moved the folder, click **Choose Different Folder**.
 
 ## Settings Navigation And Controls
 
@@ -125,6 +124,7 @@ For a broken page, sign-in problem, or accidentally hidden element, start with [
 | Quiet Console is off but an already-open tab still behaves differently. | Reload that tab. Turning Quiet Console off unregisters the page helper for new documents, but Chrome cannot remove page-context code that already ran in an existing document. |
 | Quiet Console is on but DevTools still shows blocked resource rows. | Chrome can still log browser-generated failures for blocked subresources. Quiet Console only handles known scriptlet/fingerprint warnings and known ad/tracker `fetch`, `XMLHttpRequest`, and `sendBeacon` paths. |
 | Guided updater is unavailable. | Use a Chromium browser that supports folder selection, or follow [Manual Update Fallback](#manual-update-fallback) for a trusted GitHub release. Do not use manual installation to bypass a failed package verification. |
+| Guided updater cannot write to the folder (or fails when installed in `Downloads`). | Chromium's File System Access API blocks extension writes to `Downloads` and other browser- or system-protected directories. Move your unpacked Chroma folder to a regular user directory such as `Documents\Chroma-Ad-Blocker`, reload it unpacked in `chrome://extensions` from the new path, then click **Choose Different Folder** in **Settings -> Updates** and run **Prepare Update**. |
 | Guided updater reports a missing release ZIP or `updates.json`. | The GitHub release must include the exact direct asset name `chroma-ad-blocker-vX.Y.Z.zip` and signed `updates.json`. Wait for corrected assets, or use the manual fallback only after independently confirming that you trust the release. |
 | Guided updater reports an invalid update signature. | Stop and do not install that release, including through the manual fallback. The `updates.json` file was not signed with Chroma's bundled update key or changed after signing; wait for a corrected authenticated release. |
 | Guided updater says Chroma is current. | No newer release is available for this install. Use **Check Latest Release** to force a fresh GitHub release check if a new release was just published. |

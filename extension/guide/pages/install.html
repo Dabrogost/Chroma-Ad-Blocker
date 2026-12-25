@@ -23,7 +23,7 @@
 <main id="guideMain" class="guide-main" tabindex="-1"><div class="guide-article-layout"><article class="guide-article"><nav class="guide-breadcrumbs" aria-label="Breadcrumb"><a href="../index.html">Guide home</a><span aria-hidden="true">/</span><span>Start Using Chroma</span></nav><header class="guide-article-header"><p class="guide-eyebrow">Start Using Chroma</p><h1 id="installation-configuration" tabindex="-1">Installation &amp; Configuration</h1><p class="guide-article-summary">Install or update Chroma, understand the main controls, import settings, and troubleshoot common setup issues.</p><a class="guide-settings-cta" href="../../ui/settings.html#protectionSection" data-settings-path="ui/settings.html#protectionSection"><span>Open protection settings</span><span aria-hidden="true">↗</span></a></header><div class="guide-content"><p>This guide covers installing Chroma, enabling required browser features, troubleshooting common issues, and understanding the main settings.</p>
 <h2 id="quick-start" tabindex="-1">Quick Start</h2>
 <ol>
-<li>Open <a href="https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases</a> and download the release asset named <code>chroma-ad-blocker-vX.Y.Z.zip</code>. The <strong>Source code</strong> archives are repository snapshots, not the packaged extension. Extract the release ZIP to a folder you will keep; Chrome loads Chroma from that folder.</li>
+<li>Open <a href="https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases</a> and download the release asset named <code>chroma-ad-blocker-vX.Y.Z.zip</code>. The <strong>Source code</strong> archives are repository snapshots, not the packaged extension. Extract the release ZIP to a permanent folder you will keep, such as <code>Documents\Chroma-Ad-Blocker</code> (or <code>~/Documents/Chroma-Ad-Blocker</code>); Chrome loads Chroma from that folder. <strong>Do not keep Chroma in <code>Downloads</code> or system/browser-protected folders</strong>, because Chromium's File System Access API blocks writing to those locations and the guided updater cannot install updates there.</li>
 <li>Open <code>chrome://extensions</code> in Chrome or <code>edge://extensions</code> in Microsoft Edge.</li>
 <li>Toggle on <strong>Developer Mode</strong> in the top-right corner.</li>
 <li>Click <strong>Load unpacked</strong> and select the extracted folder that contains <code>manifest.json</code>.</li>
@@ -41,13 +41,15 @@
 <p>Normal popup and settings loads use a cached GitHub release check for up to 6 hours. The <strong>Check Latest Release</strong> button forces a fresh check when you want to look for a newly published release immediately.</p>
 <p>When Chroma detects a newer release, the popup shows an update banner. Click it to open <strong>Settings -&gt; Updates</strong>. If guided installation is available:</p>
 <ol>
-<li>Click <strong>Check Latest Release</strong>.</li>
-<li>Click <strong>Choose Chroma Folder</strong> and select the folder you originally loaded into Chrome, containing <code>manifest.json</code>. Select the installed folder, not a backup or a new download.</li>
-<li>Approve the browser's folder-access prompt.</li>
-<li>Click <strong>Inspect Package ZIP</strong>. Chroma downloads and verifies the signed release package automatically.</li>
-<li>Click <strong>Build Install Plan</strong> and review the files to be changed.</li>
-<li>Click <strong>Run Write Probe</strong> to confirm Chroma can write to the folder.</li>
-<li>Install the update. Chroma backs up affected files and attempts to restore them if installation fails.</li>
+<li>Click <strong>Prepare Update</strong>. In one guided step, Chroma asks you to select or reconnect your installed Chroma folder (containing <code>manifest.json</code>) if needed, downloads and verifies the signed release package, builds the dry-run install plan, and runs a write probe to confirm Chrome can write to that folder.
+<ul>
+<li>Always select the folder Chrome currently loads, not a backup or a newly downloaded archive.</li>
+<li>If you previously moved your Chroma folder, click <strong>Choose Different Folder</strong> first so Chrome picks the new location.</li>
+<li>If you prefer to run folder inspection, planning, or the write probe one step at a time, expand <strong>Manual step controls</strong>.</li>
+</ul>
+</li>
+<li>Review the dry-run install plan summary (<code>Add</code>, <code>Overwrite</code>, and <code>Remove</code> counts and file paths).</li>
+<li>Click <strong>Install Update</strong> and confirm. Chroma backs up affected files, writes the update, and attempts to restore the backup if installation fails.</li>
 <li>Click <strong>Reload Chroma</strong> to load the updated files. If direct reload is unavailable, Chroma opens <code>chrome://extensions</code> as a fallback.</li>
 </ol>
 <p>If the panel shows <strong>Chroma Is Current</strong>, no update is needed.</p>
@@ -62,7 +64,7 @@
 <li>Copy the extracted package contents over the current Chroma folder, keeping <code>manifest.json</code> at the folder root.</li>
 <li>Open <code>chrome://extensions</code> and click Chroma's refresh button.</li>
 </ol>
-<p>If the guided updater asks for folder access again after a browser restart, select the same installed Chroma folder and rerun the write probe.</p>
+<p>If the guided updater asks for folder access again after a browser restart, click <strong>Prepare Update</strong> (or <strong>Reconnect Chroma Folder</strong> in <strong>Manual step controls</strong>) and approve access to the same installed Chroma folder. If you moved the folder, click <strong>Choose Different Folder</strong>.</p>
 <h2 id="settings-navigation-and-controls" tabindex="-1">Settings Navigation And Controls</h2>
 <p>Open the Chroma popup and click the <strong>Open Settings</strong> gear beside Protection Events. Settings navigation links jump to <strong>Protection</strong>, <strong>Filter lists</strong>, <strong>Proxy</strong>, <strong>Health</strong>, <strong>Statistics</strong>, <strong>Updates</strong>, <strong>Scriptlets</strong>, <strong>Zapper</strong>, <strong>Request log</strong>, and <strong>Backup</strong>. Within Protection, controls are grouped under <strong>Ad blocking</strong>, <strong>YouTube</strong>, <strong>Spotify</strong>, <strong>Privacy</strong>, <strong>Advanced</strong>, and <strong>Appearance</strong>.</p>
 <p>The master switch shows whether protection is on or off. Wait for a pending save to finish before making another change; a failed save displays an error. Enable both master protection and <strong>YouTube ad acceleration</strong> to choose an acceleration speed.</p>
@@ -271,6 +273,10 @@
 <tr>
 <td>Guided updater is unavailable.</td>
 <td>Use a Chromium browser that supports folder selection, or follow <a href="#manual-update-fallback">Manual Update Fallback</a> for a trusted GitHub release. Do not use manual installation to bypass a failed package verification.</td>
+</tr>
+<tr>
+<td>Guided updater cannot write to the folder (or fails when installed in <code>Downloads</code>).</td>
+<td>Chromium's File System Access API blocks extension writes to <code>Downloads</code> and other browser- or system-protected directories. Move your unpacked Chroma folder to a regular user directory such as <code>Documents\Chroma-Ad-Blocker</code>, reload it unpacked in <code>chrome://extensions</code> from the new path, then click <strong>Choose Different Folder</strong> in <strong>Settings -&gt; Updates</strong> and run <strong>Prepare Update</strong>.</td>
 </tr>
 <tr>
 <td>Guided updater reports a missing release ZIP or <code>updates.json</code>.</td>

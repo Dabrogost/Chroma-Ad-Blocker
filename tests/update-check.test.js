@@ -204,5 +204,101 @@ test('update check release ZIP metadata', async (t) => {
     });
     const resPre = await pre.api.checkForUpdate({ force: true });
     assert.strictEqual(resPre.updateAvailable, false);
+
+    const higherPre = createSandbox({
+      manifestVersion: '1.10.2',
+      releaseResponse: {
+        ok: true,
+        json: async () => makeRelease({ tag: 'v1.11.0-beta.1', assetName: 'chroma-ad-blocker-v1.11.0-beta.1.zip' })
+      }
+    });
+    const resHigherPre = await higherPre.api.checkForUpdate({ force: true });
+    assert.strictEqual(resHigherPre.updateAvailable, false);
+  });
+
+  await t.test('ignores future-timestamped cache, skips draft/prerelease, and surfaces rate limits', async () => {
+    const futureCache = createSandbox({
+      manifestVersion: '1.0.1',
+      initialStorage: {
+        updateCheckCache: {
+          latestVersion: '1.0.1',
+          checkedAt: Date.now() + 365 * 24 * 60 * 60 * 1000,
+          release: { version: '1.0.1' },
+          asset: null,
+          assetStatus: 'none'
+        }
+      },
+      releaseResponse: {
+        ok: true,
+        json: async () => makeRelease({ tag: 'v1.0.2' })
+      }
+    });
+    const skewedResult = await futureCache.api.checkForUpdate();
+    assert.strictEqual(futureCache.fetchCalls.length, 1);
+    assert.strictEqual(skewedResult.updateAvailable, true);
+    assert.strictEqual(skewedResult.latestVersion, '1.0.2');
+
+    const draftRelease = makeRelease({ tag: 'v1.0.9' });
+    draftRelease.draft = true;
+    const draftBox = createSandbox({
+      manifestVersion: '1.0.1',
+      releaseResponse: { ok: true, json: async () => draftRelease }
+    });
+    const draftRes = await draftBox.api.checkForUpdate({ force: true });
+    assert.strictEqual(draftRes.updateAvailable, false);
+    assert.strictEqual(draftRes.assetStatus, 'none');
+
+    const preRelease = makeRelease({ tag: 'v1.0.9' });
+    preRelease.prerelease = true;
+    const preBox = createSandbox({
+      manifestVersion: '1.0.1',
+      releaseResponse: { ok: true, json: async () => preRelease }
+    });
+    const preRes = await preBox.api.checkForUpdate({ force: true });
+    assert.strictEqual(preRes.updateAvailable, false);
+
+    const rate403 = createSandbox({
+      releaseResponse: {
+        ok: false,
+        status: 403,
+        headers: { get: name => (name.toLowerCase() === 'x-ratelimit-remaining' ? '0' : null) }
+      }
+    });
+    const res403 = await rate403.api.checkForUpdate({ force: true });
+    assert.strictEqual(res403.updateAvailable, false);
+    assert.strictEqual(res403.assetStatus, 'rate-limited');
+
+    const rate429 = createSandbox({
+      releaseResponse: { ok: false, status: 429, headers: { get: () => null } }
+    });
+    const res429 = await rate429.api.checkForUpdate({ force: true });
+    assert.strictEqual(res429.updateAvailable, false);
+    assert.strictEqual(res429.assetStatus, 'rate-limited');
+  });
+
+  await t.test('attaches AbortSignal timeout when AbortController is available', async () => {
+    const fetchCalls = [];
+    const sandbox = {
+      console,
+      Date,
+      URL,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      chrome: {
+        runtime: { getManifest: () => ({ name: 'Chroma Ad-Blocker', version: '1.0.1' }) },
+        storage: { local: { get: async () => ({}), set: async () => {} } }
+      },
+      fetch: async (url, options) => {
+        fetchCalls.push({ url, options });
+        return { ok: true, json: async () => makeRelease() };
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(updateCheckCode, sandbox);
+    await sandbox.__updateCheckExports.checkForUpdate({ force: true });
+    assert.strictEqual(fetchCalls.length, 1);
+    assert.ok(fetchCalls[0].options.signal, 'Expected AbortSignal to be passed to fetch');
   });
 });

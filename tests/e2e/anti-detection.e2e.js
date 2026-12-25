@@ -1159,8 +1159,8 @@ async function weatherFixture(browser, hostname) {
       };
     </script>
   </head><body>
-    <div id="ad-block" data-block-type="Ad" style="display:contents"><section id="ad-section" class="adContainer" aria-label="Advertisement" style="min-height:250px">Advertisement</section></div>
-    <div id="taboola-block" data-block-type="Taboola" style="display:contents"><section class="adContainer" aria-label="Advertisement">Advertisement</section></div>
+    <div id="weather-ad-block" data-block-type="Ad" style="display:contents"><section id="weather-ad-section" class="adContainer" aria-label="Advertisement" style="min-height:250px">Advertisement</section></div>
+    <div id="weather-taboola-block" data-block-type="Taboola" style="display:contents"><section class="adContainer" aria-label="Advertisement">Advertisement</section></div>
     <div id="forecast-card" data-block-type="Forecast">72° Sunny</div>
     <script>
       window.__weatherReady = true;
@@ -1816,14 +1816,23 @@ test('bundled site rules in Chrome', async (t) => {
     }
 
     const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleById = new Map(dynamicRules.map(rule => [rule.id, rule]));
     const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+    const isCwtvScopedBlock = ruleId => {
+      const rule = ruleById.get(ruleId);
+      return rule?.action?.type === 'block' && Array.isArray(rule?.condition?.initiatorDomains) && rule.condition.initiatorDomains.includes('cwtv.com');
+    };
 
     const dynamicBlockedRequests = [
-      ['https://dragonlace.net/dist/k4qhdcpp8/nay', 'script'],
-      ['https://alchemyjewels.com/bundles/h1asva8on/f3xe0csr.js', 'script'],
-      ['https://succeedscene.com/chunks/k3nlr2q7x/uhy.js', 'script']
+      ['https://dragonlace.net/dist/k4qhdcpp8/nay', 'script', '||dragonlace.net^'],
+      ['https://alchemyjewels.com/bundles/h1asva8on/f3xe0csr.js', 'script', '||alchemyjewels.com^'],
+      ['https://succeedscene.com/chunks/k3nlr2q7x/uhy.js', 'script', '||succeedscene.com^']
     ];
-    for (const [url, type] of dynamicBlockedRequests) {
+    for (const [url, type, urlFilter] of dynamicBlockedRequests) {
+      assert.ok(
+        dynamicRules.some(rule => isCwtvScopedBlock(rule.id) && rule.condition?.urlFilter === urlFilter),
+        `expected cwtv.com-scoped dynamic block rule ${urlFilter} to be registered`
+      );
       const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
         url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
         initiator: 'https://www.cwtv.com', tabId: -1
@@ -1868,12 +1877,11 @@ test('bundled site rules in Chrome', async (t) => {
       'expected block for get.truex.com from https://www.cwtv.com'
     );
 
-    const allowedRequests = [
+    const allowedPlaybackRequests = [
       ['https://players.brightcove.net/6415823816001/eXenNB5Ze_default/index.min.js', 'script', 'https://www.cwtv.com'],
-      ['https://manifest.prod.boltdns.net/manifest/v1/dash/live-baseurl/bccenc/6415823816001/abc/2s/manifest.mpd', 'xmlhttprequest', 'https://www.cwtv.com'],
-      ...dynamicBlockedRequests.map(([url, type]) => [url, type, 'https://example.com'])
+      ['https://manifest.prod.boltdns.net/manifest/v1/dash/live-baseurl/bccenc/6415823816001/abc/2s/manifest.mpd', 'xmlhttprequest', 'https://www.cwtv.com']
     ];
-    for (const [url, type, initiator] of allowedRequests) {
+    for (const [url, type, initiator] of allowedPlaybackRequests) {
       const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
         url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
         initiator: ${JSON.stringify(initiator)}, tabId: -1
@@ -1881,6 +1889,18 @@ test('bundled site rules in Chrome', async (t) => {
       assert.ok(
         !outcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
         `expected allow for ${url} from ${initiator}`
+      );
+    }
+
+    // Verify cwtv.com-scoped rules do not leak onto unrelated initiators (independent of global live subscriptions).
+    for (const [url, type] of dynamicBlockedRequests) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://example.com', tabId: -1
+      })`);
+      assert.ok(
+        !outcome.matchedRules.some(m => isCwtvScopedBlock(m.ruleId)),
+        `expected no cwtv.com-scoped block for ${url} from https://example.com`
       );
     }
   });
@@ -2054,9 +2074,9 @@ test('bundled site rules in Chrome', async (t) => {
           admrlLoaded: true
         }, host);
         await waitFor(() => evaluate(browser.cdp, fx.page.sessionId, `
-          getComputedStyle(document.getElementById('ad-block')).display === 'none' &&
-          getComputedStyle(document.getElementById('taboola-block')).display === 'none' &&
-          getComputedStyle(document.getElementById('ad-section')).display === 'none'
+          getComputedStyle(document.getElementById('weather-ad-block')).display === 'none' &&
+          getComputedStyle(document.getElementById('weather-taboola-block')).display === 'none' &&
+          getComputedStyle(document.getElementById('weather-ad-section')).display === 'none'
         `), `${host} Ad/Taboola placeholders hidden`);
         const forecastDisplay = await evaluate(browser.cdp, fx.page.sessionId, `getComputedStyle(document.getElementById('forecast-card')).display`);
         assert.notEqual(forecastDisplay, 'none', `${host} forecast card remains visible`);
@@ -2072,20 +2092,29 @@ test('bundled site rules in Chrome', async (t) => {
         admrlLoaded: false
       }, 'weather.com.example');
       const displays = await evaluate(browser.cdp, control.page.sessionId, `({
-        adBlock: getComputedStyle(document.getElementById('ad-block')).display,
-        adSection: getComputedStyle(document.getElementById('ad-section')).display
+        adBlock: getComputedStyle(document.getElementById('weather-ad-block')).display,
+        adSection: getComputedStyle(document.getElementById('weather-ad-section')).display
       })`);
-      assert.notEqual(displays.adBlock, 'none', 'control ad-block untouched');
-      assert.notEqual(displays.adSection, 'none', 'control ad-section untouched');
+      assert.notEqual(displays.adBlock, 'none', 'control weather-ad-block untouched');
+      assert.notEqual(displays.adSection, 'none', 'control weather-ad-section untouched');
     } finally { await control.close(); }
 
     const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleById = new Map(dynamicRules.map(rule => [rule.id, rule]));
     const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+    const isWeatherScopedBlock = ruleId => {
+      const rule = ruleById.get(ruleId);
+      return rule?.action?.type === 'block' && Array.isArray(rule?.condition?.initiatorDomains) && rule.condition.initiatorDomains.includes('weather.com');
+    };
 
-    for (const [url, type] of [
-      ['https://bigpawdesigns.com/build/j4cjbhzal/kuf', 'script'],
-      ['https://succeedscene.com/build/j4cjbhzal/kuf', 'script']
+    for (const [url, type, urlFilter] of [
+      ['https://bigpawdesigns.com/build/j4cjbhzal/kuf', 'script', '||bigpawdesigns.com^'],
+      ['https://succeedscene.com/build/j4cjbhzal/kuf', 'script', '||succeedscene.com^']
     ]) {
+      assert.ok(
+        dynamicRules.some(rule => isWeatherScopedBlock(rule.id) && rule.condition?.urlFilter === urlFilter),
+        `expected weather.com-scoped dynamic block rule ${urlFilter} to be registered`
+      );
       const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
         url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
         initiator: 'https://weather.com', tabId: -1
@@ -2099,8 +2128,8 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://example.com', tabId: -1
       })`);
       assert.ok(
-        !otherOutcome.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
-        `expected no dynamic block for ${url} from https://example.com`
+        !otherOutcome.matchedRules.some(m => isWeatherScopedBlock(m.ruleId)),
+        `expected no weather.com-scoped dynamic block for ${url} from https://example.com`
       );
     }
 

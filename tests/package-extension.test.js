@@ -13,8 +13,10 @@ const {
   canonicalizeUpdateManifest,
   publicKeyFromPrivateJwk,
   readBundledUpdatePublicKey,
+  readBundledUpdateTrust,
   releaseFiles,
   signUpdateManifest,
+  validateBundledUpdateTrust,
   validateUpdateSigningPrivateKey,
   verifyReleaseFileReferences,
   verifyReleaseEntries
@@ -163,14 +165,39 @@ test('package script rejects a signing private key that does not match the bundl
   );
 });
 
-test('package script reads the bundled update public key', () => {
+test('package script reads and validates the bundled update trust anchor and key alignment', () => {
+  const trust = readBundledUpdateTrust();
   const publicJwk = readBundledUpdatePublicKey();
+
+  assert.strictEqual(trust.schema, UPDATE_MANIFEST_SCHEMA);
+  assert.strictEqual(trust.signatureAlgorithm, UPDATE_SIGNATURE_ALGORITHM);
+  assert.strictEqual(trust.keyId, UPDATE_SIGNING_KEY_ID);
+  assert.strictEqual(validateBundledUpdateTrust(trust), true);
+
+  assert.throws(
+    () => validateBundledUpdateTrust({ ...trust, keyId: 'chroma-update-signing-wrong' }),
+    /keyId/
+  );
+  assert.throws(
+    () => validateBundledUpdateTrust({ ...trust, schema: 'wrong-schema' }),
+    /schema/
+  );
+  assert.throws(
+    () => validateBundledUpdateTrust({ ...trust, signatureAlgorithm: 'RS256' }),
+    /signature algorithm/
+  );
 
   assert.deepStrictEqual(Object.keys(publicJwk).sort(), ['crv', 'kty', 'x', 'y']);
   assert.strictEqual(publicJwk.kty, 'EC');
   assert.strictEqual(publicJwk.crv, 'P-256');
   assert.match(publicJwk.x, /^[A-Za-z0-9_-]+$/);
   assert.match(publicJwk.y, /^[A-Za-z0-9_-]+$/);
+
+  const pkgScriptSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'package-extension.js'), 'utf8');
+  assert.ok(
+    pkgScriptSrc.indexOf('const signingPrivateKey = readUpdateSigningPrivateKey()') < pkgScriptSrc.indexOf('fs.writeFileSync(zipPath, zip)'),
+    'signing key must be loaded and validated before writing the release ZIP'
+  );
 });
 
 test('package verification rejects missing required release files', () => {

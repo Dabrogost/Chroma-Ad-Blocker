@@ -10,6 +10,11 @@ const ChromaUpdaterUI = (() => {
   const DB_VERSION = 1;
   const STORE_NAME = 'handles';
   const INSTALL_HANDLE_KEY = 'installDirectory';
+  const PACKAGE_CACHE_DB_NAME = 'chroma-updater-cache';
+  const PACKAGE_CACHE_DB_VERSION = 1;
+  const PACKAGE_CACHE_STORE_NAME = 'packages';
+  const STAGED_PACKAGE_KEY = 'stagedZip';
+  const STAGED_PACKAGE_KIND = 'chroma-staged-update-package';
   const PROBE_FILE_NAME = '.chroma-write-probe';
   const EXPECTED_EXTENSION_NAME = 'Chroma Ad-Blocker';
   const RELEASE_DOWNLOAD_PREFIX = 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/';
@@ -61,6 +66,8 @@ const ChromaUpdaterUI = (() => {
   const MAX_ZIP_BYTES = 200 * 1024 * 1024;
   const MAX_ENTRY_COUNT = 30000;
   const MAX_TOTAL_UNCOMPRESSED_BYTES = 350 * 1024 * 1024;
+  const ZIP_FETCH_TIMEOUT_MS = 60 * 1000;
+  const INSTALL_IO_CONCURRENCY = 6;
   const MAX_INSTALL_PLAN_FILES = 50000;
   const MAX_INSTALL_PLAN_DEPTH = 20;
   const BACKUP_DIR_PREFIX = '.chroma-update-backup-';
@@ -69,9 +76,11 @@ const ChromaUpdaterUI = (() => {
   const CENTRAL_DIRECTORY_SIGNATURE = 0x02014b50;
   const LOCAL_FILE_SIGNATURE = 0x04034b50;
   const ZIP64_SIZE_SENTINEL = 0xffffffff;
+  const ZIP64_COUNT_SENTINEL = 0xffff;
   const ACTION_BUTTON_IDS = [
     'checkLatestReleaseBtn',
     'chooseInstallFolderBtn',
+    'prepareUpdateBtn',
     'inspectPackageBtn',
     'buildInstallPlanBtn',
     'runFolderProbeBtn',
@@ -95,6 +104,7 @@ const ChromaUpdaterUI = (() => {
   let savedFolderNeedsPermission = false;
   let updaterBusy = false;
   let currentVersionKnown = false;
+  let manualUpdateActionCompleted = false;
 
   const CRC_TABLE = (() => {
     const table = new Array(256);
@@ -176,6 +186,7 @@ const ChromaUpdaterUI = (() => {
     latestInstallPlan = null;
     writeProbePassed = false;
     installCompleted = false;
+    clearStagedUpdatePackage().catch(() => {});
     renderCurrentVersionState(reason);
   }
 
@@ -189,6 +200,8 @@ const ChromaUpdaterUI = (() => {
   }
 
   function applyPassiveUpdateCheck(result) {
+    if (updaterBusy || manualUpdateActionCompleted || installCompleted) return;
+    if (hasInstallVerification(latestPackageInspection) && latestPackageInspection.updateAvailable) return;
     const validation = validateReleaseMetadata(result, chrome.runtime.getManifest());
     if (validation.ok && result?.updateAvailable === false) {
       enterCurrentVersionState(validation.reason);
@@ -203,18 +216,26 @@ const ChromaUpdaterUI = (() => {
     if (installCompleted) return 'reloadChromaBtn';
     if (!installDirectoryHandle || savedFolderNeedsPermission) return 'chooseInstallFolderBtn';
     if (latestPackageInspection?.ok && latestPackageInspection.updateAvailable === false) return null;
-    if (!hasInstallVerification(latestPackageInspection) || !latestPackageInspection.updateAvailable) {
-      return 'inspectPackageBtn';
-    }
-    if (!latestInstallPlan?.ok) return 'buildInstallPlanBtn';
-    if (!writeProbePassed) return 'runFolderProbeBtn';
     if (canInstallUpdate()) return 'installUpdateBtn';
-    return null;
+    return 'prepareUpdateBtn';
+  }
+
+  function getNextActionStepId(nextId) {
+    if (!nextId) return null;
+    if (nextId === 'prepareUpdateBtn') {
+      if (!hasInstallVerification(latestPackageInspection) || !latestPackageInspection.updateAvailable) {
+        return 'updaterStepPackage';
+      }
+      if (!latestInstallPlan?.ok) return 'updaterStepPlan';
+      if (!writeProbePassed) return 'updaterStepWrite';
+      return 'updaterStepInstall';
+    }
+    return NEXT_ACTION_STEP_BY_BUTTON_ID[nextId] || null;
   }
 
   function updateNextActionPrompt() {
     const nextId = getNextActionButtonId();
-    const nextStepId = nextId ? NEXT_ACTION_STEP_BY_BUTTON_ID[nextId] : null;
+    const nextStepId = getNextActionStepId(nextId);
     ACTION_BUTTON_IDS.forEach(id => {
       const button = $(id);
       if (!button) return;
@@ -262,15 +283,33 @@ const ChromaUpdaterUI = (() => {
     if (button) button.textContent = text;
   }
 
+  function setChooseDifferentFolderVisible(visible) {
+    const button = $('chooseDifferentFolderBtn');
+    if (!button) return;
+    button.hidden = !visible;
+    button.disabled = !visible || updaterBusy || installCompleted || !isFileSystemAccessSupported();
+  }
+
+  function invalidateInspectedPackageState() {
+    latestPackageInspection = null;
+    latestInstallPlan = null;
+    const plan = $('updaterPlanSummary');
+    if (plan) plan.hidden = true;
+    setStepState('updaterStepPackage', 'pending');
+    setStepState('updaterStepPlan', 'pending');
+  }
+
   function setBusy(busy) {
     updaterBusy = busy;
     const supported = isFileSystemAccessSupported();
     const reloadRequired = installCompleted;
     const controls = [
       { id: 'checkLatestReleaseBtn', disabled: busy || reloadRequired },
+      { id: 'prepareUpdateBtn', disabled: busy || reloadRequired || !supported },
       { id: 'inspectPackageBtn', disabled: busy || reloadRequired },
       { id: 'buildInstallPlanBtn', disabled: busy || reloadRequired || !supported || !installDirectoryHandle || savedFolderNeedsPermission },
       { id: 'chooseInstallFolderBtn', disabled: busy || reloadRequired || !supported },
+      { id: 'chooseDifferentFolderBtn', disabled: busy || reloadRequired || !supported || !savedFolderNeedsPermission },
       { id: 'runFolderProbeBtn', disabled: busy || reloadRequired || !supported || !installDirectoryHandle || savedFolderNeedsPermission },
       { id: 'installUpdateBtn', disabled: busy || reloadRequired || !canInstallUpdate() },
       { id: 'reloadChromaBtn', disabled: busy || !installCompleted }
@@ -417,6 +456,133 @@ const ChromaUpdaterUI = (() => {
     });
   }
 
+  async function clearInstallDirectoryHandle() {
+    const db = await openDb();
+    if (!db) return false;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        if (typeof store?.delete !== 'function') {
+          db.close();
+          resolve(false);
+          return;
+        }
+        store.delete(INSTALL_HANDLE_KEY);
+        tx.oncomplete = () => {
+          db.close();
+          resolve(true);
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve(false);
+        };
+      } catch {
+        db.close();
+        resolve(false);
+      }
+    });
+  }
+
+  function openPackageCacheDb() {
+    if (!globalThis.indexedDB) return Promise.resolve(null);
+    return new Promise(resolve => {
+      try {
+        const request = indexedDB.open(PACKAGE_CACHE_DB_NAME, PACKAGE_CACHE_DB_VERSION);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(PACKAGE_CACHE_STORE_NAME)) {
+            db.createObjectStore(PACKAGE_CACHE_STORE_NAME);
+          }
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+        request.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function loadStagedUpdatePackage(expectedSha256, expectedBytes) {
+    const db = await openPackageCacheDb();
+    if (!db) return null;
+    const record = await new Promise(resolve => {
+      try {
+        const tx = db.transaction(PACKAGE_CACHE_STORE_NAME, 'readonly');
+        const store = tx.objectStore(PACKAGE_CACHE_STORE_NAME);
+        if (typeof store?.get !== 'function') {
+          db.close();
+          resolve(null);
+          return;
+        }
+        const request = store.get(STAGED_PACKAGE_KEY);
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => resolve(null);
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch {
+        try { db.close(); } catch {}
+        resolve(null);
+      }
+    });
+
+    if (!record || record.kind !== STAGED_PACKAGE_KIND) return null;
+    if (String(record.sha256 || '').trim().toLowerCase() !== expectedSha256) return null;
+    const rawBytes = record.bytes;
+    const isByteBuffer = ArrayBuffer.isView(rawBytes)
+      || Object.prototype.toString.call(rawBytes) === '[object ArrayBuffer]';
+    if (!isByteBuffer) return null;
+    const zipBytes = toUint8Array(rawBytes);
+    if (zipBytes.byteLength <= 0 || zipBytes.byteLength > MAX_ZIP_BYTES) return null;
+    if (expectedBytes > 0 && zipBytes.byteLength !== expectedBytes) return null;
+
+    const hash = await sha256Hex(zipBytes);
+    if (!hash || hash !== expectedSha256) {
+      await clearStagedUpdatePackage();
+      return null;
+    }
+    return zipBytes;
+  }
+
+  async function clearStagedUpdatePackage() {
+    const db = await openPackageCacheDb();
+    if (!db) return false;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(PACKAGE_CACHE_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(PACKAGE_CACHE_STORE_NAME);
+        if (typeof store?.get !== 'function' || typeof store?.delete !== 'function') {
+          db.close();
+          resolve(false);
+          return;
+        }
+        let settled = false;
+        const finish = value => {
+          if (settled) return;
+          settled = true;
+          try { db.close(); } catch {}
+          resolve(value);
+        };
+        const request = store.get(STAGED_PACKAGE_KEY);
+        request.onsuccess = () => {
+          if (request.result?.kind === STAGED_PACKAGE_KIND) {
+            store.delete(STAGED_PACKAGE_KEY);
+          } else {
+            finish(true);
+          }
+        };
+        request.onerror = () => finish(false);
+        tx.oncomplete = () => finish(true);
+        tx.onerror = () => finish(false);
+        tx.onabort = () => finish(false);
+      } catch {
+        try { db.close(); } catch {}
+        resolve(false);
+      }
+    });
+  }
+
   async function readManifestFromDirectory(directoryHandle) {
     const manifestHandle = await directoryHandle.getFileHandle('manifest.json');
     const manifestFile = await manifestHandle.getFile();
@@ -489,6 +655,9 @@ const ChromaUpdaterUI = (() => {
     if (result.ok === false) {
       const errorText = typeof result.error === 'string' ? result.error.trim() : '';
       return { ok: false, reason: errorText || 'Latest release metadata could not be reached.' };
+    }
+    if (result.assetStatus === 'rate-limited') {
+      return { ok: false, reason: 'GitHub API rate limit reached. Try again later.' };
     }
     if (result.assetStatus === 'unavailable' || result.assetStatus === 'missing-version') {
       return { ok: false, reason: 'Latest release metadata could not be reached.' };
@@ -591,23 +760,62 @@ const ChromaUpdaterUI = (() => {
     const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
     const minOffset = Math.max(0, view.byteLength - 22 - 0xffff);
     let eocdOffset = -1;
+    let fallbackEocdOffset = -1;
     for (let offset = view.byteLength - 22; offset >= minOffset; offset--) {
       if (view.getUint32(offset, true) === EOCD_SIGNATURE) {
-        eocdOffset = offset;
-        break;
+        const commentLength = view.getUint16(offset + 20, true);
+        if (offset + 22 + commentLength !== view.byteLength) continue;
+        if (fallbackEocdOffset === -1) fallbackEocdOffset = offset;
+        const candidateCount = view.getUint16(offset + 10, true);
+        const candidateCdSize = view.getUint32(offset + 12, true);
+        const candidateCdOffset = view.getUint32(offset + 16, true);
+        if (
+          candidateCount === ZIP64_COUNT_SENTINEL
+          || candidateCdSize === ZIP64_SIZE_SENTINEL
+          || candidateCdOffset === ZIP64_SIZE_SENTINEL
+        ) {
+          eocdOffset = offset;
+          break;
+        }
+        if (
+          candidateCount >= 1
+          && candidateCdOffset + candidateCdSize <= offset
+          && candidateCdOffset + 4 <= view.byteLength
+          && view.getUint32(candidateCdOffset, true) === CENTRAL_DIRECTORY_SIGNATURE
+        ) {
+          eocdOffset = offset;
+          break;
+        }
       }
     }
+    if (eocdOffset === -1) eocdOffset = fallbackEocdOffset;
     if (eocdOffset === -1) throw new Error('Downloaded package is not a valid ZIP archive.');
 
+    const diskNumber = view.getUint16(eocdOffset + 4, true);
+    const cdDisk = view.getUint16(eocdOffset + 6, true);
+    const diskEntryCount = view.getUint16(eocdOffset + 8, true);
     const entryCount = view.getUint16(eocdOffset + 10, true);
     const centralDirectorySize = view.getUint32(eocdOffset + 12, true);
-    let offset = view.getUint32(eocdOffset + 16, true);
-    if (entryCount < 1 || entryCount > MAX_ENTRY_COUNT || offset + centralDirectorySize > zipBytes.byteLength) {
+    const cdOffset = view.getUint32(eocdOffset + 16, true);
+    let offset = cdOffset;
+    if (
+      diskEntryCount === ZIP64_COUNT_SENTINEL
+      || entryCount === ZIP64_COUNT_SENTINEL
+      || centralDirectorySize === ZIP64_SIZE_SENTINEL
+      || cdOffset === ZIP64_SIZE_SENTINEL
+    ) {
+      throw new Error('Downloaded ZIP uses ZIP64 structures, which are not supported by this updater.');
+    }
+    if (diskNumber !== 0 || cdDisk !== 0 || diskEntryCount !== entryCount) {
+      throw new Error('Downloaded ZIP uses multi-disk archives, which are not supported by this updater.');
+    }
+    if (entryCount < 1 || entryCount > MAX_ENTRY_COUNT || cdOffset + centralDirectorySize > eocdOffset) {
       throw new Error('Downloaded ZIP central directory is invalid.');
     }
 
     const entries = [];
     const seen = new Set();
+    const seenLower = new Set();
     let totalUncompressedBytes = 0;
     for (let index = 0; index < entryCount; index++) {
       if (offset + 46 > zipBytes.byteLength || view.getUint32(offset, true) !== CENTRAL_DIRECTORY_SIGNATURE) {
@@ -627,16 +835,22 @@ const ChromaUpdaterUI = (() => {
       if (nameEnd + extraLength + commentLength > zipBytes.byteLength) {
         throw new Error('Downloaded ZIP entry name is out of bounds.');
       }
-      if (compressedSize === ZIP64_SIZE_SENTINEL || uncompressedSize === ZIP64_SIZE_SENTINEL) {
+      if (
+        compressedSize === ZIP64_SIZE_SENTINEL
+        || uncompressedSize === ZIP64_SIZE_SENTINEL
+        || localHeaderOffset === ZIP64_SIZE_SENTINEL
+      ) {
         throw new Error('Downloaded ZIP uses ZIP64 entries, which are not supported by this updater.');
       }
 
       const path = normalizeRelativePath(new TextDecoder().decode(zipBytes.subarray(nameStart, nameEnd)));
       if (!path) throw new Error('Downloaded ZIP contains an unsafe path.');
-      if (seen.has(path)) throw new Error(`Downloaded ZIP contains duplicate entry: ${path}.`);
+      const lowerPath = path.toLowerCase();
+      if (seen.has(path) || seenLower.has(lowerPath)) throw new Error(`Downloaded ZIP contains duplicate entry: ${path}.`);
       if ((flags & 0x1) !== 0) throw new Error('Downloaded ZIP contains encrypted entries.');
       if (method !== 0 && method !== 8) throw new Error(`Downloaded ZIP uses unsupported compression method ${method}.`);
       seen.add(path);
+      seenLower.add(lowerPath);
       totalUncompressedBytes += uncompressedSize;
       if (totalUncompressedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
         throw new Error('Downloaded ZIP expands beyond the updater safety limit.');
@@ -653,6 +867,9 @@ const ChromaUpdaterUI = (() => {
       });
       offset = nameEnd + extraLength + commentLength;
     }
+    if (offset !== cdOffset + centralDirectorySize) {
+      throw new Error('Downloaded ZIP central directory size does not match entry records.');
+    }
     return entries;
   }
 
@@ -662,22 +879,58 @@ const ChromaUpdaterUI = (() => {
     if (offset + 30 > zipBytes.byteLength || view.getUint32(offset, true) !== LOCAL_FILE_SIGNATURE) {
       throw new Error(`Downloaded ZIP local header is malformed for ${entry.path}.`);
     }
+    const localMethod = view.getUint16(offset + 8, true);
+    if (localMethod !== entry.method) {
+      throw new Error(`Downloaded ZIP local header compression method mismatch for ${entry.path}.`);
+    }
     const fileNameLength = view.getUint16(offset + 26, true);
     const extraLength = view.getUint16(offset + 28, true);
-    const dataStart = offset + 30 + fileNameLength + extraLength;
+    const localNameStart = offset + 30;
+    const localNameEnd = localNameStart + fileNameLength;
+    const dataStart = localNameEnd + extraLength;
     const dataEnd = dataStart + entry.compressedSize;
-    if (dataEnd > zipBytes.byteLength) {
+    if (dataStart > zipBytes.byteLength || dataEnd > zipBytes.byteLength) {
       throw new Error(`Downloaded ZIP data is out of bounds for ${entry.path}.`);
+    }
+    const localPath = normalizeRelativePath(new TextDecoder().decode(zipBytes.subarray(localNameStart, localNameEnd)));
+    if (localPath !== entry.path) {
+      throw new Error(`Downloaded ZIP local header filename mismatch for ${entry.path}.`);
     }
     return zipBytes.subarray(dataStart, dataEnd);
   }
 
-  async function inflateRaw(bytes) {
+  async function inflateRaw(bytes, maxBytes = MAX_TOTAL_UNCOMPRESSED_BYTES) {
     if (typeof DecompressionStream !== 'function') {
       throw new Error('This browser cannot extract compressed ZIP entries.');
     }
+    const limit = Math.max(0, Math.min(Number(maxBytes) || 0, MAX_TOTAL_UNCOMPRESSED_BYTES));
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    if (typeof stream?.getReader !== 'function') {
+      const out = new Uint8Array(await new Response(stream).arrayBuffer());
+      if (out.byteLength > limit) {
+        throw new Error('Downloaded ZIP entry expands beyond its declared safety limit.');
+      }
+      return out;
+    }
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = toUint8Array(value);
+        total += chunk.byteLength;
+        if (total > limit) {
+          await reader.cancel?.();
+          throw new Error('Downloaded ZIP entry expands beyond its declared safety limit.');
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    return concatBytes(chunks);
   }
 
   async function readResponseBytes(response, expectedBytes, onProgress) {
@@ -719,9 +972,37 @@ const ChromaUpdaterUI = (() => {
     return concatBytes(chunks);
   }
 
+  async function runWithConcurrency(items, concurrency, workerFn) {
+    const list = Array.from(items);
+    if (list.length === 0) return;
+    const workerCount = Math.max(1, Math.min(concurrency, list.length));
+    let nextIndex = 0;
+    let firstError = null;
+
+    const worker = async () => {
+      while (!firstError) {
+        const index = nextIndex++;
+        if (index >= list.length) break;
+        try {
+          await workerFn(list[index], index);
+        } catch (error) {
+          if (!firstError) firstError = error;
+          break;
+        }
+      }
+    };
+
+    const workers = [];
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(worker());
+    }
+    await Promise.allSettled(workers);
+    if (firstError) throw firstError;
+  }
+
   async function readEntryBytes(zipBytes, entry) {
     const compressed = readCompressedEntryBytes(zipBytes, entry);
-    const bytes = entry.method === 0 ? compressed : await inflateRaw(compressed);
+    const bytes = entry.method === 0 ? compressed : await inflateRaw(compressed, entry.uncompressedSize);
     if (bytes.byteLength !== entry.uncompressedSize || crc32(bytes) !== entry.crc32) {
       throw new Error(`Downloaded ZIP entry failed validation: ${entry.path}.`);
     }
@@ -741,22 +1022,48 @@ const ChromaUpdaterUI = (() => {
       throw new Error('Verified package URL no longer matches the expected GitHub release asset.');
     }
 
-    const response = await fetch(asset.downloadUrl, {
-      headers: { Accept: 'application/zip, application/octet-stream' },
-      cache: 'no-cache'
-    });
-    if (!response.ok) throw new Error('Release ZIP download failed.');
+    const expectedSha256 = String(packageInfo.sha256).trim().toLowerCase();
+    const expectedDownloadBytes = Number(packageInfo.downloadBytes) || 0;
+    let zipBytes = await loadStagedUpdatePackage(expectedSha256, expectedDownloadBytes);
 
-    const zipBytes = await readResponseBytes(response, packageInfo.downloadBytes || asset.size, onDownloadProgress);
-    if (Number(packageInfo.downloadBytes) > 0 && zipBytes.byteLength !== Number(packageInfo.downloadBytes)) {
-      throw new Error('Downloaded ZIP size changed after package inspection.');
-    }
-    const hash = await sha256Hex(zipBytes);
-    if (!hash) {
-      throw new Error('This browser cannot verify the release ZIP SHA-256 before install.');
-    }
-    if (hash !== String(packageInfo.sha256).trim().toLowerCase()) {
-      throw new Error('Downloaded ZIP hash changed after package inspection.');
+    if (zipBytes) {
+      onDownloadProgress?.(zipBytes.byteLength, zipBytes.byteLength, { fromCache: true });
+    } else {
+      const canAbort = typeof AbortController === 'function' && typeof setTimeout === 'function';
+      const controller = canAbort ? new AbortController() : null;
+      let timedOut = false;
+      const timer = controller ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, ZIP_FETCH_TIMEOUT_MS) : null;
+
+      try {
+        const fetchOptions = {
+          headers: { Accept: 'application/zip, application/octet-stream' },
+          cache: 'no-cache',
+          ...(controller ? { signal: controller.signal } : {})
+        };
+        const response = await fetch(asset.downloadUrl, fetchOptions);
+        if (!response.ok) throw new Error('Release ZIP download failed.');
+        zipBytes = await readResponseBytes(response, expectedDownloadBytes || asset.size, onDownloadProgress);
+      } catch (error) {
+        if (timedOut || error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+          throw new Error('Release ZIP download timed out.');
+        }
+        throw error;
+      } finally {
+        if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+      }
+      if (expectedDownloadBytes > 0 && zipBytes.byteLength !== expectedDownloadBytes) {
+        throw new Error('Downloaded ZIP size changed after package inspection.');
+      }
+      const hash = await sha256Hex(zipBytes);
+      if (!hash) {
+        throw new Error('This browser cannot verify the release ZIP SHA-256 before install.');
+      }
+      if (hash !== expectedSha256) {
+        throw new Error('Downloaded ZIP hash changed after package inspection.');
+      }
     }
 
     const expectedFiles = normalizePackageFiles(packageInfo.files);
@@ -771,8 +1078,6 @@ const ChromaUpdaterUI = (() => {
       if (entry.uncompressedSize !== expected.size) {
         throw new Error(`Downloaded ZIP entry size changed: ${expected.path}.`);
       }
-      const bytes = await readEntryBytes(zipBytes, entry);
-      files.set(expected.path, bytes);
     }
 
     for (const entry of entries) {
@@ -780,6 +1085,12 @@ const ChromaUpdaterUI = (() => {
         throw new Error(`Downloaded ZIP contains unexpected file: ${entry.path}.`);
       }
     }
+
+    await runWithConcurrency(expectedFiles, INSTALL_IO_CONCURRENCY, async expected => {
+      const entry = entryByPath.get(expected.path);
+      const bytes = await readEntryBytes(zipBytes, entry);
+      files.set(expected.path, bytes);
+    });
 
     return files;
   }
@@ -909,41 +1220,100 @@ const ChromaUpdaterUI = (() => {
     if (plan.ignored.length > 0) appendPlanGroup(preview, 'Ignore', plan.ignored);
   }
 
-  async function getDirectoryForPath(rootHandle, path, { create = false } = {}) {
+  async function getDirectoryForPath(rootHandle, path, { create = false, dirCache = null } = {}) {
     const parts = path.split('/').slice(0, -1);
-    let directory = rootHandle;
-    for (const part of parts) {
-      directory = await directory.getDirectoryHandle(part, { create });
+    if (!dirCache) {
+      let directory = rootHandle;
+      for (const part of parts) {
+        directory = await directory.getDirectoryHandle(part, { create });
+      }
+      return directory;
     }
-    return directory;
+
+    let currentPath = '';
+    let currentPromise = Promise.resolve(rootHandle);
+    for (const part of parts) {
+      const parentPromise = currentPromise;
+      currentPath = currentPath ? `${currentPath}/${part}` : part;
+      const cacheKey = `${create ? 'c:' : 'r:'}${currentPath}`;
+      let nextPromise = dirCache.get(cacheKey);
+      if (!nextPromise) {
+        nextPromise = parentPromise.then(dir => dir.getDirectoryHandle(part, { create }));
+        dirCache.set(cacheKey, nextPromise);
+        nextPromise.catch(() => {
+          if (dirCache.get(cacheKey) === nextPromise) dirCache.delete(cacheKey);
+        });
+      }
+      currentPromise = nextPromise;
+    }
+    return currentPromise;
   }
 
-  async function getFileHandleForPath(rootHandle, path, { create = false } = {}) {
+  async function getFileHandleForPath(rootHandle, path, { create = false, dirCache = null } = {}) {
     const normalized = normalizeRelativePath(path);
     if (!normalized) throw new Error('Unsafe file path refused.');
-    const directory = await getDirectoryForPath(rootHandle, normalized, { create });
+    const directory = await getDirectoryForPath(rootHandle, normalized, { create, dirCache });
     const name = normalized.split('/').pop();
     return directory.getFileHandle(name, { create });
   }
 
-  async function readFileBytes(rootHandle, path) {
-    const fileHandle = await getFileHandleForPath(rootHandle, path);
+  async function readFileBytes(rootHandle, path, { dirCache = null } = {}) {
+    const fileHandle = await getFileHandleForPath(rootHandle, path, { dirCache });
     const file = await fileHandle.getFile();
     return new Uint8Array(await file.arrayBuffer());
   }
 
-  async function writeFileBytes(rootHandle, path, bytes) {
-    const fileHandle = await getFileHandleForPath(rootHandle, path, { create: true });
+  async function writeFileBytes(rootHandle, path, bytes, { onFileHandleReady, dirCache = null } = {}) {
+    const fileHandle = await getFileHandleForPath(rootHandle, path, { create: true, dirCache });
+    onFileHandleReady?.(path);
     const writable = await fileHandle.createWritable();
-    await writable.write(toUint8Array(bytes));
-    await writable.close();
+    try {
+      await writable.write(toUint8Array(bytes));
+      await writable.close();
+    } catch (error) {
+      try {
+        await writable.abort?.();
+      } catch {}
+      throw error;
+    }
   }
 
-  async function removeFilePath(rootHandle, path) {
+  async function isDirectoryEmpty(directoryHandle) {
+    if (typeof directoryHandle?.entries !== 'function') return false;
+    for await (const _entry of directoryHandle.entries()) {
+      return false;
+    }
+    return true;
+  }
+
+  async function pruneEmptyParentDirectories(rootHandle, path) {
+    const normalized = normalizeRelativePath(path);
+    if (!normalized) return;
+    const parts = normalized.split('/').slice(0, -1);
+    for (let depth = parts.length; depth >= 1; depth--) {
+      const dirName = parts[depth - 1];
+      let parent = rootHandle;
+      try {
+        for (let i = 0; i < depth - 1; i++) {
+          parent = await parent.getDirectoryHandle(parts[i]);
+        }
+        const targetDir = await parent.getDirectoryHandle(dirName);
+        if (!(await isDirectoryEmpty(targetDir))) break;
+        await parent.removeEntry(dirName);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  async function removeFilePath(rootHandle, path, { pruneEmptyParents = false } = {}) {
     const normalized = normalizeRelativePath(path);
     if (!normalized) throw new Error('Unsafe file path refused.');
     const directory = await getDirectoryForPath(rootHandle, normalized);
     await directory.removeEntry(normalized.split('/').pop());
+    if (pruneEmptyParents) {
+      await pruneEmptyParentDirectories(rootHandle, normalized);
+    }
   }
 
   async function createBackupDirectory(rootHandle) {
@@ -981,15 +1351,22 @@ const ChromaUpdaterUI = (() => {
     }
 
     let created = false;
+    let writable = null;
     try {
       const probeHandle = await directoryHandle.getFileHandle(PROBE_FILE_NAME, { create: true });
       created = true;
-      const writable = await probeHandle.createWritable();
+      writable = await probeHandle.createWritable();
       await writable.write(`Chroma updater write probe ${new Date().toISOString()}`);
       await writable.close();
+      writable = null;
       await directoryHandle.removeEntry(PROBE_FILE_NAME);
       return { ok: true, reason: 'Write probe passed. Chroma can write to this install folder.' };
     } catch (error) {
+      if (writable) {
+        try {
+          await writable.abort?.();
+        } catch {}
+      }
       if (created) {
         try {
           await directoryHandle.removeEntry(PROBE_FILE_NAME);
@@ -999,7 +1376,7 @@ const ChromaUpdaterUI = (() => {
     }
   }
 
-  function updateVerifiedFolderState(result) {
+  function updateVerifiedFolderState(result, { fromRestore = false } = {}) {
     const runBtn = $('runFolderProbeBtn');
     const planBtn = $('buildInstallPlanBtn');
     if (result.ok) {
@@ -1009,6 +1386,7 @@ const ChromaUpdaterUI = (() => {
       installCompleted = false;
       setReloadActionVisible(false);
       setChooseFolderButtonText('Change Chroma Folder');
+      setChooseDifferentFolderVisible(false);
       setStepState('updaterStepFolder', 'ok');
       setStepState('updaterStepPlan', 'pending');
       setStepState('updaterStepWrite', 'pending');
@@ -1016,7 +1394,7 @@ const ChromaUpdaterUI = (() => {
         renderCurrentVersionState();
       } else {
         setText('updaterStatusTitle', 'Install Folder Verified');
-        setText('updaterStatusDesc', 'Run the write probe to confirm Chroma can update this folder.');
+        setText('updaterStatusDesc', 'Click Prepare Update to verify the release package, build the plan, and test write access.');
         setResult(result.reason, 'ok');
       }
       if (planBtn) planBtn.disabled = false;
@@ -1028,16 +1406,20 @@ const ChromaUpdaterUI = (() => {
       installCompleted = false;
       setReloadActionVisible(false);
       setChooseFolderButtonText('Reconnect Chroma Folder');
+      setChooseDifferentFolderVisible(true);
       setStepState('updaterStepFolder', 'pending');
       setStepState('updaterStepPlan', 'pending');
       setStepState('updaterStepWrite', 'pending');
-      setText('updaterStatusTitle', 'Folder Permission Needed');
-      setText('updaterStatusDesc', 'Chrome remembered the folder, but needs your approval before Chroma can read it again.');
-      setResult(result.reason, 'neutral');
+      if (currentVersionKnown) {
+        renderCurrentVersionState();
+      } else {
+        setText('updaterStatusTitle', 'Folder Permission Needed');
+        setText('updaterStatusDesc', 'Chrome remembered the folder, but needs your approval before Chroma can read it again.');
+        setResult(result.reason, 'neutral');
+      }
       if (planBtn) planBtn.disabled = true;
       if (runBtn) runBtn.disabled = true;
     } else {
-      clearCurrentVersionState();
       installDirectoryHandle = null;
       savedFolderNeedsPermission = false;
       latestInstallPlan = null;
@@ -1045,30 +1427,38 @@ const ChromaUpdaterUI = (() => {
       installCompleted = false;
       setReloadActionVisible(false);
       setChooseFolderButtonText('Choose Chroma Folder');
-      setStepState('updaterStepFolder', 'error');
+      setChooseDifferentFolderVisible(false);
       setStepState('updaterStepPlan', 'pending');
       setStepState('updaterStepWrite', 'pending');
-      setText('updaterStatusTitle', 'Folder Not Verified');
-      setText('updaterStatusDesc', 'Choose the unpacked Chroma folder that contains manifest.json.');
-      setResult(result.reason, 'error');
+      if (fromRestore && currentVersionKnown) {
+        setStepState('updaterStepFolder', 'pending');
+        renderCurrentVersionState();
+      } else {
+        clearCurrentVersionState();
+        setStepState('updaterStepFolder', 'error');
+        setText('updaterStatusTitle', 'Folder Not Verified');
+        setText('updaterStatusDesc', 'Choose the unpacked Chroma folder that contains manifest.json.');
+        setResult(result.reason, 'error');
+      }
       if (planBtn) planBtn.disabled = true;
       if (runBtn) runBtn.disabled = true;
     }
     updateNextActionPrompt();
   }
 
-  async function chooseInstallFolder() {
+  async function chooseInstallFolder({ forcePicker = false } = {}) {
     if (!isFileSystemAccessSupported()) return;
     setBusy(true);
     try {
-      let handle = installDirectoryHandle && savedFolderNeedsPermission ? installDirectoryHandle : null;
+      let handle = !forcePicker && installDirectoryHandle && savedFolderNeedsPermission ? installDirectoryHandle : null;
+      const reconnectingSavedHandle = Boolean(handle);
       if (handle) {
         const granted = await ensureReadWritePermission(handle);
         if (!granted) {
           updateVerifiedFolderState({
             ok: false,
             permissionNeeded: true,
-            reason: 'Folder permission was not granted. Click Reconnect Chroma Folder when you are ready.'
+            reason: 'Folder permission was not granted. Click Reconnect Chroma Folder or Choose Different Folder.'
           });
           return;
         }
@@ -1084,6 +1474,8 @@ const ChromaUpdaterUI = (() => {
       } else if (result.permissionNeeded) {
         installDirectoryHandle = handle;
         savedFolderNeedsPermission = true;
+      } else if (reconnectingSavedHandle) {
+        await clearInstallDirectoryHandle();
       }
       updateVerifiedFolderState(result);
     } catch (error) {
@@ -1109,6 +1501,7 @@ const ChromaUpdaterUI = (() => {
 
     try {
       const result = await notifyBackground({ type: MSG.UPDATE_CHECK, options: { force: true } });
+      manualUpdateActionCompleted = true;
       const validation = validateReleaseMetadata(result, chrome.runtime.getManifest());
       if (result?.updateAvailable) {
         clearCurrentVersionState();
@@ -1116,12 +1509,22 @@ const ChromaUpdaterUI = (() => {
       setStepState('updaterStepRelease', validation.ok ? 'ok' : 'error');
 
       if (validation.ok && result?.updateAvailable) {
+        const inspectedVersion = normalizeVersion(
+          latestPackageInspection?.package?.version || latestPackageInspection?.latestVersion
+        );
+        const latestVersion = normalizeVersion(result.latestVersion);
+        const inspectedUrl = latestPackageInspection?.asset?.downloadUrl || '';
+        const latestUrl = result.asset?.downloadUrl || '';
+        if (latestPackageInspection && (inspectedVersion !== latestVersion || inspectedUrl !== latestUrl)) {
+          invalidateInspectedPackageState();
+        }
         setText('updaterStatusTitle', `Release v${result.latestVersion} Ready`);
         setText('updaterStatusDesc', 'A direct release ZIP and updates.json are available for guided install.');
       } else if (validation.ok) {
         enterCurrentVersionState(formatManualCheckReason(validation.reason));
         return validation;
       } else {
+        invalidateInspectedPackageState();
         setText('updaterStatusTitle', 'Release Assets Not Verified');
         setText('updaterStatusDesc', 'The updater will not download anything until the expected ZIP asset and updates.json are present.');
       }
@@ -1129,6 +1532,8 @@ const ChromaUpdaterUI = (() => {
       setResult(validation.reason, validation.ok ? 'ok' : 'error');
       return validation;
     } catch (error) {
+      manualUpdateActionCompleted = true;
+      invalidateInspectedPackageState();
       setStepState('updaterStepRelease', 'error');
       setText('updaterStatusTitle', 'Release Check Failed');
       setText('updaterStatusDesc', 'GitHub release metadata could not be checked.');
@@ -1149,11 +1554,14 @@ const ChromaUpdaterUI = (() => {
 
     try {
       const result = await notifyBackground({ type: MSG.UPDATE_PACKAGE_INSPECT, options: { force: true } });
+      manualUpdateActionCompleted = true;
       if (result?.ok && result.updateAvailable) {
         clearCurrentVersionState();
         latestPackageInspection = result;
         latestInstallPlan = null;
         installCompleted = false;
+        const plan = $('updaterPlanSummary');
+        if (plan) plan.hidden = true;
         setReloadActionVisible(false);
         setStepState('updaterStepRelease', 'ok');
         setStepState('updaterStepPackage', 'ok');
@@ -1173,15 +1581,26 @@ const ChromaUpdaterUI = (() => {
       latestPackageInspection = null;
       latestInstallPlan = null;
       installCompleted = false;
+      const plan = $('updaterPlanSummary');
+      if (plan) plan.hidden = true;
       setReloadActionVisible(false);
       setStepState('updaterStepPackage', 'error');
-      if (result?.code === 'missing_asset') setStepState('updaterStepRelease', 'error');
+      setStepState('updaterStepPlan', 'pending');
+      if (['missing_asset', 'missing_update_manifest', 'release_unavailable', 'release_rate_limited'].includes(result?.code)) {
+        setStepState('updaterStepRelease', 'error');
+      }
       setText('updaterStatusTitle', 'Package ZIP Not Verified');
       setText('updaterStatusDesc', 'The updater will not install anything until the release package passes inspection.');
       setResult(result?.reason || 'Release package inspection failed.', 'error');
       return result || { ok: false, reason: 'Release package inspection failed.' };
     } catch (error) {
+      manualUpdateActionCompleted = true;
+      latestPackageInspection = null;
+      latestInstallPlan = null;
+      const plan = $('updaterPlanSummary');
+      if (plan) plan.hidden = true;
       setStepState('updaterStepPackage', 'error');
+      setStepState('updaterStepPlan', 'pending');
       setText('updaterStatusTitle', 'Package Check Failed');
       setText('updaterStatusDesc', 'The release package could not be inspected.');
       setResult('Package check failed before any install work was attempted.', 'error');
@@ -1212,6 +1631,7 @@ const ChromaUpdaterUI = (() => {
       let packageInspection = latestPackageInspection;
       if (!packageInspection?.ok || !packageInspection.updateAvailable || !Array.isArray(packageInspection.package?.files)) {
         packageInspection = await notifyBackground({ type: MSG.UPDATE_PACKAGE_INSPECT, options: { force: true } });
+        manualUpdateActionCompleted = true;
       }
       if (!packageInspection?.ok || !packageInspection.updateAvailable) {
         if (packageInspection?.ok && packageInspection.updateAvailable === false) {
@@ -1253,6 +1673,11 @@ const ChromaUpdaterUI = (() => {
       setResult(plan.reason, 'ok');
       return plan;
     } catch (error) {
+      if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+        const reason = 'Chrome needs folder permission again before Chroma can read it. Click Reconnect Chroma Folder or Choose Different Folder.';
+        updateVerifiedFolderState({ ok: false, permissionNeeded: true, reason });
+        return { ok: false, permissionNeeded: true, reason };
+      }
       setStepState('updaterStepPlan', 'error');
       setText('updaterStatusTitle', 'Install Plan Failed');
       setText('updaterStatusDesc', 'The updater could not safely compare the package with the selected folder.');
@@ -1268,17 +1693,28 @@ const ChromaUpdaterUI = (() => {
     const failedPaths = [];
     for (const path of addedPaths.slice().reverse()) {
       try {
-        await removeFilePath(rootHandle, path);
+        await removeFilePath(rootHandle, path, { pruneEmptyParents: true });
       } catch (err) {
         if (err?.name !== 'NotFoundError') failedPaths.push(path);
       }
     }
-    for (const path of backupPaths) {
+    const nonManifestRestorePaths = backupPaths.filter(path => path !== MANIFEST_PATH);
+    const backupReadCache = new Map();
+    const restoreWriteCache = new Map();
+    await runWithConcurrency(nonManifestRestorePaths, INSTALL_IO_CONCURRENCY, async path => {
       try {
-        const bytes = await readFileBytes(backupHandle, path);
-        await writeFileBytes(rootHandle, path, bytes);
+        const bytes = await readFileBytes(backupHandle, path, { dirCache: backupReadCache });
+        await writeFileBytes(rootHandle, path, bytes, { dirCache: restoreWriteCache });
       } catch {
         failedPaths.push(path);
+      }
+    });
+    if (backupPaths.includes(MANIFEST_PATH)) {
+      try {
+        const bytes = await readFileBytes(backupHandle, MANIFEST_PATH, { dirCache: backupReadCache });
+        await writeFileBytes(rootHandle, MANIFEST_PATH, bytes, { dirCache: restoreWriteCache });
+      } catch {
+        failedPaths.push(MANIFEST_PATH);
       }
     }
     return { ok: failedPaths.length === 0, failedPaths };
@@ -1301,32 +1737,42 @@ const ChromaUpdaterUI = (() => {
       setProgress(completed, total || 1, text);
       progress?.(text);
     };
+    const recordAddedPath = path => {
+      if (addPathSet.has(path)) addedPaths.push(path);
+    };
 
     try {
-      for (const file of backupTargets) {
-        const bytes = await readFileBytes(installDirectoryHandle, file.path);
-        await writeFileBytes(backup.handle, file.path, bytes);
+      const sourceReadDirCache = new Map();
+      const backupWriteDirCache = new Map();
+      await runWithConcurrency(backupTargets, INSTALL_IO_CONCURRENCY, async file => {
+        const bytes = await readFileBytes(installDirectoryHandle, file.path, { dirCache: sourceReadDirCache });
+        await writeFileBytes(backup.handle, file.path, bytes, { dirCache: backupWriteDirCache });
         backupPaths.push(file.path);
         tick(`Backed up ${file.path}`);
-      }
-
-      for (const path of packagePathsBeforeManifest) {
-        actualChangesStarted = true;
-        if (addPathSet.has(path)) addedPaths.push(path);
-        await writeFileBytes(installDirectoryHandle, path, packageFiles.get(path));
-        tick(`Wrote ${path}`);
-      }
+      });
 
       for (const file of plan.remove) {
         actualChangesStarted = true;
-        await removeFilePath(installDirectoryHandle, file.path);
+        await removeFilePath(installDirectoryHandle, file.path, { pruneEmptyParents: true });
         tick(`Removed ${file.path}`);
       }
 
+      const installWriteDirCache = new Map();
+      await runWithConcurrency(packagePathsBeforeManifest, INSTALL_IO_CONCURRENCY, async path => {
+        actualChangesStarted = true;
+        await writeFileBytes(installDirectoryHandle, path, packageFiles.get(path), {
+          onFileHandleReady: recordAddedPath,
+          dirCache: installWriteDirCache
+        });
+        tick(`Wrote ${path}`);
+      });
+
       if (manifestPackagePath) {
         actualChangesStarted = true;
-        if (addPathSet.has(manifestPackagePath)) addedPaths.push(manifestPackagePath);
-        await writeFileBytes(installDirectoryHandle, manifestPackagePath, packageFiles.get(manifestPackagePath));
+        await writeFileBytes(installDirectoryHandle, manifestPackagePath, packageFiles.get(manifestPackagePath), {
+          onFileHandleReady: recordAddedPath,
+          dirCache: installWriteDirCache
+        });
         tick(`Wrote ${manifestPackagePath}`);
       }
 
@@ -1392,14 +1838,26 @@ const ChromaUpdaterUI = (() => {
       }
 
       const expectedDownloadBytes = Number(latestPackageInspection.package?.downloadBytes || latestPackageInspection.asset?.size) || 1;
-      setProgress(0, expectedDownloadBytes, 'Downloading verified package...');
-      const packageFiles = await fetchVerifiedPackageFiles(latestPackageInspection, (loaded, total) => {
-        setProgress(loaded, total || expectedDownloadBytes, `Downloading ${formatBytes(loaded)} / ${formatBytes(total || expectedDownloadBytes)}`);
+      setProgress(0, expectedDownloadBytes, 'Preparing verified package...');
+      const packageFiles = await fetchVerifiedPackageFiles(latestPackageInspection, (loaded, total, info) => {
+        setProgress(
+          loaded,
+          total || expectedDownloadBytes,
+          info?.fromCache
+            ? `Using verified cached package (${formatBytes(loaded)})...`
+            : `Downloading ${formatBytes(loaded)} / ${formatBytes(total || expectedDownloadBytes)}`
+        );
       });
       const result = await performInstall(latestInstallPlan, packageFiles, text => setResult(text, 'neutral'));
       if (!result.ok) {
         setStepState('updaterStepInstall', 'error');
         if (result.rollbackIncomplete) {
+          latestInstallPlan = null;
+          writeProbePassed = false;
+          const plan = $('updaterPlanSummary');
+          if (plan) plan.hidden = true;
+          setStepState('updaterStepPlan', 'pending');
+          setStepState('updaterStepWrite', 'pending');
           setText('updaterStatusTitle', 'Install Rollback Incomplete');
           setText(
             'updaterStatusDesc',
@@ -1417,6 +1875,7 @@ const ChromaUpdaterUI = (() => {
 
       installCompleted = true;
       latestInstallPlan = null;
+      await clearStagedUpdatePackage();
       setReloadActionVisible(true);
       setProgress(1, 1, 'Install complete. Reload Chroma to finish.');
       setStepState('updaterStepInstall', 'ok');
@@ -1450,8 +1909,154 @@ const ChromaUpdaterUI = (() => {
         setText('updaterStatusDesc', latestInstallPlan?.ok
           ? 'The folder and install plan are ready for a confirmed update.'
           : 'Build the install plan before installing the update.');
+      } else {
+        setText('updaterStatusTitle', 'Write Probe Failed');
+        setText('updaterStatusDesc', 'Chroma could not verify write access to the selected folder.');
       }
       setResult(result.reason, result.ok ? 'ok' : 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function prepareSelectedUpdate() {
+    if (!isFileSystemAccessSupported()) {
+      setResult('Use a recent Chromium browser to run guided unpacked-extension updates.', 'error');
+      return { ok: false, reason: 'Folder access is unavailable.' };
+    }
+
+    setBusy(true);
+    try {
+      // Stage 1: Ensure we have a verified install folder with readwrite permission
+      if (!installDirectoryHandle || savedFolderNeedsPermission) {
+        let handle = installDirectoryHandle && savedFolderNeedsPermission ? installDirectoryHandle : null;
+        const reconnectingSavedHandle = Boolean(handle);
+        if (handle) {
+          const granted = await ensureReadWritePermission(handle);
+          if (!granted) {
+            const reason = 'Folder permission was not granted. Click Reconnect Chroma Folder or Choose Different Folder.';
+            updateVerifiedFolderState({ ok: false, permissionNeeded: true, reason });
+            return { ok: false, permissionNeeded: true, reason };
+          }
+        } else {
+          handle = await showDirectoryPicker({ mode: 'readwrite' });
+        }
+
+        const folderResult = await verifyInstallDirectory(handle, chrome.runtime.getManifest());
+        if (folderResult.ok) {
+          installDirectoryHandle = handle;
+          savedFolderNeedsPermission = false;
+          await saveInstallDirectoryHandle(handle);
+          updateVerifiedFolderState(folderResult);
+        } else if (folderResult.permissionNeeded) {
+          installDirectoryHandle = handle;
+          savedFolderNeedsPermission = true;
+          updateVerifiedFolderState(folderResult);
+          return folderResult;
+        } else {
+          if (reconnectingSavedHandle) await clearInstallDirectoryHandle();
+          updateVerifiedFolderState(folderResult);
+          return folderResult;
+        }
+      }
+
+      // Stage 2: Verify signed updates.json and inspect release ZIP if needed
+      let packageInspection = latestPackageInspection;
+      if (
+        !hasInstallVerification(packageInspection)
+        || !packageInspection.updateAvailable
+        || !Array.isArray(packageInspection.package?.files)
+      ) {
+        clearCurrentVersionState();
+        setStepState('updaterStepPackage', 'pending');
+        setText('updaterStatusTitle', 'Preparing Update');
+        setText('updaterStatusDesc', 'Verifying signed updates.json and inspecting the release ZIP...');
+        setResult('Verifying release signature and package ZIP...', 'checking');
+        packageInspection = await notifyBackground({ type: MSG.UPDATE_PACKAGE_INSPECT, options: { force: true } });
+        manualUpdateActionCompleted = true;
+
+        if (packageInspection?.ok && !packageInspection.updateAvailable) {
+          enterCurrentVersionState(packageInspection.reason || 'No newer release package is available.');
+          return packageInspection;
+        }
+        if (!packageInspection?.ok || !packageInspection.updateAvailable) {
+          latestPackageInspection = null;
+          latestInstallPlan = null;
+          installCompleted = false;
+          const planEl = $('updaterPlanSummary');
+          if (planEl) planEl.hidden = true;
+          setReloadActionVisible(false);
+          setStepState('updaterStepPackage', 'error');
+          setStepState('updaterStepPlan', 'pending');
+          if (['missing_asset', 'missing_update_manifest', 'release_unavailable', 'release_rate_limited'].includes(packageInspection?.code)) {
+            setStepState('updaterStepRelease', 'error');
+          }
+          setText('updaterStatusTitle', 'Package ZIP Not Verified');
+          setText('updaterStatusDesc', 'The updater will not install anything until the release package passes inspection.');
+          setResult(packageInspection?.reason || 'Release package inspection failed.', 'error');
+          return packageInspection || { ok: false, reason: 'Release package inspection failed.' };
+        }
+        clearCurrentVersionState();
+        latestPackageInspection = packageInspection;
+        setStepState('updaterStepRelease', 'ok');
+        setStepState('updaterStepPackage', 'ok');
+      }
+
+      // Stage 3: Build dry-run install plan
+      setStepState('updaterStepPlan', 'pending');
+      setText('updaterStatusTitle', 'Preparing Update');
+      setText('updaterStatusDesc', 'Comparing the verified package with the selected folder...');
+      setResult('Building dry-run install plan...', 'checking');
+      const installFiles = await listInstallFiles(installDirectoryHandle);
+      const plan = buildInstallPlan(packageInspection.package?.files, installFiles);
+      if (!plan.ok) {
+        latestInstallPlan = null;
+        setStepState('updaterStepPlan', 'error');
+        setText('updaterStatusTitle', 'Install Plan Not Built');
+        setText('updaterStatusDesc', 'The selected folder and package could not be compared safely.');
+        setResult(plan.reason, 'error');
+        return plan;
+      }
+      latestInstallPlan = plan;
+      renderInstallPlan(plan);
+      setStepState('updaterStepFolder', 'ok');
+      setStepState('updaterStepPlan', 'ok');
+
+      // Stage 4: Run folder write probe
+      setStepState('updaterStepWrite', 'pending');
+      setResult('Verifying folder write access...', 'checking');
+      const probe = await runWriteProbe(installDirectoryHandle);
+      writeProbePassed = probe.ok;
+      setStepState('updaterStepWrite', probe.ok ? 'ok' : 'error');
+      if (!probe.ok) {
+        setText('updaterStatusTitle', 'Write Probe Failed');
+        setText('updaterStatusDesc', 'Chroma could not verify write access to the selected folder.');
+        setResult(probe.reason, 'error');
+        return probe;
+      }
+
+      installCompleted = false;
+      setReloadActionVisible(false);
+      const version = packageInspection.package?.version || packageInspection.latestVersion;
+      setText('updaterStatusTitle', `Ready to Install v${version}`);
+      setText('updaterStatusDesc', 'Package verified and write access confirmed. Review the plan below, then click Install Update.');
+      setResult(`Ready to install v${version}: ${plan.add.length} add, ${plan.overwrite.length} overwrite, ${plan.remove.length} remove.`, 'ok');
+      return { ok: true, plan, package: packageInspection.package };
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        setResult('Folder selection canceled.', 'neutral');
+        return { ok: false, canceled: true, reason: 'Folder selection canceled.' };
+      }
+      if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+        const reason = 'Chrome needs folder permission again before Chroma can read it. Click Reconnect Chroma Folder or Choose Different Folder.';
+        updateVerifiedFolderState({ ok: false, permissionNeeded: true, reason });
+        return { ok: false, permissionNeeded: true, reason };
+      }
+      setStepState('updaterStepPlan', 'error');
+      setText('updaterStatusTitle', 'Update Preparation Failed');
+      setText('updaterStatusDesc', 'The updater could not finish preparing the update.');
+      setResult(error?.message || 'Update preparation failed before any files were changed.', 'error');
+      return { ok: false, reason: error?.message || 'Update preparation failed before any files were changed.' };
     } finally {
       setBusy(false);
     }
@@ -1491,7 +2096,7 @@ const ChromaUpdaterUI = (() => {
         ok: false,
         permissionNeeded: true,
         reason: 'Chroma remembers the selected folder, but Chrome needs folder permission again. Click Reconnect Chroma Folder.'
-      });
+      }, { fromRestore: true });
       return;
     }
     const result = await verifyInstallDirectory(handle, chrome.runtime.getManifest());
@@ -1499,14 +2104,18 @@ const ChromaUpdaterUI = (() => {
       savedFolderNeedsPermission = false;
     } else if (result.permissionNeeded) {
       savedFolderNeedsPermission = true;
+    } else {
+      await clearInstallDirectoryHandle();
     }
-    updateVerifiedFolderState(result);
+    updateVerifiedFolderState(result, { fromRestore: true });
   }
 
   function initUpdaterPanel() {
     if (!$('updaterPanel')) return;
 
     const chooseBtn = $('chooseInstallFolderBtn');
+    const chooseDifferentBtn = $('chooseDifferentFolderBtn');
+    const prepareBtn = $('prepareUpdateBtn');
     const probeBtn = $('runFolderProbeBtn');
     const releaseBtn = $('checkLatestReleaseBtn');
     const packageBtn = $('inspectPackageBtn');
@@ -1515,6 +2124,7 @@ const ChromaUpdaterUI = (() => {
     const reloadBtn = $('reloadChromaBtn');
 
     releaseBtn?.addEventListener('click', inspectLatestRelease);
+    prepareBtn?.addEventListener('click', prepareSelectedUpdate);
     packageBtn?.addEventListener('click', inspectLatestPackage);
     planBtn?.addEventListener('click', buildSelectedInstallPlan);
     installBtn?.addEventListener('click', installSelectedUpdate);
@@ -1534,7 +2144,8 @@ const ChromaUpdaterUI = (() => {
     setResult('Choose the current Chroma install folder to prepare guided updates.', 'neutral');
     setBusy(false);
 
-    chooseBtn?.addEventListener('click', chooseInstallFolder);
+    chooseBtn?.addEventListener('click', () => chooseInstallFolder());
+    chooseDifferentBtn?.addEventListener('click', () => chooseInstallFolder({ forcePicker: true }));
     probeBtn?.addEventListener('click', runSelectedFolderProbe);
     const updateEventTarget = typeof globalThis.addEventListener === 'function' ? globalThis : globalThis.window;
     updateEventTarget?.addEventListener?.('chroma:update-check-result', event => {
@@ -1560,6 +2171,7 @@ const ChromaUpdaterUI = (() => {
       runWriteProbe,
       buildInstallPlan,
       buildSelectedInstallPlan,
+      prepareSelectedUpdate,
       installSelectedUpdate,
       reloadChroma,
       listInstallFiles,

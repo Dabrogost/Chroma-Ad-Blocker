@@ -1354,7 +1354,7 @@ input.control-pending + .slider {
 
 .updater-actions {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 0.85fr);
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.05fr) minmax(0, 1.35fr);
   align-items: stretch;
   gap: 10px;
   padding: 14px;
@@ -1392,11 +1392,60 @@ input.control-pending + .slider {
   min-width: 0;
 }
 
+.updater-advanced {
+  padding: 0 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.035);
+  background: rgba(255,255,255,0.01);
+}
+
+.updater-advanced__summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color 0.15s;
+}
+
+.updater-advanced__summary::-webkit-details-marker {
+  display: none;
+}
+
+.updater-advanced__summary::before {
+  content: '\25B8';
+  font-size: 9px;
+  line-height: 1;
+  transition: transform 0.15s ease;
+}
+
+.updater-advanced[open] .updater-advanced__summary::before {
+  transform: rotate(90deg);
+}
+
+.updater-advanced__summary:hover {
+  color: var(--text-dim);
+}
+
+.updater-advanced__buttons {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 2px 0 12px;
+}
+
 .updater-panel--current #updaterStepRelease,
 .updater-panel--current #updaterStepPackage,
 .updater-panel--current #updaterStepPlan,
 .updater-panel--current #updaterStepWrite,
 .updater-panel--current #updaterStepInstall,
+.updater-panel--current #prepareUpdateBtn,
 .updater-panel--current #inspectPackageBtn,
 .updater-panel--current #buildInstallPlanBtn,
 .updater-panel--current #runFolderProbeBtn,
@@ -1408,8 +1457,13 @@ input.control-pending + .slider {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.updater-panel--current .updater-actions {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .updater-panel--current .updater-action-group--package,
-.updater-panel--current .updater-action-group--install {
+.updater-panel--current .updater-action-group--install,
+.updater-panel--current .updater-advanced {
   display: none;
 }
 
@@ -2972,11 +3026,13 @@ body.popup-page {
     grid-template-columns: 1fr 1fr;
   }
 
-  .updater-actions {
+  .updater-actions,
+  .updater-panel--current .updater-actions {
     grid-template-columns: 1fr;
   }
 
-  .updater-action-buttons {
+  .updater-action-buttons,
+  .updater-advanced__buttons {
     display: grid;
     grid-template-columns: 1fr;
   }

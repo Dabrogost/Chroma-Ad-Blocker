@@ -5,6 +5,7 @@
 'use strict';
 
 const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000; // 6-hour cache window to avoid GitHub API rate limits
+const UPDATE_CHECK_TIMEOUT_MS = 15 * 1000;
 const RELEASES_URL = 'https://api.github.com/repos/Dabrogost/Chroma-Ad-Blocker/releases/latest';
 const RELEASE_DOWNLOAD_PREFIX = 'https://github.com/Dabrogost/Chroma-Ad-Blocker/releases/download/';
 const ASSET_BASENAME = 'chroma-ad-blocker';
@@ -79,6 +80,7 @@ function isNewerVersion(local, remote) {
   const l = parseVersionParts(local);
   const r = parseVersionParts(remote);
   if (!l || !r) return false;
+  if (r.prerelease) return false;
   for (let i = 0; i < 4; i++) {
     if (r.parts[i] !== l.parts[i]) return r.parts[i] > l.parts[i];
   }
@@ -175,13 +177,50 @@ function buildUnavailableResult(assetStatus = 'unavailable') {
   };
 }
 
+function isRateLimitedResponse(res) {
+  if (!res) return false;
+  if (res.status === 429) return true;
+  if (res.status === 403) {
+    const remaining = res.headers?.get?.('x-ratelimit-remaining');
+    if (remaining === '0' || remaining === 0) return true;
+  }
+  return false;
+}
+
+async function fetchJsonWithTimeout(url, options, timeoutMs) {
+  const canAbort = typeof AbortController === 'function' && typeof setTimeout === 'function';
+  if (!canAbort) {
+    const res = await fetch(url, options);
+    if (!res.ok) return { res, data: null };
+    return { res, data: await res.json() };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    if (!res.ok) return { res, data: null };
+    const data = await res.json();
+    return { res, data };
+  } finally {
+    if (typeof clearTimeout === 'function') clearTimeout(timer);
+  }
+}
+
 export async function checkForUpdate(options = {}) {
   try {
     const { updateCheckCache: cache } = await chrome.storage.local.get('updateCheckCache');
     const now = Date.now();
     const local = chrome.runtime.getManifest().version;
 
-    if (!options.force && cache && (now - cache.checkedAt) < UPDATE_CHECK_TTL_MS) {
+    const cacheFresh = Boolean(
+      cache
+      && Number.isFinite(cache.checkedAt)
+      && now >= cache.checkedAt
+      && (now - cache.checkedAt) < UPDATE_CHECK_TTL_MS
+    );
+
+    if (!options.force && cacheFresh) {
       return buildUpdateResult(
         local,
         cache.latestVersion,
@@ -193,15 +232,24 @@ export async function checkForUpdate(options = {}) {
       );
     }
 
-    const res = await fetch(RELEASES_URL, {
-      headers: { Accept: 'application/vnd.github+json' },
-      cache: 'no-cache'
-    });
+    const { res, data } = await fetchJsonWithTimeout(
+      RELEASES_URL,
+      {
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-cache'
+      },
+      UPDATE_CHECK_TIMEOUT_MS
+    );
 
-    if (!res.ok) return buildUnavailableResult();
+    if (!res.ok) {
+      return buildUnavailableResult(isRateLimitedResponse(res) ? 'rate-limited' : 'unavailable');
+    }
 
-    const data = await res.json();
-    const latestVersion = normalizeVersion(data.tag_name);
+    if (data?.draft === true || data?.prerelease === true) {
+      return buildUpdateResult(local, null, null, null, 'none', null, 'none');
+    }
+
+    const latestVersion = normalizeVersion(data?.tag_name);
     if (!latestVersion) return buildUnavailableResult('missing-version');
 
     const release = normalizeReleaseMetadata(data, latestVersion);
