@@ -75,6 +75,10 @@ export function normalizeUserScriptletName(name) {
   return cleaned.endsWith('.js') ? cleaned.slice(0, -3) : cleaned;
 }
 
+function normalizeSourceKind(source) {
+  return source?.kind === 'local' ? 'local' : 'url';
+}
+
 function resourceAliases(name) {
   const full = String(name || '').trim().toLowerCase();
   const normalized = normalizeUserScriptletName(full);
@@ -93,6 +97,83 @@ function parseHeaderLine(line) {
 
 function isCommentLine(line) {
   return line.startsWith('!') || (line.startsWith('#') && !line.startsWith('##')) || line.startsWith('[') || line.startsWith('//');
+}
+
+function hasUboResourceHeader(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || isCommentLine(line)) continue;
+    return !!parseHeaderLine(line);
+  }
+  return false;
+}
+
+function deriveLocalResourceName(rawName) {
+  const trimmed = safeString(rawName, MAX_SOURCE_NAME_LEN);
+  if (!trimmed) return null;
+
+  if (RESOURCE_NAME_RE.test(trimmed)) {
+    const canonical = normalizeUserScriptletName(trimmed);
+    if (!canonical || !RESOURCE_NAME_RE.test(canonical)) return null;
+    const displayName = trimmed.toLowerCase().endsWith('.js') ? trimmed : `${trimmed}.js`;
+    return { canonical, displayName };
+  }
+
+  let slug = trimmed.toLowerCase();
+  if (slug.endsWith('.js')) slug = slug.slice(0, -3);
+  slug = slug
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/[-._]+$/, '')
+    .slice(0, 124);
+  if (!slug || !RESOURCE_NAME_RE.test(slug)) return null;
+  return { canonical: slug, displayName: `${slug}.js` };
+}
+
+export function parseLocalUserScriptletInput(text, options = {}) {
+  if (typeof text !== 'string') throw new Error('Scriptlet code must be text');
+  const maxBytes = options.maxBytes || MAX_RESOURCE_RESPONSE_BYTES;
+  const inputBytes = utf8ByteLength(text);
+  if (inputBytes > maxBytes) {
+    throw new Error(`User scriptlet resource is too large: ${inputBytes} bytes exceeds ${maxBytes} byte limit`);
+  }
+  if (!text.trim()) {
+    throw new Error('Scriptlet code is required');
+  }
+
+  if (hasUboResourceHeader(text)) {
+    return parseUserScriptletResourceText(text, options);
+  }
+
+  const code = text.replace(/\r\n?/g, '\n').trim();
+  const codeBytes = utf8ByteLength(code);
+  if (codeBytes > MAX_RESOURCE_CODE_BYTES) {
+    throw new Error(`Scriptlet code is too large: ${codeBytes} bytes exceeds ${MAX_RESOURCE_CODE_BYTES} byte limit`);
+  }
+
+  const derived = deriveLocalResourceName(options.name);
+  if (!derived) {
+    throw new Error('Resource name is required for plain JavaScript (or start with a uBO resource header such as name.js text/javascript)');
+  }
+
+  return {
+    resources: [{
+      name: derived.canonical,
+      displayName: derived.displayName,
+      aliases: resourceAliases(derived.displayName),
+      mime: 'text/javascript',
+      code,
+      codeBytes
+    }],
+    skipped: {
+      malformed: 0,
+      unsupportedMime: 0,
+      empty: 0,
+      duplicate: 0,
+      overlong: 0
+    }
+  };
 }
 
 export function parseUserScriptletResourceText(text, options = {}) {
@@ -347,10 +428,12 @@ async function fetchUserScriptletSource(source) {
 
 function sourceSafeView(source) {
   const item = asObject(source);
+  const kind = normalizeSourceKind(item);
   return {
     id: item.id,
+    kind,
     name: item.name,
-    url: item.url,
+    url: kind === 'url' ? (item.url || '') : '',
     addedAt: item.addedAt || null,
     lastUpdated: item.lastUpdated || 0,
     lastError: item.lastError || null,
@@ -513,6 +596,69 @@ export async function getUserScriptletSettings() {
 }
 
 export async function addUserScriptletSource(input) {
+  const kind = normalizeSourceKind(input);
+  if (kind === 'local') {
+    const rawText = typeof input?.text === 'string' ? input.text : '';
+    let parsed;
+    try {
+      parsed = parseLocalUserScriptletInput(rawText, { name: input?.name });
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+
+    const now = Date.now();
+    const sourceId = makeSourceId();
+    const entries = await attachHashes(buildResourceEntries(parsed.resources, sourceId, now));
+    const sourceHash = await sha256Hex(rawText);
+    const resourceNames = entries.map(entry => entry.displayName || entry.name);
+    const savedSource = {
+      id: sourceId,
+      kind: 'local',
+      name: safeString(input?.name, MAX_SOURCE_NAME_LEN) || resourceNames[0] || entries[0].name,
+      url: '',
+      text: rawText,
+      addedAt: now,
+      lastUpdated: now,
+      lastError: null,
+      etag: null,
+      lastModified: null,
+      sha256: sourceHash,
+      resourceCount: entries.length,
+      resourceNames
+    };
+
+    try {
+      return await serializeUserScriptletStorage(async () => {
+        const { userScriptletSources = [], userScriptletResources = {} } = await chrome.storage.local.get([
+          USER_SCRIPTLET_STORAGE_KEYS.sources,
+          USER_SCRIPTLET_STORAGE_KEYS.resources
+        ]);
+        const latestSources = asArray(userScriptletSources);
+        if (latestSources.length >= MAX_USER_SOURCES) {
+          return { ok: false, error: `User resource limit is ${MAX_USER_SOURCES}` };
+        }
+
+        const nextResources = mergeSourceResources(userScriptletResources, sourceId, entries);
+        const nextSources = latestSources.concat(savedSource);
+
+        await chrome.storage.local.set({
+          [USER_SCRIPTLET_STORAGE_KEYS.sources]: nextSources,
+          [USER_SCRIPTLET_STORAGE_KEYS.resources]: nextResources
+        });
+
+        return {
+          ok: true,
+          resourceCount: entries.length,
+          resourceNames,
+          skipped: parsed.skipped,
+          source: sourceSafeView(savedSource)
+        };
+      });
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
   const validation = validateUserScriptletSourceUrl(input?.url);
   if (!validation.ok) return { ok: false, error: validation.error };
 
@@ -522,7 +668,9 @@ export async function addUserScriptletSource(input) {
     ]);
     const sources = asArray(userScriptletSources);
     if (sources.length >= MAX_USER_SOURCES) return { ok: false, error: `User resource limit is ${MAX_USER_SOURCES}` };
-    if (sources.some(source => source?.url === validation.url)) return { ok: false, error: 'Resource URL already added' };
+    if (sources.some(source => normalizeSourceKind(source) === 'url' && source?.url === validation.url)) {
+      return { ok: false, error: 'Resource URL already added' };
+    }
     return { ok: true };
   });
   if (!precheck.ok) return precheck;
@@ -530,6 +678,7 @@ export async function addUserScriptletSource(input) {
   const now = Date.now();
   const source = {
     id: makeSourceId(),
+    kind: 'url',
     name: safeString(input?.name, MAX_SOURCE_NAME_LEN) || validation.hostname,
     url: validation.url,
     addedAt: now,
@@ -554,7 +703,7 @@ export async function addUserScriptletSource(input) {
       if (latestSources.length >= MAX_USER_SOURCES) {
         return { ok: false, error: `User resource limit is ${MAX_USER_SOURCES}` };
       }
-      if (latestSources.some(item => item?.url === validation.url)) {
+      if (latestSources.some(item => normalizeSourceKind(item) === 'url' && item?.url === validation.url)) {
         return { ok: false, error: 'Resource URL already added' };
       }
       if (prepared.notModified) {
@@ -583,6 +732,86 @@ export async function addUserScriptletSource(input) {
   }
 }
 
+export async function getUserScriptletSource(id) {
+  const { userScriptletSources = [] } = await chrome.storage.local.get([
+    USER_SCRIPTLET_STORAGE_KEYS.sources
+  ]);
+  const found = asArray(userScriptletSources).find(item => item?.id === id);
+  if (!found) return { ok: false, error: 'User scriptlet resource not found' };
+  if (normalizeSourceKind(found) !== 'local') {
+    return { ok: false, error: 'Only local scriptlet sources can be edited' };
+  }
+  return {
+    ok: true,
+    source: {
+      ...sourceSafeView(found),
+      text: typeof found.text === 'string' ? found.text : ''
+    }
+  };
+}
+
+export async function updateUserScriptletSource(id, input) {
+  const rawText = typeof input?.text === 'string' ? input.text : '';
+  let parsed;
+  try {
+    parsed = parseLocalUserScriptletInput(rawText, { name: input?.name });
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+
+  const now = Date.now();
+  const entries = await attachHashes(buildResourceEntries(parsed.resources, id, now));
+  const sourceHash = await sha256Hex(rawText);
+  const resourceNames = entries.map(entry => entry.displayName || entry.name);
+
+  try {
+    return await serializeUserScriptletStorage(async () => {
+      const { userScriptletSources = [], userScriptletResources = {} } = await chrome.storage.local.get([
+        USER_SCRIPTLET_STORAGE_KEYS.sources,
+        USER_SCRIPTLET_STORAGE_KEYS.resources
+      ]);
+      const latestSources = asArray(userScriptletSources);
+      const currentSource = latestSources.find(item => item?.id === id);
+      if (!currentSource) {
+        return { ok: false, error: 'User scriptlet resource not found' };
+      }
+      if (normalizeSourceKind(currentSource) !== 'local') {
+        return { ok: false, error: 'Only local scriptlet sources can be edited' };
+      }
+
+      const nextResources = mergeSourceResources(userScriptletResources, currentSource.id, entries);
+      const updatedSource = {
+        ...currentSource,
+        kind: 'local',
+        name: safeString(input?.name, MAX_SOURCE_NAME_LEN) || resourceNames[0] || entries[0].name,
+        url: '',
+        text: rawText,
+        lastUpdated: now,
+        lastError: null,
+        sha256: sourceHash,
+        resourceCount: entries.length,
+        resourceNames
+      };
+      const nextSources = latestSources.map(item => item?.id === id ? updatedSource : item);
+
+      await chrome.storage.local.set({
+        [USER_SCRIPTLET_STORAGE_KEYS.sources]: nextSources,
+        [USER_SCRIPTLET_STORAGE_KEYS.resources]: nextResources
+      });
+
+      return {
+        ok: true,
+        resourceCount: entries.length,
+        resourceNames,
+        skipped: parsed.skipped,
+        source: sourceSafeView(updatedSource)
+      };
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 export async function refreshUserScriptletSource(id) {
   const source = await serializeUserScriptletStorage(async () => {
     const {
@@ -594,10 +823,12 @@ export async function refreshUserScriptletSource(id) {
     ]);
     const found = asArray(userScriptletSources).find(item => item?.id === id);
     if (!found) return null;
+    if (normalizeSourceKind(found) === 'local') return { __local: true };
     const hasCached = Object.values(asObject(userScriptletResources)).some(r => r?.sourceId === id);
     return hasCached ? { ...found } : { ...found, etag: null, lastModified: null };
   });
   if (!source) return { ok: false, error: 'User scriptlet resource not found' };
+  if (source.__local) return { ok: false, error: 'Local scriptlet sources cannot be refreshed' };
 
   try {
     const fetched = await fetchUserScriptletSource(source);
@@ -721,10 +952,23 @@ export async function exportUserScriptletSettings() {
     USER_SCRIPTLET_STORAGE_KEYS.sources,
     USER_SCRIPTLET_STORAGE_KEYS.ruleText
   ]);
-  const sources = asArray(userScriptletSources).map(source => ({
-    name: safeString(source?.name, MAX_SOURCE_NAME_LEN),
-    url: source?.url
-  })).filter(source => validateUserScriptletSourceUrl(source.url).ok);
+  const sources = [];
+  for (const source of asArray(userScriptletSources)) {
+    if (normalizeSourceKind(source) === 'local') {
+      if (typeof source?.text !== 'string' || !source.text.trim()) continue;
+      sources.push({
+        kind: 'local',
+        name: safeString(source?.name, MAX_SOURCE_NAME_LEN),
+        text: source.text
+      });
+      continue;
+    }
+    if (!validateUserScriptletSourceUrl(source?.url).ok) continue;
+    sources.push({
+      name: safeString(source?.name, MAX_SOURCE_NAME_LEN),
+      url: source.url
+    });
+  }
 
   return {
     sources,
@@ -777,6 +1021,7 @@ export function stageUserScriptletSettings(payload, options = {}) {
   }
 
   const sources = [];
+  let stagedResources = {};
   const usedUrls = new Set();
   const importedAt = Number.isFinite(options?.importedAt)
     ? Math.max(0, Math.trunc(options.importedAt))
@@ -791,6 +1036,12 @@ export function stageUserScriptletSettings(payload, options = {}) {
         message: 'Source must be an object'
       }]);
     }
+    if (candidate.kind !== undefined && candidate.kind !== 'url' && candidate.kind !== 'local') {
+      return userScriptletValidationFailure(`Invalid user-scriptlet source kind at index ${index}`, [{
+        path: `${path}.kind`,
+        message: 'Source kind must be "url" or "local"'
+      }]);
+    }
     if (candidate.name !== undefined && typeof candidate.name !== 'string') {
       return userScriptletValidationFailure(`Invalid user-scriptlet source name at index ${index}`, [{
         path: `${path}.name`,
@@ -801,6 +1052,68 @@ export function stageUserScriptletSettings(payload, options = {}) {
       return userScriptletValidationFailure(`User-scriptlet source name is too long at index ${index}`, [{
         path: `${path}.name`,
         message: `Source name exceeds the ${MAX_SOURCE_NAME_LEN} character limit`
+      }]);
+    }
+
+    if (candidate.kind === 'local') {
+      if (candidate.url !== undefined && candidate.url !== '') {
+        return userScriptletValidationFailure(`Local user-scriptlet source at index ${index} cannot specify a URL`, [{
+          path: `${path}.url`,
+          message: 'Local source cannot specify a URL'
+        }]);
+      }
+      if (typeof candidate.text !== 'string') {
+        return userScriptletValidationFailure(`Invalid local user-scriptlet source code at index ${index}`, [{
+          path: `${path}.text`,
+          message: 'Local source code must be text'
+        }]);
+      }
+      let parsedLocal;
+      try {
+        parsedLocal = parseLocalUserScriptletInput(candidate.text, { name: candidate.name });
+      } catch (err) {
+        const msg = err?.message || String(err);
+        return userScriptletValidationFailure(`Invalid local user-scriptlet source at index ${index}: ${msg}`, [{
+          path: `${path}.text`,
+          message: msg
+        }]);
+      }
+      const name = safeString(candidate.name, MAX_SOURCE_NAME_LEN);
+      const sourceId = makeImportedSourceId(`local:${name}:${candidate.text}`, index);
+      const entries = buildResourceEntries(parsedLocal.resources, sourceId, importedAt)
+        .map(entry => ({ ...entry, sha256: null }));
+      try {
+        stagedResources = mergeSourceResources(stagedResources, sourceId, entries);
+      } catch (err) {
+        const msg = err?.message || String(err);
+        return userScriptletValidationFailure(`Invalid local user-scriptlet source at index ${index}: ${msg}`, [{
+          path: `${path}.text`,
+          message: msg
+        }]);
+      }
+      const resourceNames = entries.map(entry => entry.displayName || entry.name);
+      sources.push({
+        id: sourceId,
+        kind: 'local',
+        name: name || resourceNames[0] || entries[0].name,
+        url: '',
+        text: candidate.text,
+        addedAt: importedAt,
+        lastUpdated: importedAt,
+        lastError: null,
+        etag: null,
+        lastModified: null,
+        sha256: null,
+        resourceCount: entries.length,
+        resourceNames
+      });
+      continue;
+    }
+
+    if (candidate.text !== undefined) {
+      return userScriptletValidationFailure(`URL user-scriptlet source at index ${index} cannot include inline code`, [{
+        path: `${path}.text`,
+        message: 'URL source cannot include inline code'
       }]);
     }
 
@@ -821,6 +1134,7 @@ export function stageUserScriptletSettings(payload, options = {}) {
 
     sources.push({
       id: makeImportedSourceId(validation.url, index),
+      kind: 'url',
       name: safeString(candidate.name, MAX_SOURCE_NAME_LEN) || validation.hostname,
       url: validation.url,
       addedAt: importedAt,
@@ -862,7 +1176,7 @@ export function stageUserScriptletSettings(payload, options = {}) {
     ok: true,
     storage: {
       [USER_SCRIPTLET_STORAGE_KEYS.sources]: sources,
-      [USER_SCRIPTLET_STORAGE_KEYS.resources]: {},
+      [USER_SCRIPTLET_STORAGE_KEYS.resources]: stagedResources,
       [USER_SCRIPTLET_STORAGE_KEYS.ruleText]: ruleText,
       [USER_SCRIPTLET_STORAGE_KEYS.rules]: parsed.rules
     },

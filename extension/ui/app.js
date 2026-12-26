@@ -1025,6 +1025,8 @@ const ChromaApp = (() => {
       chrome.storage.onChanged.addListener(refreshOnStorageChange);
     }
 
+    let openUserScriptletForm = null;
+
     wireStatsControls();
     wireSharedLinks();
     wireAddSubscriptionForm();
@@ -1726,20 +1728,25 @@ const ChromaApp = (() => {
 
       const summary = document.createElement('div');
       summary.className = 'subscription-summary';
-      summary.textContent = `${sources.length.toLocaleString()} resource URL(s) \u00b7 ${Number(settings.availableResourceNames?.length || 0).toLocaleString()} resource(s) \u00b7 ${Number(settings.parsedRuleCount || 0).toLocaleString()} rule(s)`;
+      summary.textContent = `${sources.length.toLocaleString()} source(s) \u00b7 ${Number(settings.availableResourceNames?.length || 0).toLocaleString()} resource(s) \u00b7 ${Number(settings.parsedRuleCount || 0).toLocaleString()} rule(s)`;
       if (sources.length) list.appendChild(summary);
 
       if (sources.length === 0) {
         const empty = appendElement(list, 'div', 'settings-empty-state');
-        appendElement(empty, 'p', '', 'No custom resources yet. Add a resource URL from a source you trust, then use the rules editor to choose where it runs.');
+        appendElement(empty, 'p', '', 'No custom resources yet. Add a resource URL from a source you trust or create a local script, then use the rules editor to choose where it runs.');
       } else {
         for (const source of sources) {
+          const isLocal = source.kind === 'local';
           const row = document.createElement('div');
           row.className = 'toggle-row user-scriptlet-source-row';
           const info = appendElement(row, 'div', 'toggle-info');
           appendElement(info, 'div', 'name', source.name || 'User scriptlet resource');
-          const urlLine = appendElement(info, 'div', 'desc user-scriptlet-source-url', source.url || '');
-          urlLine.title = source.url || '';
+          if (isLocal) {
+            appendElement(info, 'div', 'desc user-scriptlet-source-kind', 'Local script');
+          } else {
+            const urlLine = appendElement(info, 'div', 'desc user-scriptlet-source-url', source.url || '');
+            urlLine.title = source.url || '';
+          }
           appendElement(info, 'div', 'desc', `Updated: ${formatUserScriptletSourceUpdated(source)}`);
           const names = Array.isArray(source.resourceNames) ? source.resourceNames.filter(Boolean) : [];
           if (names.length > 0) {
@@ -1754,11 +1761,21 @@ const ChromaApp = (() => {
           }
 
           const actions = appendElement(row, 'div', 'subscription-actions');
-          const refreshBtn = appendElement(actions, 'button', 'user-scriptlet-refresh-btn reset-btn compact-action-btn action-btn', 'Refresh');
-          refreshBtn.dataset.id = source.id;
-          refreshBtn.title = 'Refresh resource';
-          refreshBtn.setAttribute('aria-label', `Refresh ${source.name || 'user scriptlet resource'}`);
+          if (isLocal) {
+            const editBtn = appendElement(actions, 'button', 'user-scriptlet-edit-btn reset-btn compact-action-btn action-btn', 'Edit');
+            editBtn.type = 'button';
+            editBtn.dataset.id = source.id;
+            editBtn.title = 'Edit local script';
+            editBtn.setAttribute('aria-label', `Edit ${source.name || 'local script'}`);
+          } else {
+            const refreshBtn = appendElement(actions, 'button', 'user-scriptlet-refresh-btn reset-btn compact-action-btn action-btn', 'Refresh');
+            refreshBtn.type = 'button';
+            refreshBtn.dataset.id = source.id;
+            refreshBtn.title = 'Refresh resource';
+            refreshBtn.setAttribute('aria-label', `Refresh ${source.name || 'user scriptlet resource'}`);
+          }
           const deleteBtn = appendElement(actions, 'button', 'user-scriptlet-delete-btn reset-btn inline-danger-btn compact-action-btn action-btn action-btn--danger', 'Remove');
+          deleteBtn.type = 'button';
           deleteBtn.dataset.id = source.id;
           deleteBtn.title = 'Remove resource';
           deleteBtn.setAttribute('aria-label', `Remove ${source.name || 'user scriptlet resource'}`);
@@ -1776,6 +1793,30 @@ const ChromaApp = (() => {
       setUserScriptletRulesPending(false);
       setSectionReady('userScriptletSourceList');
       setSectionReady('userScriptletPanel');
+
+      list.querySelectorAll('.user-scriptlet-edit-btn').forEach(btn => {
+        btn.addEventListener('click', async (event) => {
+          const target = event.target;
+          const id = target.dataset.id;
+          const feedback = $('scriptletFeedback');
+          if (feedback) feedback.textContent = '';
+          target.disabled = true;
+          let result = null;
+          try {
+            result = await notifyBackground({ type: MSG.USER_SCRIPTLET_SOURCE_GET, id });
+          } catch (error) {
+            console.error('Chroma local scriptlet load failed:', error);
+          }
+          target.disabled = false;
+          if (!result?.ok || !result.source) {
+            if (feedback) feedback.textContent = result?.error || 'Could not load local script.';
+            return;
+          }
+          if (typeof openUserScriptletForm === 'function') {
+            openUserScriptletForm('local-edit', result.source);
+          }
+        });
+      });
 
       list.querySelectorAll('.user-scriptlet-refresh-btn').forEach(btn => {
         btn.addEventListener('click', async (event) => {
@@ -1810,85 +1851,202 @@ const ChromaApp = (() => {
 
     function wireUserScriptletControls() {
       if (!settingsMode) return;
-      const addBtn = $('addUserScriptletSourceBtn');
+      const addUrlBtn = $('addUserScriptletSourceBtn');
+      const addLocalBtn = $('addLocalUserScriptletBtn');
       const form = $('addUserScriptletSourceForm');
+      const formTitle = $('userScriptletFormTitle');
+      const nameLabel = $('newUserScriptletSourceNameLabel');
       const nameInput = $('newUserScriptletSourceName');
+      const urlField = $('userScriptletUrlField');
       const urlInput = $('newUserScriptletSourceUrl');
+      const codeField = $('userScriptletCodeField');
+      const codeInput = $('newUserScriptletSourceCode');
       const errEl = $('newUserScriptletSourceError');
       const submitBtn = $('newUserScriptletSourceAddBtn');
       const cancelBtn = $('newUserScriptletSourceCancelBtn');
       const saveRulesBtn = $('saveUserScriptletRulesBtn');
       const rulesText = $('userScriptletRulesText');
-      if (!addBtn || !form) return;
+      if (!addUrlBtn || !form) return;
 
-      const showError = (message) => {
-        if (!errEl) return;
-        errEl.textContent = message;
-        errEl.classList.remove('is-hidden');
-      };
-      const closeForm = () => {
-        form.classList.add('is-hidden');
-        if (nameInput) nameInput.value = '';
-        if (urlInput) urlInput.value = '';
+      let formMode = 'url';
+      let editingSourceId = null;
+
+      const clearInvalid = () => {
+        nameInput?.removeAttribute?.('aria-invalid');
+        urlInput?.removeAttribute?.('aria-invalid');
+        codeInput?.removeAttribute?.('aria-invalid');
         if (errEl) {
           errEl.classList.add('is-hidden');
           errEl.textContent = '';
         }
+      };
+
+      const showError = (message, invalidField = null) => {
+        if (errEl) {
+          errEl.textContent = message;
+          errEl.classList.remove('is-hidden');
+        }
+        if (invalidField) {
+          invalidField.setAttribute?.('aria-invalid', 'true');
+          invalidField.focus?.();
+        }
+      };
+
+      const defaultSubmitLabel = () => (formMode === 'local-edit' ? 'Save' : 'Add');
+
+      const closeForm = () => {
+        form.classList.add('is-hidden');
+        formMode = 'url';
+        editingSourceId = null;
+        if (nameInput) nameInput.value = '';
+        if (urlInput) urlInput.value = '';
+        if (codeInput) codeInput.value = '';
+        clearInvalid();
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = 'Add';
         }
       };
 
-      addBtn.addEventListener('click', () => {
-        if (form.classList.contains('is-hidden')) {
-          form.classList.remove('is-hidden');
+      openUserScriptletForm = (mode, source = null) => {
+        formMode = mode;
+        editingSourceId = mode === 'local-edit' ? (source?.id || null) : null;
+        clearInvalid();
+        const isLocal = mode === 'local-add' || mode === 'local-edit';
+        urlField?.classList.toggle('is-hidden', isLocal);
+        codeField?.classList.toggle('is-hidden', !isLocal);
+        if (formTitle) {
+          formTitle.textContent = mode === 'local-edit'
+            ? 'Edit local script'
+            : (mode === 'local-add' ? 'Add local script' : 'Add resource URL');
+        }
+        if (nameLabel) {
+          nameLabel.textContent = isLocal ? 'Name (required for plain JS)' : 'Name (optional)';
+        }
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = defaultSubmitLabel();
+        }
+        if (cancelBtn) {
+          cancelBtn.setAttribute('aria-label', isLocal ? 'Cancel editing local script' : 'Cancel adding user scriptlet resource');
+        }
+        if (mode === 'local-edit') {
+          if (nameInput) nameInput.value = source?.name || '';
+          if (codeInput) codeInput.value = source?.text || '';
+          if (urlInput) urlInput.value = '';
+        } else {
+          if (nameInput) nameInput.value = '';
+          if (urlInput) urlInput.value = '';
+          if (codeInput) codeInput.value = '';
+        }
+        form.classList.remove('is-hidden');
+        if (mode === 'local-edit') {
+          codeInput?.focus?.();
+        } else if (mode === 'local-add') {
+          nameInput?.focus?.();
+        } else {
           urlInput?.focus?.();
+        }
+      };
+
+      addUrlBtn.addEventListener('click', () => {
+        if (form.classList.contains('is-hidden') || formMode !== 'url') {
+          openUserScriptletForm('url');
+        } else {
+          closeForm();
+        }
+      });
+      addLocalBtn?.addEventListener('click', () => {
+        if (form.classList.contains('is-hidden') || formMode !== 'local-add') {
+          openUserScriptletForm('local-add');
         } else {
           closeForm();
         }
       });
       cancelBtn?.addEventListener('click', closeForm);
+      nameInput?.addEventListener('input', clearInvalid);
+      urlInput?.addEventListener('input', clearInvalid);
+      codeInput?.addEventListener('input', clearInvalid);
 
-      const submitAdd = async () => {
-        if (errEl) errEl.classList.add('is-hidden');
-        const url = urlInput?.value.trim() || '';
-        if (!url) return showError('URL required.');
-        let parsed;
-        try { parsed = new URL(url); } catch { return showError('Invalid URL.'); }
-        if (parsed.protocol !== 'https:') return showError('Only https:// URLs are allowed.');
+      const submitForm = async (event) => {
+        if (event?.preventDefault) event.preventDefault();
+        clearInvalid();
 
+        const name = nameInput?.value.trim() || '';
+        if (formMode === 'url') {
+          const url = urlInput?.value.trim() || '';
+          if (!url) return showError('URL required.', urlInput);
+          let parsed;
+          try { parsed = new URL(url); } catch { return showError('Invalid URL.', urlInput); }
+          if (parsed.protocol !== 'https:') return showError('Only https:// URLs are allowed.', urlInput);
+
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Adding...';
+          }
+          let result = null;
+          try {
+            result = await notifyBackground({
+              type: MSG.USER_SCRIPTLET_SOURCE_ADD,
+              source: { name, url }
+            });
+          } catch (error) {
+            console.error('Chroma user scriptlet source add failed:', error);
+          }
+          if (!result?.ok) {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Add';
+            }
+            return showError(result?.error || 'Add failed.', urlInput);
+          }
+          closeForm();
+          await loadUserScriptletUI();
+          await loadHealthPanel();
+          return;
+        }
+
+        const text = codeInput?.value || '';
+        if (!text.trim()) {
+          return showError('Scriptlet code is required.', codeInput);
+        }
+
+        const isEdit = formMode === 'local-edit';
         if (submitBtn) {
           submitBtn.disabled = true;
-          submitBtn.textContent = 'Adding...';
+          submitBtn.textContent = isEdit ? 'Saving...' : 'Adding...';
         }
         let result = null;
         try {
-          result = await notifyBackground({
-            type: MSG.USER_SCRIPTLET_SOURCE_ADD,
-            source: {
-              name: nameInput?.value.trim() || '',
-              url
-            }
-          });
+          result = await notifyBackground(
+            isEdit
+              ? {
+                  type: MSG.USER_SCRIPTLET_SOURCE_UPDATE,
+                  id: editingSourceId,
+                  source: { name, text }
+                }
+              : {
+                  type: MSG.USER_SCRIPTLET_SOURCE_ADD,
+                  source: { kind: 'local', name, text }
+                }
+          );
         } catch (error) {
-          console.error('Chroma user scriptlet source add failed:', error);
+          console.error('Chroma local scriptlet save failed:', error);
         }
         if (!result?.ok) {
           if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.textContent = 'Add';
+            submitBtn.textContent = defaultSubmitLabel();
           }
-          return showError(result?.error || 'Add failed.');
+          const invalidTarget = /resource name/i.test(result?.error || '') ? nameInput : codeInput;
+          return showError(result?.error || (isEdit ? 'Save failed.' : 'Add failed.'), invalidTarget);
         }
         closeForm();
         await loadUserScriptletUI();
         await loadHealthPanel();
       };
 
-      submitBtn?.addEventListener('click', submitAdd);
-      urlInput?.addEventListener('keypress', (event) => { if (event.key === 'Enter') submitAdd(); });
-      nameInput?.addEventListener('keypress', (event) => { if (event.key === 'Enter') submitAdd(); });
+      form.addEventListener('submit', submitForm);
 
       saveRulesBtn?.addEventListener('click', async () => {
         if (!rulesText) return;

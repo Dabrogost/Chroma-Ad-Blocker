@@ -27,8 +27,8 @@ User scriptlet resources are executable code. Chroma does not bundle them, audit
 They run only when all of these are true:
 
 1. Chroma's master protection switch is enabled.
-2. You add a trusted HTTPS resource URL in settings.
-3. Chroma successfully parses one or more JavaScript resources from that file.
+2. You add a trusted HTTPS resource URL or create a local script in settings.
+3. Chroma successfully parses one or more JavaScript resources from that source.
 4. You save a matching `domain##+js(resource-name)` rule.
 5. Chrome has enabled `userScripts` access for Chroma:
    - **Chrome 138+**: Enable **Allow User Scripts** on Chroma's extension details page.
@@ -44,12 +44,21 @@ Resource URLs must use `https://` on the default port and cannot contain a usern
 
 1. Open Chroma settings.
 2. Select **Scriptlets** in the settings navigation.
-3. Click **Add resource URL**.
-4. Paste a raw HTTPS resource URL and click **Add**.
-5. Confirm that Chroma shows parsed resources under **Available Resources**.
+3. Click **Add resource URL** to fetch a remote HTTPS resource file, or click **Add local script** to type or paste code locally.
+4. For a resource URL, paste a raw HTTPS resource URL and click **Add**. For a local script, enter a **Name** (required for plain JavaScript), paste a uBO-style resource block or plain JavaScript into **Scriptlet code**, and click **Add**.
+5. Confirm that Chroma shows parsed resources under **Available resources**.
 6. Expand **Rules editor** and add rules in the **Rules** box.
 7. Click **Save Rules**.
 8. Reload affected tabs so newly registered scriptlets run with the intended page timing.
+
+### Local Scripts
+
+Local scripts reuse the exact same resource model and `domain##+js(resource-name)` rules as remote resource URLs:
+
+- **uBO resource format:** If the first non-comment line matches a resource header such as `my-patch.js text/javascript ...`, Chroma parses it the same way as a fetched resource file (including multiple resources in one paste). Non-JavaScript MIME headers are rejected.
+- **Plain JavaScript fallback:** If you paste plain JavaScript without a uBO header, Chroma uses the **Name** field to create the resource name. Friendly names like `Unlock Scroll` are normalized to `unlock-scroll` (`unlock-scroll.js`).
+- Local scripts run in the matching page's `MAIN` world with `scriptletArgs` / `chromaScriptletArgs`—there are no Tampermonkey-style `@match` headers or `GM_*` APIs.
+- Use **Edit** to update a saved local script directly. Local scripts cannot be refreshed from a URL.
 
 ## Resource File Format
 
@@ -145,9 +154,9 @@ For compatible resource templates, `{{args}}` is replaced with the JSON argument
 
 Resource files and saved rules have these limits:
 
-- 2 MiB maximum response per resource URL.
+- 2 MiB maximum response per resource URL or local script input.
 - 512 KiB maximum code size for one parsed resource.
-- 20 configured resource URLs.
+- 20 configured sources total (resource URLs and local scripts combined).
 - 256 KiB total user-rule text.
 - 1,000 parsed user rules.
 - 8,192 characters per rule line.
@@ -170,11 +179,12 @@ example.com##+js(restore-selection)
 
 If `restore-selection.js` is available, the chip shows **Linked**. A name typo, an imported rule whose code has not been refreshed, or a successful refresh that removes or renames that resource can produce **Missing**. **Linked** confirms a name match, not successful execution on a page; check **Health** and reload the matching tab when testing.
 
-## Refresh And Removal
+## Refresh, Edit, And Removal
 
-- **Refresh** downloads the source again and replaces its cached resources after a successful parse. A failed refresh records an error and keeps the last successfully cached resources, so existing rules can continue to run that older code.
+- **Refresh** (URL sources only) downloads the source again and replaces its cached resources after a successful parse. A failed refresh records an error and keeps the last successfully cached resources, so existing rules can continue to run that older code.
+- **Edit** (local scripts only) lets you modify the saved name or code and re-parses its resources. Existing rules are kept so renamed or removed resources show as **Missing** until you update the rules editor.
 - **Remove a rule** and click **Save Rules** to stop future injection while retaining the source and its cached resources.
-- **Remove a resource URL** deletes its cached resources and automatically removes saved rules that reference those resources. Copy any rules you want to reuse before deleting the source.
+- **Remove a source** deletes its cached resources (and saved code for local scripts) and automatically removes saved rules that reference those resources. Copy any rules you want to reuse before deleting the source.
 
 Reload affected tabs after refreshing or removing code. Unregistering a scriptlet cannot reverse arbitrary code that already ran in an existing document.
 
@@ -242,9 +252,9 @@ To stop using VAFT, remove the rule and reload Twitch. You can also remove its r
 
 ## Backup Behavior
 
-Settings backups contain resource URLs and saved rules, but not downloaded resource code.
+Settings backups contain remote resource URLs (metadata only, without downloaded code), local script sources (including their saved code), and saved user scriptlet rules.
 
-After importing settings, refresh the resource URLs, confirm the resources appear, and reload affected tabs. See [Settings Backup And Import](INSTALL.md#settings-backup-and-import) for backup contents and error handling.
+After importing settings, local scripts are validated, re-parsed, and ready immediately. For remote resource URLs, refresh the URLs, confirm the resources appear, and reload affected tabs. Because backups containing local scripts include executable code, only import settings backups you trust. See [Settings Backup And Import](INSTALL.md#settings-backup-and-import) for backup contents and error handling.
 
 ## Safer Rule Habits
 
