@@ -22,9 +22,12 @@ const userResourcesJsCode = fs.readFileSync(path.join(__dirname, '..', 'extensio
       validateUserScriptletSourceUrl,
       normalizeUserScriptletName,
       parseUserScriptletResourceText,
+      parseLocalUserScriptletInput,
       parseUserScriptletRuleText,
       getUserScriptletSettings,
+      getUserScriptletSource,
       addUserScriptletSource,
+      updateUserScriptletSource,
       refreshUserScriptletSource,
       removeUserScriptletSource,
       setUserScriptletRuleText,
@@ -738,5 +741,230 @@ test('user scriptlet resource storage manager', async (t) => {
     assert.strictEqual(res.ok, false);
     assert.match(res.error, /cache.*missing.*304/i);
     assert.deepStrictEqual(plain(seenHeaders), [{}]);
+  });
+});
+
+test('local user scriptlet sources', async (t) => {
+  await t.test('parses plain JavaScript with friendly or .js name and uBO resource pastes', () => {
+    const { api } = loadUserResources();
+
+    const plainFriendly = api.parseLocalUserScriptletInput('(() => { window.__ok = 1; })();', {
+      name: 'Unlock Scroll'
+    });
+    assert.strictEqual(plainFriendly.resources.length, 1);
+    assert.strictEqual(plainFriendly.resources[0].name, 'unlock-scroll');
+    assert.strictEqual(plainFriendly.resources[0].displayName, 'unlock-scroll.js');
+    assert.strictEqual(plainFriendly.resources[0].mime, 'text/javascript');
+    assert.match(plainFriendly.resources[0].code, /__ok = 1/);
+
+    const plainWithExt = api.parseLocalUserScriptletInput('(() => { window.__ext = 1; })();', {
+      name: 'My-Fix.js'
+    });
+    assert.strictEqual(plainWithExt.resources[0].name, 'my-fix');
+    assert.strictEqual(plainWithExt.resources[0].displayName, 'My-Fix.js');
+
+    const uboMulti = api.parseLocalUserScriptletInput([
+      'first.js text/javascript (() => { window.__first = 1; })();',
+      'second.js application/javascript (() => { window.__second = 2; })();'
+    ].join('\n'));
+    assert.strictEqual(uboMulti.resources.length, 2);
+    assert.deepStrictEqual(plain(uboMulti.resources.map(r => r.name)), ['first', 'second']);
+
+    // Plain JS containing a template literal line that looks like a header must not split
+    const templatePlain = api.parseLocalUserScriptletInput([
+      'const msg = `',
+      'fake.js text/javascript not-a-resource',
+      '`;',
+      'window.__msg = msg;'
+    ].join('\n'), { name: 'safe-template' });
+    assert.strictEqual(templatePlain.resources.length, 1);
+    assert.strictEqual(templatePlain.resources[0].name, 'safe-template');
+    assert.match(templatePlain.resources[0].code, /fake\.js text\/javascript/);
+
+    assert.throws(
+      () => api.parseLocalUserScriptletInput('not-code.txt text/plain hello'),
+      /No JavaScript scriptlet resources found/
+    );
+    assert.throws(
+      () => api.parseLocalUserScriptletInput('(() => {})();', { name: '' }),
+      /Resource name is required/
+    );
+    assert.throws(
+      () => api.parseLocalUserScriptletInput('   ', { name: 'empty' }),
+      /Scriptlet code is required/
+    );
+    assert.throws(
+      () => api.parseLocalUserScriptletInput('x'.repeat(512 * 1024 + 1), { name: 'huge' }),
+      /exceeds .* limit/i
+    );
+  });
+
+  await t.test('supports add, safe listing, edit, collision checks, refresh rejection, and removal pruning', async () => {
+    const storage = {};
+    const { api, fetchCalls } = loadUserResources({
+      storage,
+      fetchText: 'remote-patch.js text/javascript (() => { window.__remote = 1; })();'
+    });
+
+    const remote = await api.addUserScriptletSource({
+      name: 'Remote Source',
+      url: 'https://cdn.example.com/remote.js'
+    });
+    assert.strictEqual(remote.ok, true);
+
+    // Collision with remote source is rejected atomically
+    const collision = await api.addUserScriptletSource({
+      kind: 'local',
+      name: 'remote-patch',
+      text: '(() => { window.__shadow = 1; })();'
+    });
+    assert.strictEqual(collision.ok, false);
+    assert.match(collision.error, /already exists/);
+    assert.strictEqual(storage.userScriptletSources.length, 1);
+
+    const added = await api.addUserScriptletSource({
+      kind: 'local',
+      name: 'Unlock Scroll',
+      text: '(() => { window.__localSecret = 1; })();'
+    });
+    assert.strictEqual(added.ok, true);
+    assert.strictEqual(added.source.kind, 'local');
+    assert.strictEqual(added.source.url, '');
+    assert.deepStrictEqual(plain(added.resourceNames), ['unlock-scroll.js']);
+    assert.strictEqual(fetchCalls.length, 1);
+
+    // getUserScriptletSettings never exposes raw local script code
+    const settings = await api.getUserScriptletSettings();
+    assert.strictEqual(JSON.stringify(settings).includes('__localSecret'), false);
+    const localMeta = settings.sources.find(s => s.id === added.source.id);
+    assert.strictEqual(localMeta.kind, 'local');
+    assert.strictEqual(localMeta.text, undefined);
+
+    // getUserScriptletSource returns raw text for local sources and rejects URL sources
+    const fetchedLocal = await api.getUserScriptletSource(added.source.id);
+    assert.strictEqual(fetchedLocal.ok, true);
+    assert.strictEqual(fetchedLocal.source.text, '(() => { window.__localSecret = 1; })();');
+    assert.strictEqual((await api.getUserScriptletSource(remote.source.id)).ok, false);
+
+    // refresh rejects local sources without calling fetch
+    const refreshed = await api.refreshUserScriptletSource(added.source.id);
+    assert.strictEqual(refreshed.ok, false);
+    assert.match(refreshed.error, /cannot be refreshed/i);
+    assert.strictEqual(fetchCalls.length, 1);
+
+    // Save rules referencing the local script
+    await api.setUserScriptletRuleText([
+      'example.com##+js(unlock-scroll)',
+      'example.net##+js(remote-patch)'
+    ].join('\n'));
+    assert.strictEqual(storage.userScriptletRules.length, 2);
+
+    // Update local script rejects collision with another source and rejects URL sources
+    assert.strictEqual(
+      (await api.updateUserScriptletSource(added.source.id, {
+        name: 'remote-patch',
+        text: '(() => {})();'
+      })).ok,
+      false
+    );
+    assert.strictEqual(
+      (await api.updateUserScriptletSource(remote.source.id, {
+        name: 'remote-patch',
+        text: '(() => {})();'
+      })).ok,
+      false
+    );
+
+    // Rename local script keeps existing rules intact (so they show Missing until updated)
+    const updated = await api.updateUserScriptletSource(added.source.id, {
+      name: 'scroll-fix',
+      text: '(() => { window.__localSecret = 2; })();'
+    });
+    assert.strictEqual(updated.ok, true);
+    assert.deepStrictEqual(plain(updated.resourceNames), ['scroll-fix.js']);
+    assert.strictEqual(storage.userScriptletResources['unlock-scroll'], undefined);
+    assert.match(storage.userScriptletResources['scroll-fix'].code, /__localSecret = 2/);
+    assert.strictEqual(storage.userScriptletRules.length, 2);
+
+    // Update back to unlock-scroll and remove to verify rule pruning
+    await api.updateUserScriptletSource(added.source.id, {
+      name: 'unlock-scroll',
+      text: '(() => { window.__localSecret = 3; })();'
+    });
+    const removed = await api.removeUserScriptletSource(added.source.id);
+    assert.strictEqual(removed.ok, true);
+    assert.strictEqual(storage.userScriptletResources['unlock-scroll'], undefined);
+    assert.doesNotMatch(storage.userScriptletRuleText, /unlock-scroll/);
+    assert.match(storage.userScriptletRuleText, /remote-patch/);
+  });
+
+  await t.test('exports and deterministically stages mixed URL and local backups', async () => {
+    const storage = {};
+    const { api } = loadUserResources({
+      storage,
+      fetchText: 'remote-only.js text/javascript (() => { window.__remoteSecret = 1; })();'
+    });
+
+    await api.addUserScriptletSource({
+      name: 'Remote',
+      url: 'https://cdn.example.com/remote.js'
+    });
+    await api.addUserScriptletSource({
+      kind: 'local',
+      name: 'Local Bundle',
+      text: 'local-one.js text/javascript (() => { window.__localOne = 1; })();'
+    });
+    await api.setUserScriptletRuleText('example.com##+js(local-one)\nexample.org##+js(remote-only)');
+
+    const exported = await api.exportUserScriptletSettings();
+    assert.strictEqual(exported.sources.length, 2);
+    assert.deepStrictEqual(plain(exported.sources[0]), {
+      name: 'Remote',
+      url: 'https://cdn.example.com/remote.js'
+    });
+    assert.deepStrictEqual(plain(exported.sources[1]), {
+      kind: 'local',
+      name: 'Local Bundle',
+      text: 'local-one.js text/javascript (() => { window.__localOne = 1; })();'
+    });
+    assert.strictEqual(JSON.stringify(exported).includes('__remoteSecret'), false);
+
+    const stagedA = api.stageUserScriptletSettings(exported, { importedAt: 4242 });
+    const stagedB = api.stageUserScriptletSettings(exported, { importedAt: 4242 });
+    assert.strictEqual(stagedA.ok, true);
+    assert.deepStrictEqual(plain(stagedA), plain(stagedB));
+    assert.strictEqual(stagedA.importedSources, 2);
+    assert.strictEqual(stagedA.importedRules, 2);
+    assert.strictEqual(stagedA.storage.userScriptletSources[0].kind, 'url');
+    assert.strictEqual(stagedA.storage.userScriptletSources[1].kind, 'local');
+    assert.strictEqual(stagedA.storage.userScriptletResources['remote-only'], undefined);
+    assert.ok(stagedA.storage.userScriptletResources['local-one']);
+    assert.match(stagedA.storage.userScriptletResources['local-one'].code, /__localOne = 1/);
+    assert.strictEqual(stagedA.storage.userScriptletResources['local-one'].sha256, null);
+
+    // Invalid backup entries fail cleanly without mutating storage
+    assert.strictEqual(api.stageUserScriptletSettings({
+      sources: [{ kind: 'bogus', url: 'https://cdn.example.com/x.js' }],
+      ruleText: ''
+    }).ok, false);
+    assert.strictEqual(api.stageUserScriptletSettings({
+      sources: [{ kind: 'local', name: 'Bad', url: 'https://cdn.example.com/x.js', text: '(() => {})();' }],
+      ruleText: ''
+    }).ok, false);
+    assert.strictEqual(api.stageUserScriptletSettings({
+      sources: [{ kind: 'url', url: 'https://cdn.example.com/x.js', text: '(() => {})();' }],
+      ruleText: ''
+    }).ok, false);
+    assert.strictEqual(api.stageUserScriptletSettings({
+      sources: [
+        { kind: 'local', name: 'dup', text: '(() => { window.__a = 1; })();' },
+        { kind: 'local', name: 'dup.js', text: '(() => { window.__b = 2; })();' }
+      ],
+      ruleText: ''
+    }).ok, false);
+    assert.strictEqual(api.stageUserScriptletSettings({
+      sources: [{ kind: 'local', name: 'missing-text' }],
+      ruleText: ''
+    }).ok, false);
   });
 });

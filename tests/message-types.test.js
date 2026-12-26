@@ -65,7 +65,9 @@ test('user scriptlet message types have background handlers', () => {
   const handlers = readProjectFile('extension/background/handlers/index.js');
   for (const type of [
     'USER_SCRIPTLETS_GET',
+    'USER_SCRIPTLET_SOURCE_GET',
     'USER_SCRIPTLET_SOURCE_ADD',
+    'USER_SCRIPTLET_SOURCE_UPDATE',
     'USER_SCRIPTLET_SOURCE_REFRESH',
     'USER_SCRIPTLET_SOURCE_REMOVE',
     'USER_SCRIPTLET_RULES_SET'

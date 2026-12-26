@@ -32,7 +32,9 @@ import {
 } from './subscriptionHandlers.js';
 import {
   handleUserScriptletsGet,
+  handleUserScriptletSourceGet,
   handleUserScriptletSourceAdd,
+  handleUserScriptletSourceUpdate,
   handleUserScriptletSourceRefresh,
   handleUserScriptletSourceRemove,
   handleUserScriptletRulesSet
@@ -83,7 +85,9 @@ export function registerAll(router) {
   router.registerHandler(MSG.SUBSCRIPTION_ADD,     handleSubscriptionAdd);
   router.registerHandler(MSG.SUBSCRIPTION_REMOVE,  handleSubscriptionRemove);
   router.registerHandler(MSG.USER_SCRIPTLETS_GET, handleUserScriptletsGet);
+  router.registerHandler(MSG.USER_SCRIPTLET_SOURCE_GET, handleUserScriptletSourceGet);
   router.registerHandler(MSG.USER_SCRIPTLET_SOURCE_ADD, handleUserScriptletSourceAdd);
+  router.registerHandler(MSG.USER_SCRIPTLET_SOURCE_UPDATE, handleUserScriptletSourceUpdate);
   router.registerHandler(MSG.USER_SCRIPTLET_SOURCE_REFRESH, handleUserScriptletSourceRefresh);
   router.registerHandler(MSG.USER_SCRIPTLET_SOURCE_REMOVE, handleUserScriptletSourceRemove);
   router.registerHandler(MSG.USER_SCRIPTLET_RULES_SET, handleUserScriptletRulesSet);

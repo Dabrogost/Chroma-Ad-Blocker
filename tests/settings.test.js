@@ -330,7 +330,9 @@ function createSettingsHarness({
       SUBSCRIPTION_REMOVE: 'SUBSCRIPTION_REMOVE',
       SUBSCRIPTION_ADD: 'SUBSCRIPTION_ADD',
       USER_SCRIPTLETS_GET: 'USER_SCRIPTLETS_GET',
+      USER_SCRIPTLET_SOURCE_GET: 'USER_SCRIPTLET_SOURCE_GET',
       USER_SCRIPTLET_SOURCE_ADD: 'USER_SCRIPTLET_SOURCE_ADD',
+      USER_SCRIPTLET_SOURCE_UPDATE: 'USER_SCRIPTLET_SOURCE_UPDATE',
       USER_SCRIPTLET_SOURCE_REFRESH: 'USER_SCRIPTLET_SOURCE_REFRESH',
       USER_SCRIPTLET_SOURCE_REMOVE: 'USER_SCRIPTLET_SOURCE_REMOVE',
       USER_SCRIPTLET_RULES_SET: 'USER_SCRIPTLET_RULES_SET',
@@ -2857,6 +2859,130 @@ test('settings page proxy and zapper management safety', async (t) => {
     assert.strictEqual(doc.querySelector('#newUserScriptletSourceAddBtn').disabled, false);
     assert.strictEqual(doc.querySelector('#newUserScriptletSourceAddBtn').textContent, 'Add');
     assert.strictEqual(doc.querySelector('#newUserScriptletSourceError').textContent, 'Add failed.');
+  });
+
+  await t.test('local user scriptlets can be added, rendered safely, and edited from settings', async () => {
+    const maliciousLocalName = 'Local Patch"><img src=x onerror=alert(9)>';
+    const localCode = '(() => { window.__localPatch = true; })();';
+    const harness = createSettingsHarness({
+      responses: {
+        USER_SCRIPTLETS_GET: {
+          sources: [{
+            id: 'usr_local_1',
+            kind: 'local',
+            name: maliciousLocalName,
+            url: '',
+            lastUpdated: Date.now(),
+            lastError: null,
+            resourceCount: 1,
+            resourceNames: ['local-patch.js']
+          }],
+          ruleText: 'example.com##+js(local-patch)',
+          parsedRuleCount: 1,
+          availableResourceNames: ['local-patch.js']
+        },
+        USER_SCRIPTLET_SOURCE_GET: {
+          ok: true,
+          source: {
+            id: 'usr_local_1',
+            kind: 'local',
+            name: 'local-patch',
+            url: '',
+            text: localCode
+          }
+        },
+        USER_SCRIPTLET_SOURCE_ADD: { ok: true, resourceCount: 1, resourceNames: ['unlock-scroll.js'] },
+        USER_SCRIPTLET_SOURCE_UPDATE: { ok: true, resourceCount: 1, resourceNames: ['local-patch.js'] }
+      }
+    });
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    const list = doc.querySelector('#userScriptletSourceList');
+    assert.strictEqual(list.querySelectorAll('img, iframe').length, 0);
+    assert.strictEqual(list.querySelector('.name').textContent, maliciousLocalName);
+    assert.strictEqual(list.querySelector('.user-scriptlet-source-kind').textContent, 'Local script');
+    assert.strictEqual(list.querySelector('.user-scriptlet-refresh-btn'), null);
+    assert.ok(list.querySelector('.user-scriptlet-edit-btn'));
+
+    // Add a new local script
+    doc.querySelector('#addLocalUserScriptletBtn').click();
+    assert.strictEqual(doc.querySelector('#userScriptletFormTitle').textContent, 'Add local script');
+    assert.ok(doc.querySelector('#userScriptletUrlField').classList.contains('is-hidden'));
+    assert.ok(!doc.querySelector('#userScriptletCodeField').classList.contains('is-hidden'));
+
+    // Empty code validation sets aria-invalid and focuses textarea
+    doc.querySelector('#newUserScriptletSourceAddBtn').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceError').textContent, 'Scriptlet code is required.');
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceCode').getAttribute('aria-invalid'), 'true');
+
+    // Typing clears aria-invalid and submits local script
+    doc.querySelector('#newUserScriptletSourceName').value = 'Unlock Scroll';
+    doc.querySelector('#newUserScriptletSourceCode').value = '(() => { document.body.style.overflow = ""; })();';
+    doc.querySelector('#newUserScriptletSourceCode').dispatchEvent(new harness.dom.window.Event('input'));
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceCode').getAttribute('aria-invalid'), null);
+    doc.querySelector('#newUserScriptletSourceAddBtn').click();
+    await settleDomAsyncWork();
+
+    const addMsg = harness.messages.find(msg => msg.type === 'USER_SCRIPTLET_SOURCE_ADD');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(addMsg)), {
+      type: 'USER_SCRIPTLET_SOURCE_ADD',
+      source: {
+        kind: 'local',
+        name: 'Unlock Scroll',
+        text: '(() => { document.body.style.overflow = ""; })();'
+      }
+    });
+
+    // Edit existing local script
+    doc.querySelector('.user-scriptlet-edit-btn').click();
+    await settleDomAsyncWork();
+    assert.strictEqual(doc.querySelector('#userScriptletFormTitle').textContent, 'Edit local script');
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceAddBtn').textContent, 'Save');
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceName').value, 'local-patch');
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceCode').value, localCode);
+
+    doc.querySelector('#newUserScriptletSourceCode').value = '(() => { window.__localPatch = 2; })();';
+    doc.querySelector('#newUserScriptletSourceAddBtn').click();
+    await settleDomAsyncWork();
+
+    const updateMsg = harness.messages.find(msg => msg.type === 'USER_SCRIPTLET_SOURCE_UPDATE');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(updateMsg)), {
+      type: 'USER_SCRIPTLET_SOURCE_UPDATE',
+      id: 'usr_local_1',
+      source: {
+        name: 'local-patch',
+        text: '(() => { window.__localPatch = 2; })();'
+      }
+    });
+  });
+
+  await t.test('local user scriptlet save failure restores button and flags invalid field', async () => {
+    const harness = createSettingsHarness({
+      responses: {
+        USER_SCRIPTLET_SOURCE_ADD: {
+          ok: false,
+          error: 'Resource name is required for plain JavaScript'
+        }
+      }
+    });
+
+    await harness.sandbox.ChromaApp.initSharedUI();
+    await settleDomAsyncWork();
+
+    const doc = harness.dom.window.document;
+    doc.querySelector('#addLocalUserScriptletBtn').click();
+    doc.querySelector('#newUserScriptletSourceCode').value = 'console.log(1);';
+    doc.querySelector('#newUserScriptletSourceAddBtn').click();
+    await settleDomAsyncWork();
+
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceAddBtn').disabled, false);
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceAddBtn').textContent, 'Add');
+    assert.match(doc.querySelector('#newUserScriptletSourceError').textContent, /Resource name is required/);
+    assert.strictEqual(doc.querySelector('#newUserScriptletSourceName').getAttribute('aria-invalid'), 'true');
   });
 
   await t.test('preserve, replace, and clear credential actions are encoded intentionally', () => {

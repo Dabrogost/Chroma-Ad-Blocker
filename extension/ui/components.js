@@ -667,10 +667,16 @@ const ChromaComponents = (() => {
     return `
       <div class="section-title section-title--inline" id="userScriptletsSection">
         <h2 class="section-title-text">User scriptlets</h2>
-        <button id="addUserScriptletSourceBtn" class="reset-btn compact-action-btn action-btn" type="button">
-          ${plusIcon}
-          <span>Add resource URL</span>
-        </button>
+        <div class="user-scriptlet-header-actions">
+          <button id="addUserScriptletSourceBtn" class="reset-btn compact-action-btn action-btn" type="button">
+            ${plusIcon}
+            <span>Add resource URL</span>
+          </button>
+          <button id="addLocalUserScriptletBtn" class="reset-btn compact-action-btn action-btn" type="button">
+            ${plusIcon}
+            <span>Add local script</span>
+          </button>
+        </div>
         ${renderGuideLink(GUIDE_PATHS.userScriptlets, 'User Scriptlets')}
       </div>
       <div id="scriptletFeedback" class="settings-feedback" role="status" aria-live="polite"></div>
@@ -696,20 +702,28 @@ const ChromaComponents = (() => {
             <span class="user-scriptlet-overview-card__value" id="userScriptletMissingCount">...</span>
           </div>
         </div>
-        <div id="addUserScriptletSourceForm" class="user-scriptlet-source-form is-hidden">
+        <form id="addUserScriptletSourceForm" class="user-scriptlet-source-form is-hidden" novalidate>
+          <div class="user-scriptlet-form-title" id="userScriptletFormTitle">Add resource URL</div>
           <div class="add-subscription-grid">
-            <label class="field-label" for="newUserScriptletSourceName">Name (optional)</label>
-            <input type="text" id="newUserScriptletSourceName" class="chroma-input chroma-input--compact" />
-            <label class="field-label" for="newUserScriptletSourceUrl">Resource URL</label>
-            <input type="url" id="newUserScriptletSourceUrl" class="chroma-input chroma-input--compact" placeholder="https://example.com/scriptlet-resources.js" aria-describedby="newUserScriptletSourceError" />
+            <label class="field-label" id="newUserScriptletSourceNameLabel" for="newUserScriptletSourceName">Name (optional)</label>
+            <input type="text" id="newUserScriptletSourceName" class="chroma-input chroma-input--compact" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <div id="userScriptletUrlField" class="user-scriptlet-form-field">
+              <label class="field-label" for="newUserScriptletSourceUrl">Resource URL</label>
+              <input type="url" id="newUserScriptletSourceUrl" class="chroma-input chroma-input--compact" placeholder="https://example.com/scriptlet-resources.js" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="newUserScriptletSourceError" />
+            </div>
+            <div id="userScriptletCodeField" class="user-scriptlet-form-field is-hidden">
+              <label class="field-label" for="newUserScriptletSourceCode">Scriptlet code</label>
+              <textarea id="newUserScriptletSourceCode" class="chroma-input user-scriptlet-code-text" spellcheck="false" autocorrect="off" autocapitalize="none" placeholder="name.js text/javascript (() => { ... })();&#10;or plain JavaScript" aria-describedby="newUserScriptletSourceCodeHint newUserScriptletSourceError"></textarea>
+              <div id="newUserScriptletSourceCodeHint" class="desc user-scriptlet-code-hint">Paste a uBO resource block or plain JavaScript. Plain JavaScript uses the Name field as its resource name and runs only when matched in the Rules editor below.</div>
+            </div>
             <div id="newUserScriptletSourceError" class="form-error is-hidden" role="alert"></div>
             <div class="form-actions">
-              <button id="newUserScriptletSourceAddBtn" class="reset-btn form-submit-btn action-btn action-btn--primary">Add</button>
+              <button id="newUserScriptletSourceAddBtn" class="reset-btn form-submit-btn action-btn action-btn--primary" type="submit">Add</button>
               <button id="newUserScriptletSourceCancelBtn" class="reset-btn compact-action-btn action-btn" aria-label="Cancel adding user scriptlet resource" type="button">Cancel</button>
             </div>
           </div>
-        </div>
-        <h3 class="user-scriptlet-subsection-title">Resource URLs</h3>
+        </form>
+        <h3 class="user-scriptlet-subsection-title">Sources</h3>
         <div id="userScriptletSourceList" class="user-scriptlet-source-list">
           ${renderSkeletonRows(2, 'user-scriptlet-skeleton-row')}
         </div>

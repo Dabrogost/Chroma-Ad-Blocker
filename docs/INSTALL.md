@@ -105,13 +105,13 @@ Defaults describe a fresh install. An older configuration with no saved Spotify 
 
 Open **Settings -> Backup -> Backup and restore** to export or import a settings file. The section displays export, import, and validation feedback. Local appearance preferences (Reduce motion and Animated border glow) are not included in this backup.
 
-Click **Export settings** to save a versioned `chroma-settings` JSON backup. To restore it, click **Import settings** and select that file. The backup contains validated configuration, both site and FPR-only whitelists, proxy definitions without credentials, custom-subscription definitions without cached list data, and Advanced User Scriptlet URLs/rules without cached executable code.
+Click **Export settings** to save a versioned `chroma-settings` JSON backup. To restore it, click **Import settings** and select that file. The backup contains validated configuration, both site and FPR-only whitelists, proxy definitions without credentials, custom-subscription definitions without cached list data, and Advanced User Scriptlet sources/rules (local script code is included; downloaded remote resource caches are omitted).
 
 This is a settings backup, not a complete copy of extension storage. It omits saved Zapper rules, statistics, the request log, bundled-list enable/disable preferences, and local appearance preferences (Reduce motion and Animated border glow). Statistics have a [separate export](STATISTICS.md#retention-reset-and-export); there is no statistics import. Keep a separate record of any Zapper selectors or bundled-list choices you need when moving to a fresh installation.
 
 Chroma validates the backup before applying it. Invalid or unsupported backups leave your settings unchanged. If applying a valid backup fails, Chroma attempts to restore your previous settings and reports any incomplete restoration.
 
-After importing, re-enter required HTTP/HTTPS proxy credentials in **Settings -> Proxy** and test the affected proxies. Refresh imported custom filter lists and Advanced User Scriptlet resources because the backup omits their cached content, then reload affected tabs. Recheck bundled-list choices when restoring to a fresh installation. See [Filter List Subscriptions](FILTER_LISTS.md#manage-filter-lists), [Advanced User Scriptlets](ADVANCED_USER_SCRIPTLETS.md#backup-behavior), and the [proxy setup flow](MEDIA_PROXY_ROUTER.md).
+After importing, re-enter required HTTP/HTTPS proxy credentials in **Settings -> Proxy** and test the affected proxies. Local user scriptlets are validated and restored immediately on import—only import backups you trust. Refresh imported custom filter lists and remote Advanced User Scriptlet URLs because the backup omits their cached content, then reload affected tabs. Recheck bundled-list choices when restoring to a fresh installation. See [Filter List Subscriptions](FILTER_LISTS.md#manage-filter-lists), [Advanced User Scriptlets](ADVANCED_USER_SCRIPTLETS.md#backup-behavior), and the [proxy setup flow](MEDIA_PROXY_ROUTER.md).
 
 ## Troubleshooting Quick Reference
 

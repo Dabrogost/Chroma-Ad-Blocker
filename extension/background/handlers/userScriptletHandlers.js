@@ -7,9 +7,11 @@
 import {
   addUserScriptletSource,
   getUserScriptletSettings,
+  getUserScriptletSource,
   refreshUserScriptletSource,
   removeUserScriptletSource,
-  setUserScriptletRuleText
+  setUserScriptletRuleText,
+  updateUserScriptletSource
 } from '../../scriptlets/userResources.js';
 import { syncUserScripts } from '../../scriptlets/engine.js';
 
@@ -28,8 +30,18 @@ export async function handleUserScriptletsGet() {
   return getUserScriptletSettings();
 }
 
+export async function handleUserScriptletSourceGet(msg) {
+  if (!isValidUserScriptletSourceId(msg?.id)) return { ok: false, error: 'Invalid user scriptlet resource ID' };
+  return getUserScriptletSource(msg.id);
+}
+
 export async function handleUserScriptletSourceAdd(msg) {
   return syncUserScriptsAfterMutation(await addUserScriptletSource(msg?.source || {}));
+}
+
+export async function handleUserScriptletSourceUpdate(msg) {
+  if (!isValidUserScriptletSourceId(msg?.id)) return { ok: false, error: 'Invalid user scriptlet resource ID' };
+  return syncUserScriptsAfterMutation(await updateUserScriptletSource(msg.id, msg?.source || {}));
 }
 
 export async function handleUserScriptletSourceRefresh(msg) {

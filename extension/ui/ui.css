@@ -2494,10 +2494,48 @@ input.control-pending + .slider {
   letter-spacing: 0.08em;
 }
 
+.user-scriptlet-header-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+}
+
 .user-scriptlet-source-form {
   padding: 12px 14px;
   border-bottom: 1px solid rgba(255,255,255,0.04);
   background: rgba(0,255,204,0.018);
+}
+
+.user-scriptlet-form-title {
+  margin-bottom: 8px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.user-scriptlet-form-field {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.user-scriptlet-code-text {
+  min-height: 160px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  line-height: 1.45;
+}
+
+.user-scriptlet-code-hint {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.user-scriptlet-source-form [aria-invalid="true"] {
+  border-color: rgba(255, 0, 85, 0.55);
 }
 
 .user-scriptlet-source-row {
@@ -3248,7 +3286,8 @@ body.popup-page {
   color: var(--text-dim);
 }
 
-.settings-page .section-title .action-btn {
+.settings-page .section-title .action-btn,
+.settings-page .section-title .user-scriptlet-header-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3557,7 +3596,8 @@ label.toggle-info {
     grid-column: 1 / -1;
   }
 
-  .settings-page .section-title .action-btn {
+  .settings-page .section-title .action-btn,
+  .settings-page .section-title .user-scriptlet-header-actions {
     grid-row: 2;
   }
 

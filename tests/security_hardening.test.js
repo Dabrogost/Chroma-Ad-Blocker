@@ -278,7 +278,9 @@ const MSG = {
   SUBSCRIPTION_ADD: 'SUBSCRIPTION_ADD',
   SUBSCRIPTION_REMOVE: 'SUBSCRIPTION_REMOVE',
   USER_SCRIPTLETS_GET: 'USER_SCRIPTLETS_GET',
+  USER_SCRIPTLET_SOURCE_GET: 'USER_SCRIPTLET_SOURCE_GET',
   USER_SCRIPTLET_SOURCE_ADD: 'USER_SCRIPTLET_SOURCE_ADD',
+  USER_SCRIPTLET_SOURCE_UPDATE: 'USER_SCRIPTLET_SOURCE_UPDATE',
   USER_SCRIPTLET_SOURCE_REFRESH: 'USER_SCRIPTLET_SOURCE_REFRESH',
   USER_SCRIPTLET_SOURCE_REMOVE: 'USER_SCRIPTLET_SOURCE_REMOVE',
   USER_SCRIPTLET_RULES_SET: 'USER_SCRIPTLET_RULES_SET',
@@ -324,7 +326,9 @@ function loadHandlers(options = {}) {
     stageCustomSubscriptions: options.stageCustomSubscriptions || defaultStageCustomSubscriptions,
     reconcileSubscriptionRuntimeState: options.reconcileSubscriptionRuntimeState || (async () => ({ ok: true })),
     getUserScriptletSettings: options.getUserScriptletSettings || (async () => ({ sources: [], ruleText: '', parsedRuleCount: 0 })),
+    getUserScriptletSource: options.getUserScriptletSource || (async () => ({ ok: true, source: { id: 'usr_local', kind: 'local', name: 'Local', text: '' } })),
     addUserScriptletSource: options.addUserScriptletSource || (async () => ({ ok: true })),
+    updateUserScriptletSource: options.updateUserScriptletSource || (async () => ({ ok: true })),
     refreshUserScriptletSource: options.refreshUserScriptletSource || (async () => ({ ok: true })),
     removeUserScriptletSource: options.removeUserScriptletSource || (async () => ({ ok: true })),
     setUserScriptletRuleText: options.setUserScriptletRuleText || (async () => ({ ok: true, parsedRuleCount: 0 })),
@@ -1756,7 +1760,9 @@ test('Security Hardening - background handlers', async (t) => {
   await t.test('advanced user scriptlet mutations sync registered scripts after successful changes', async () => {
     let syncCallCount = 0;
     const sandbox = loadHandlers({
+      getUserScriptletSource: async (id) => ({ ok: true, source: { id, kind: 'local', name: 'Local', text: '(() => {})();' } }),
       addUserScriptletSource: async () => ({ ok: true }),
+      updateUserScriptletSource: async () => ({ ok: true }),
       refreshUserScriptletSource: async () => ({ ok: true }),
       removeUserScriptletSource: async () => ({ ok: true }),
       setUserScriptletRuleText: async (ruleText) => (
@@ -1772,18 +1778,29 @@ test('Security Hardening - background handlers', async (t) => {
     assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceAdd({ source: { url: 'https://cdn.example.com/resources.js' } })), { ok: true });
     assert.strictEqual(syncCallCount, 1);
 
-    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceRefresh({ id: 'usr_valid' })), { ok: true });
+    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceGet({ id: 'usr_valid' })), {
+      ok: true,
+      source: { id: 'usr_valid', kind: 'local', name: 'Local', text: '(() => {})();' }
+    });
+    assert.strictEqual(syncCallCount, 1);
+
+    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceUpdate({ id: 'usr_valid', source: { name: 'Local', text: '(() => {})();' } })), { ok: true });
     assert.strictEqual(syncCallCount, 2);
 
-    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceRemove({ id: 'usr_valid' })), { ok: true });
+    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceRefresh({ id: 'usr_valid' })), { ok: true });
     assert.strictEqual(syncCallCount, 3);
 
-    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletRulesSet({ ruleText: '' })), { ok: true, parsedRuleCount: 0 });
+    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletSourceRemove({ id: 'usr_valid' })), { ok: true });
     assert.strictEqual(syncCallCount, 4);
 
+    assert.deepStrictEqual(plain(await sandbox.handleUserScriptletRulesSet({ ruleText: '' })), { ok: true, parsedRuleCount: 0 });
+    assert.strictEqual(syncCallCount, 5);
+
+    assert.strictEqual((await sandbox.handleUserScriptletSourceGet({ id: '../bad' })).ok, false);
+    assert.strictEqual((await sandbox.handleUserScriptletSourceUpdate({ id: '../bad', source: { name: 'Local', text: '(() => {})();' } })).ok, false);
     assert.strictEqual((await sandbox.handleUserScriptletSourceRemove({ id: '../bad' })).ok, false);
     assert.strictEqual((await sandbox.handleUserScriptletRulesSet({ ruleText: 'bad' })).ok, false);
-    assert.strictEqual(syncCallCount, 4);
+    assert.strictEqual(syncCallCount, 5);
   });
 
   await t.test('proxy credential preserve keeps stored byte-array auth', async () => {

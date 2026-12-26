@@ -42,8 +42,8 @@
 <p>They run only when all of these are true:</p>
 <ol>
 <li>Chroma's master protection switch is enabled.</li>
-<li>You add a trusted HTTPS resource URL in settings.</li>
-<li>Chroma successfully parses one or more JavaScript resources from that file.</li>
+<li>You add a trusted HTTPS resource URL or create a local script in settings.</li>
+<li>Chroma successfully parses one or more JavaScript resources from that source.</li>
 <li>You save a matching <code>domain##+js(resource-name)</code> rule.</li>
 <li>Chrome has enabled <code>userScripts</code> access for Chroma:
 <ul>
@@ -59,13 +59,21 @@
 <ol>
 <li>Open Chroma settings.</li>
 <li>Select <strong>Scriptlets</strong> in the settings navigation.</li>
-<li>Click <strong>Add resource URL</strong>.</li>
-<li>Paste a raw HTTPS resource URL and click <strong>Add</strong>.</li>
-<li>Confirm that Chroma shows parsed resources under <strong>Available Resources</strong>.</li>
+<li>Click <strong>Add resource URL</strong> to fetch a remote HTTPS resource file, or click <strong>Add local script</strong> to type or paste code locally.</li>
+<li>For a resource URL, paste a raw HTTPS resource URL and click <strong>Add</strong>. For a local script, enter a <strong>Name</strong> (required for plain JavaScript), paste a uBO-style resource block or plain JavaScript into <strong>Scriptlet code</strong>, and click <strong>Add</strong>.</li>
+<li>Confirm that Chroma shows parsed resources under <strong>Available resources</strong>.</li>
 <li>Expand <strong>Rules editor</strong> and add rules in the <strong>Rules</strong> box.</li>
 <li>Click <strong>Save Rules</strong>.</li>
 <li>Reload affected tabs so newly registered scriptlets run with the intended page timing.</li>
 </ol>
+<h3 id="local-scripts" tabindex="-1">Local Scripts</h3>
+<p>Local scripts reuse the exact same resource model and <code>domain##+js(resource-name)</code> rules as remote resource URLs:</p>
+<ul>
+<li><strong>uBO resource format:</strong> If the first non-comment line matches a resource header such as <code>my-patch.js text/javascript ...</code>, Chroma parses it the same way as a fetched resource file (including multiple resources in one paste). Non-JavaScript MIME headers are rejected.</li>
+<li><strong>Plain JavaScript fallback:</strong> If you paste plain JavaScript without a uBO header, Chroma uses the <strong>Name</strong> field to create the resource name. Friendly names like <code>Unlock Scroll</code> are normalized to <code>unlock-scroll</code> (<code>unlock-scroll.js</code>).</li>
+<li>Local scripts run in the matching page's <code>MAIN</code> world with <code>scriptletArgs</code> / <code>chromaScriptletArgs</code>—there are no Tampermonkey-style <code>@match</code> headers or <code>GM_*</code> APIs.</li>
+<li>Use <strong>Edit</strong> to update a saved local script directly. Local scripts cannot be refreshed from a URL.</li>
+</ul>
 <h2 id="resource-file-format" tabindex="-1">Resource File Format</h2>
 <p>Resource files use uBlock Origin-style resource entries:</p>
 <div class="guide-code-block" data-language="text"><pre><code class="language-text">resource-name.js text/javascript (() =&gt; {
@@ -162,9 +170,9 @@ news.example##+js(unlock-scroll, runAt=end)
 <h2 id="resource-count-and-operational-bounds" tabindex="-1">Resource Count And Operational Bounds</h2>
 <p>Resource files and saved rules have these limits:</p>
 <ul>
-<li>2 MiB maximum response per resource URL.</li>
+<li>2 MiB maximum response per resource URL or local script input.</li>
 <li>512 KiB maximum code size for one parsed resource.</li>
-<li>20 configured resource URLs.</li>
+<li>20 configured sources total (resource URLs and local scripts combined).</li>
 <li>256 KiB total user-rule text.</li>
 <li>1,000 parsed user rules.</li>
 <li>8,192 characters per rule line.</li>
@@ -181,11 +189,12 @@ news.example##+js(unlock-scroll, runAt=end)
 <div class="guide-code-block" data-language="adblock"><pre><code class="language-adblock">example.com##+js(restore-selection)
 </code></pre>
 </div><p>If <code>restore-selection.js</code> is available, the chip shows <strong>Linked</strong>. A name typo, an imported rule whose code has not been refreshed, or a successful refresh that removes or renames that resource can produce <strong>Missing</strong>. <strong>Linked</strong> confirms a name match, not successful execution on a page; check <strong>Health</strong> and reload the matching tab when testing.</p>
-<h2 id="refresh-and-removal" tabindex="-1">Refresh And Removal</h2>
+<h2 id="refresh-edit-and-removal" tabindex="-1">Refresh, Edit, And Removal</h2>
 <ul>
-<li><strong>Refresh</strong> downloads the source again and replaces its cached resources after a successful parse. A failed refresh records an error and keeps the last successfully cached resources, so existing rules can continue to run that older code.</li>
+<li><strong>Refresh</strong> (URL sources only) downloads the source again and replaces its cached resources after a successful parse. A failed refresh records an error and keeps the last successfully cached resources, so existing rules can continue to run that older code.</li>
+<li><strong>Edit</strong> (local scripts only) lets you modify the saved name or code and re-parses its resources. Existing rules are kept so renamed or removed resources show as <strong>Missing</strong> until you update the rules editor.</li>
 <li><strong>Remove a rule</strong> and click <strong>Save Rules</strong> to stop future injection while retaining the source and its cached resources.</li>
-<li><strong>Remove a resource URL</strong> deletes its cached resources and automatically removes saved rules that reference those resources. Copy any rules you want to reuse before deleting the source.</li>
+<li><strong>Remove a source</strong> deletes its cached resources (and saved code for local scripts) and automatically removes saved rules that reference those resources. Copy any rules you want to reuse before deleting the source.</li>
 </ul>
 <p>Reload affected tabs after refreshing or removing code. Unregistering a scriptlet cannot reverse arbitrary code that already ran in an existing document.</p>
 <h2 id="experimental-alternatives" tabindex="-1">Experimental Alternatives</h2>
@@ -272,8 +281,8 @@ news.example##+js(unlock-scroll, runAt=end)
 </tbody>
 </table></div>
 <h2 id="backup-behavior" tabindex="-1">Backup Behavior</h2>
-<p>Settings backups contain resource URLs and saved rules, but not downloaded resource code.</p>
-<p>After importing settings, refresh the resource URLs, confirm the resources appear, and reload affected tabs. See <a href="install.html#settings-backup-and-import">Settings Backup And Import</a> for backup contents and error handling.</p>
+<p>Settings backups contain remote resource URLs (metadata only, without downloaded code), local script sources (including their saved code), and saved user scriptlet rules.</p>
+<p>After importing settings, local scripts are validated, re-parsed, and ready immediately. For remote resource URLs, refresh the URLs, confirm the resources appear, and reload affected tabs. Because backups containing local scripts include executable code, only import settings backups you trust. See <a href="install.html#settings-backup-and-import">Settings Backup And Import</a> for backup contents and error handling.</p>
 <h2 id="safer-rule-habits" tabindex="-1">Safer Rule Habits</h2>
 <ul>
 <li>Prefer exact domains such as <code>example.com##+js(...)</code>.</li>
@@ -284,7 +293,7 @@ news.example##+js(unlock-scroll, runAt=end)
 <li>Prefer code you can inspect and understand.</li>
 <li>Reload tabs after adding, refreshing, or removing user scriptlets.</li>
 </ul>
-</div><nav class="guide-pagination" aria-label="Guide pages"><a class="guide-pagination-link guide-pagination-link--previous" href="filter-lists.html"><span>Previous</span><strong>Filter List Subscriptions</strong></a><a class="guide-pagination-link guide-pagination-link--next" href="statistics.html"><span>Next</span><strong>Statistics &amp; Health</strong></a></nav></article><aside class="guide-toc" aria-labelledby="guideTocTitle"><h2 id="guideTocTitle">On this page</h2><ol><li class="guide-toc-level-2"><a class="guide-toc-link" href="#when-to-use-this">When To Use This</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#trust-model">Trust Model</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#setup-flow">Setup Flow</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#resource-file-format">Resource File Format</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#rule-syntax-reference">Rule Syntax Reference</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#read-arguments-in-a-resource">Read Arguments In A Resource</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#resource-count-and-operational-bounds">Resource Count And Operational Bounds</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#reading-the-status-badges">Reading The Status Badges</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#refresh-and-removal">Refresh And Removal</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#experimental-alternatives">Experimental Alternatives</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#spotify-ad-skip">Spotify Ad Skip</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#twitch-vaft">Twitch VAFT</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#troubleshooting">Troubleshooting</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#backup-behavior">Backup Behavior</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#safer-rule-habits">Safer Rule Habits</a></li></ol></aside></div></main>
+</div><nav class="guide-pagination" aria-label="Guide pages"><a class="guide-pagination-link guide-pagination-link--previous" href="filter-lists.html"><span>Previous</span><strong>Filter List Subscriptions</strong></a><a class="guide-pagination-link guide-pagination-link--next" href="statistics.html"><span>Next</span><strong>Statistics &amp; Health</strong></a></nav></article><aside class="guide-toc" aria-labelledby="guideTocTitle"><h2 id="guideTocTitle">On this page</h2><ol><li class="guide-toc-level-2"><a class="guide-toc-link" href="#when-to-use-this">When To Use This</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#trust-model">Trust Model</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#setup-flow">Setup Flow</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#local-scripts">Local Scripts</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#resource-file-format">Resource File Format</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#rule-syntax-reference">Rule Syntax Reference</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#read-arguments-in-a-resource">Read Arguments In A Resource</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#resource-count-and-operational-bounds">Resource Count And Operational Bounds</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#reading-the-status-badges">Reading The Status Badges</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#refresh-edit-and-removal">Refresh, Edit, And Removal</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#experimental-alternatives">Experimental Alternatives</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#spotify-ad-skip">Spotify Ad Skip</a></li><li class="guide-toc-level-3"><a class="guide-toc-link" href="#twitch-vaft">Twitch VAFT</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#troubleshooting">Troubleshooting</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#backup-behavior">Backup Behavior</a></li><li class="guide-toc-level-2"><a class="guide-toc-link" href="#safer-rule-habits">Safer Rule Habits</a></li></ol></aside></div></main>
 </div>
 <button class="guide-sidebar-backdrop" type="button" aria-label="Close guide navigation" data-guide-sidebar-backdrop hidden></button>
 <footer class="guide-footer"><p>Available offline with Chroma Ad-Blocker.</p></footer>
