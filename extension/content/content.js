@@ -859,11 +859,17 @@
         const id = el.id.toLowerCase();
         const EXCLUDE_IDS = ['chroma', 'masthead', 'player', 'content', 'columns', 'guide', 'secondary', 'primary'];
         if (EXCLUDE_IDS.some(ex => id.includes(ex))) return;
+        if (
+          typeof el.closest === 'function' &&
+          el.closest('.dice-player-wrapper, .dice-player-overlay, #dice-player, .video-js')
+        ) {
+          return;
+        }
 
         // Matching: Restrictive ad-like ID patterns
         // We look for patterns that are typical of ad injections but not general UI.
         const isAdPattern = /^(ad[_-]container|ad[_-]slot|google_ads_iframe|taboola-|outbrain-)/i.test(id) || 
-                           (id.includes('ad-container') && !id.includes('video-ad-container'));
+                           (id.includes('ad-container') && !id.includes('video-ad-container') && !id.includes('ds-ad-container'));
 
         if (isAdPattern) {
           if (DEBUG) console.log('[Chroma Ad-Blocker] Removing suspicious container:', el.id);

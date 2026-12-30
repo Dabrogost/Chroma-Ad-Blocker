@@ -307,6 +307,49 @@ test('Content script generic functionality', async (t) => {
     assert.strictEqual(adNode.style.display, 'none');
   });
 
+  await t.test('removeLeftoverAdContainers preserves player-managed ad container mounts like #ds-ad-container-root', async (st) => {
+    const makeNode = (id, insidePlayer) => {
+      const node = createMockElement();
+      node.nodeType = 1;
+      node.id = id;
+      node.querySelectorAll = () => [];
+      node.closest = (sel) => {
+        if (!insidePlayer) return null;
+        return sel.includes('.dice-player-overlay') ? {} : null;
+      };
+      return node;
+    };
+
+    const dsRootStandalone = makeNode('ds-ad-container-root', false);
+    const dsRootInOverlay = makeNode('ds-ad-container-root', true);
+    const playerAdContainer = makeNode('ad-container-player', true);
+    const playerAdSlot = makeNode('ad-slot-inner', true);
+    const standaloneAdContainer = makeNode('ad-container-banner', false);
+    const standaloneAdSlot = makeNode('ad-slot-test', false);
+
+    const sandbox = createSandbox();
+    sandbox.CONFIG.enabled = true;
+    sandbox.CONFIG.cosmetic = true;
+
+    sandbox.removeLeftoverAdContainers([
+      dsRootStandalone,
+      dsRootInOverlay,
+      playerAdContainer,
+      playerAdSlot,
+      standaloneAdContainer,
+      standaloneAdSlot
+    ]);
+
+    for (const kept of [dsRootStandalone, dsRootInOverlay, playerAdContainer, playerAdSlot]) {
+      assert.notStrictEqual(kept.removed, true, `must not remove ${kept.id}`);
+      assert.notStrictEqual(kept.style.display, 'none', `must not hide ${kept.id}`);
+    }
+    for (const removed of [standaloneAdContainer, standaloneAdSlot]) {
+      assert.strictEqual(removed.removed, true, `must remove standalone ${removed.id}`);
+      assert.strictEqual(removed.style.display, 'none', `must hide standalone ${removed.id}`);
+    }
+  });
+
   await t.test('content stats events batch cosmetic, warning, and zapper events', async (st) => {
     const adNode = createMockElement();
     adNode.nodeType = 1;

@@ -1428,6 +1428,66 @@ async function chatgptFixture(browser, hostname) {
   }
 }
 
+async function shoutTvFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div class="dice-player-wrapper">
+      <div class="dice-player-background">
+        <div id="dice-player"></div>
+        <div class="dice-player-overlay ds-ad-ui">
+          <div id="ds-ad-container-root"></div>
+        </div>
+      </div>
+    </div>
+    <div id="ad-slot-leftover">banner</div>
+    <script>
+      window.__shoutTestCommit = () => {
+        const overlay = document.querySelector('.dice-player-overlay');
+        const dsRoot = document.getElementById('ds-ad-container-root');
+        const leftover = document.getElementById('ad-slot-leftover');
+        let insertBeforeSucceeded = false;
+        let playBeforeAdContainer = false;
+        if (overlay && dsRoot) {
+          try {
+            const playBtn = document.createElement('button');
+            playBtn.id = 'pause';
+            overlay.insertBefore(playBtn, dsRoot);
+            insertBeforeSucceeded = true;
+            playBeforeAdContainer = playBtn.nextElementSibling === dsRoot;
+          } catch (_) {}
+        }
+        return {
+          dsAdContainerConnected: !!(dsRoot && dsRoot.isConnected),
+          insertBeforeSucceeded,
+          playBeforeAdContainer,
+          leftoverRemoved: !leftover
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/video/606779` }, page.sessionId);
+    await waitFor(
+      () => evaluate(cdp, page.sessionId, '!document.getElementById("ad-slot-leftover")'),
+      'content.js removes standalone leftover ad slot'
+    );
+    return await evaluate(cdp, page.sessionId, 'window.__shoutTestCommit()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2800,6 +2860,28 @@ test('bundled site rules in Chrome', async (t) => {
       initiator: 'https://example.com', tabId: -1
     })`);
     assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('Shout! TV preserves DicePlatform #ds-ad-container-root so React player insertBefore succeeds while removing standalone leftover ad slots', async () => {
+    const result = await shoutTvFixture(browser, 'watch.shout-tv.com');
+    assert.deepEqual(result, {
+      dsAdContainerConnected: true,
+      insertBeforeSucceeded: true,
+      playBeforeAdContainer: true,
+      leftoverRemoved: true
+    }, 'watch.shout-tv.com');
+
+    for (const [url, type] of [
+      ['https://web.api.onvesper.com/api/v5/manifest/video/621825', 'xmlhttprequest'],
+      ['https://5a11c0ebfc8b4f74a97c80194b46747a.mediatailor.us-east-1.amazonaws.com/v1/master/test.m3u8', 'xmlhttprequest'],
+      ['https://dve-streams.akamaized.net/ns-003/test/1.ts', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://watch.shout-tv.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://watch.shout-tv.com`);
+    }
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {
