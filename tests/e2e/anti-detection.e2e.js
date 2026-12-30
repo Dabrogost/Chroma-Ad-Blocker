@@ -1488,6 +1488,56 @@ async function shoutTvFixture(browser, hostname) {
   }
 }
 
+async function soundcloudFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div id="leaderboard-ad" class="bannerAd bannerAd--leaderboard">
+      <div class="bannerAd__text">Advertisement</div>
+      <div id="v2-display-ad"></div>
+    </div>
+    <div id="div-gpt-ad-interstitial"></div>
+    <div id="play-controls" class="playControls"><button>Play</button></div>
+    <div id="track-item" class="soundList__item"><p>Organic Track</p></div>
+    <script>
+      window.__scReadDom = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        return {
+          bannerAdHidden: isHidden(document.getElementById('leaderboard-ad')),
+          interstitialHidden: isHidden(document.getElementById('div-gpt-ad-interstitial')),
+          playControlsHidden: isHidden(document.getElementById('play-controls')),
+          trackItemHidden: isHidden(document.getElementById('track-item'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-soundcloud-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__scReadDom === "function"'), 'soundcloud fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__scReadDom(); return s.bannerAdHidden === true && s.interstitialHidden === true; })()'),
+        'soundcloud display ad slots hidden'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__scReadDom()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2882,6 +2932,70 @@ test('bundled site rules in Chrome', async (t) => {
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://watch.shout-tv.com`);
     }
+  });
+
+  await t.test('SoundCloud blocks first-party audio-ads and promoted XHRs, hides display ad slots, and preserves track streaming', async () => {
+    const protectedDom = await soundcloudFixture(browser, 'soundcloud.com', true);
+    assert.deepEqual(protectedDom, {
+      bannerAdHidden: true,
+      interstitialHidden: true,
+      playControlsHidden: false,
+      trackItemHidden: false
+    }, 'soundcloud.com');
+
+    const controlDom = await soundcloudFixture(browser, 'soundcloud.com.example', false);
+    assert.equal(controlDom.playControlsHidden, false, 'soundcloud.com.example playControls');
+    assert.equal(controlDom.trackItemHidden, false, 'soundcloud.com.example trackItem');
+
+    const subCosmetics = await evaluate(
+      browser.cdp,
+      browser.workerSession,
+      `chrome.storage.local.get('subscriptionCosmeticRules').then(d => d.subscriptionCosmeticRules || [])`
+    );
+    for (const selector of ['.bannerAd', '#div-gpt-ad-interstitial']) {
+      assert.ok(
+        subCosmetics.some(rule =>
+          rule &&
+          rule.selector === selector &&
+          Array.isArray(rule.domains) &&
+          rule.domains.includes('soundcloud.com') &&
+          !rule.isException
+        ),
+        `expected soundcloud.com-scoped cosmetic rule for ${selector}`
+      );
+    }
+
+    for (const url of [
+      'https://api-v2.soundcloud.com/audio-ads?sc_a_id=test&device_locale=en&track_id=1166149507',
+      'https://api-v2.soundcloud.com/promoted/users?sc_a_id=test&device_locale=en',
+      'https://api-v2.soundcloud.com/promoted/upload-takeover'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://soundcloud.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://soundcloud.com`);
+    }
+
+    for (const url of [
+      'https://api-v2.soundcloud.com/media/soundcloud:tracks:1084382086/666aa8c1/stream/hls',
+      'https://api-v2.soundcloud.com/tracks?ids=1016874655',
+      'https://api-v2.soundcloud.com/me/suggested/users/who_to_follow',
+      'https://playback.media-streaming.soundcloud.cloud/5Yorr69L0Zmi/aac_160k/data002.m4s',
+      'https://wave.sndcdn.com/waveform.json'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://soundcloud.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://soundcloud.com`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://api-v2.soundcloud.com/audio-ads?track_id=1166149507', type: 'xmlhttprequest',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {

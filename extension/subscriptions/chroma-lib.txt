@@ -259,3 +259,13 @@ chatgpt.com##+js(chatgpt-no-ads)
 ||chatgpt.com/backend-api/bazaar/$xhr,domain=chatgpt.com
 ||chatgpt.com/backend-api/conversations/*/message_supplements$xhr,domain=chatgpt.com
 ||chatgpt.com/backend-api/ads-manager/sidebar/$xhr,domain=chatgpt.com
+
+! SoundCloud: block first-party audio ad pods (tripping SoundCloud's own
+! circuitBreaker.failed() -> upcomingTrackSound.release() clean skip path)
+! and first-party promoted ad endpoints without touching track metadata,
+! /media/.../stream/hls, playback.media-streaming.soundcloud.cloud, or
+! organic recommendations. Collapse empty display/interstitial ad slots.
+||api-v2.soundcloud.com/audio-ads$xhr,domain=soundcloud.com
+||api-v2.soundcloud.com/promoted/$xhr,domain=soundcloud.com
+soundcloud.com##.bannerAd
+soundcloud.com###div-gpt-ad-interstitial

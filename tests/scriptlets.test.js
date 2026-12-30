@@ -2185,6 +2185,51 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('SoundCloud rules block first-party audio-ads and promoted XHRs and hide display ad slots without touching streaming endpoints', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    for (const expectedFilter of [
+      '||api-v2.soundcloud.com/audio-ads',
+      '||api-v2.soundcloud.com/promoted/'
+    ]) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('soundcloud.com') &&
+        r.condition?.resourceTypes?.includes('xmlhttprequest')
+      );
+      assert.ok(rule, `must block ${expectedFilter} XHR on soundcloud.com`);
+    }
+
+    for (const selector of ['.bannerAd', '#div-gpt-ad-interstitial']) {
+      const hideRule = parsedList.cosmeticRules.find(rule =>
+        rule.selector === selector &&
+        rule.domains?.includes('soundcloud.com') &&
+        !rule.isException
+      );
+      assert.ok(hideRule, `must hide ${selector} on soundcloud.com`);
+    }
+
+    for (const safePattern of [
+      '/media/',
+      '/tracks',
+      '/playlists',
+      '/me/suggested/users/who_to_follow',
+      'playback.media-streaming.soundcloud.cloud',
+      'i1.sndcdn.com',
+      'wave.sndcdn.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('soundcloud.com'))
+        ),
+        `must not block ${safePattern} on soundcloud.com`
+      );
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
