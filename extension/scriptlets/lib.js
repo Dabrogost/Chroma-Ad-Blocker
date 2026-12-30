@@ -2901,6 +2901,203 @@ export function wbdBoltSsai() {
 }
 
 /**
+ * Disables ChatGPT's first-party Bazaar ad Statsig feature gates and runtime
+ * layer flags inside client-bootstrap statsig-columns-v1 and standard Statsig
+ * JSON payloads before reviver decoding, without touching SSE ad visibility,
+ * suppress_ads (hBSo tamper check), or non-ad gates.
+ */
+export function chatgptNoAds() {
+  const DISABLED_GATES = new Set([
+    '1357702419',
+    '665873859',
+    '912212197',
+    '1250100759',
+    '1968468115'
+  ]);
+  const AD_LAYER_ID = '1402002035';
+  const AD_LAYER_FLAGS = [
+    'enabled',
+    'conversation_ads_hydration_enabled',
+    'enable_image_gen_render_while_streaming'
+  ];
+  const TARGET_NEEDLES = [
+    '1357702419',
+    '665873859',
+    '912212197',
+    '1250100759',
+    '1968468115',
+    '1402002035'
+  ];
+
+  const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+  const patchLayerValue = (val) => {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    let mutated = false;
+    for (let i = 0; i < AD_LAYER_FLAGS.length; i++) {
+      const flag = AD_LAYER_FLAGS[i];
+      if (hasOwn(val, flag) && val[flag] !== false) {
+        val[flag] = false;
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  const patchColumnsV1 = (arr) => {
+    if (!Array.isArray(arr) || arr.length < 5 || arr[0] !== 'statsig-columns-v1') return false;
+    let mutated = false;
+
+    const gateTables = arr[2];
+    if (Array.isArray(gateTables)) {
+      for (let t = 0; t < gateTables.length; t++) {
+        const table = gateTables[t];
+        if (!Array.isArray(table) || table.length < 4) continue;
+        const cols = table[1];
+        const names = table[2];
+        if (!Array.isArray(cols) || !Array.isArray(names)) continue;
+        const valIdx = cols.indexOf('value');
+        if (valIdx === -1) continue;
+        const valCol = table[3 + valIdx];
+        if (!Array.isArray(valCol)) continue;
+        for (let i = 0; i < names.length; i++) {
+          if (DISABLED_GATES.has(names[i]) && i < valCol.length && valCol[i] !== false) {
+            valCol[i] = false;
+            mutated = true;
+          }
+        }
+      }
+    }
+
+    const layerTables = arr[4];
+    if (Array.isArray(layerTables)) {
+      for (let t = 0; t < layerTables.length; t++) {
+        const table = layerTables[t];
+        if (!Array.isArray(table) || table.length < 4) continue;
+        const cols = table[1];
+        const names = table[2];
+        if (!Array.isArray(cols) || !Array.isArray(names)) continue;
+        const valIdx = cols.indexOf('value');
+        if (valIdx === -1) continue;
+        const valCol = table[3 + valIdx];
+        if (!Array.isArray(valCol)) continue;
+        const idx = names.indexOf(AD_LAYER_ID);
+        if (idx !== -1 && idx < valCol.length && patchLayerValue(valCol[idx])) {
+          mutated = true;
+        }
+      }
+    }
+
+    return mutated;
+  };
+
+  const patchStatsigObject = (obj, origParse) => {
+    if (!obj || typeof obj !== 'object') return false;
+    if (Array.isArray(obj)) return patchColumnsV1(obj);
+    let mutated = false;
+
+    if (hasOwn(obj, 'statsigPayload')) {
+      if (typeof obj.statsigPayload === 'string' && obj.statsigPayload.length > 0) {
+        try {
+          const inner = origParse.call(JSON, obj.statsigPayload);
+          if (patchStatsigObject(inner, origParse)) {
+            obj.statsigPayload = JSON.stringify(inner);
+            mutated = true;
+          }
+        } catch (_) {}
+      } else if (obj.statsigPayload && typeof obj.statsigPayload === 'object') {
+        if (patchStatsigObject(obj.statsigPayload, origParse)) {
+          mutated = true;
+        }
+      }
+    }
+
+    if (hasOwn(obj, 'feature_gates') && obj.feature_gates && typeof obj.feature_gates === 'object') {
+      for (const gateId of DISABLED_GATES) {
+        if (hasOwn(obj.feature_gates, gateId)) {
+          const gate = obj.feature_gates[gateId];
+          if (gate && typeof gate === 'object' && hasOwn(gate, 'value') && gate.value !== false) {
+            gate.value = false;
+            mutated = true;
+          }
+        }
+      }
+    }
+
+    if (hasOwn(obj, 'layer_configs') && obj.layer_configs && typeof obj.layer_configs === 'object' &&
+        hasOwn(obj.layer_configs, AD_LAYER_ID)) {
+      const layer = obj.layer_configs[AD_LAYER_ID];
+      if (layer && typeof layer === 'object' && hasOwn(layer, 'value') && patchLayerValue(layer.value)) {
+        mutated = true;
+      }
+    }
+
+    return mutated;
+  };
+
+  const origParse = JSON.parse;
+  const hasTargetNeedle = (str) => {
+    for (let i = 0; i < TARGET_NEEDLES.length; i++) {
+      if (str.includes(TARGET_NEEDLES[i])) return true;
+    }
+    return false;
+  };
+
+  JSON.parse = function(text, reviver) {
+    if (typeof text === 'string') {
+      const isColumnsV1 = text.length > 24 && /^\s*\[\s*"statsig-columns-v1"/.test(text.slice(0, 64));
+      const isRevivedStatsig = typeof reviver === 'function' &&
+        (text.includes('"feature_gates"') || text.includes('"layer_configs"') || text.includes('"statsigPayload"')) &&
+        hasTargetNeedle(text);
+      if (isColumnsV1 || isRevivedStatsig) {
+        try {
+          const pre = origParse.call(JSON, text);
+          if (patchStatsigObject(pre, origParse)) {
+            if (typeof reviver === 'function') {
+              return origParse.call(this, JSON.stringify(pre), reviver);
+            }
+            return pre;
+          }
+        } catch (_) {}
+      }
+    }
+    const parsed = origParse.call(this, text, reviver);
+    try { patchStatsigObject(parsed, origParse); } catch (_) {}
+    return parsed;
+  };
+  try { Object.defineProperty(JSON.parse, 'name', { value: origParse.name || 'parse', configurable: true }); } catch (e) {}
+  JSON.parse.toString = () => origParse.toString();
+
+  if (typeof Response === 'function' && Response.prototype && typeof Response.prototype.json === 'function') {
+    const origResponseJson = Response.prototype.json;
+    const wrappedJson = function() {
+      const result = origResponseJson.apply(this, arguments);
+      const patch = (val) => {
+        try { patchStatsigObject(val, origParse); } catch (_) {}
+        return val;
+      };
+      return result && typeof result.then === 'function'
+        ? result.then(patch)
+        : patch(result);
+    };
+    try { Object.defineProperty(wrappedJson, 'name', { value: origResponseJson.name || 'json', configurable: true }); } catch (e) {}
+    if (typeof origResponseJson.length === 'number') {
+      try { Object.defineProperty(wrappedJson, 'length', { value: origResponseJson.length, configurable: true }); } catch (e) {}
+    }
+    try { wrappedJson.toString = () => origResponseJson.toString(); } catch (e) {}
+    try {
+      Object.defineProperty(Response.prototype, 'json', {
+        value: wrappedJson,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {
+      try { Response.prototype.json = wrappedJson; } catch (__) {}
+    }
+  }
+}
+
+/**
  * Sets a cookie like setCookie, then reloads the page once if the cookie
  * wasn't already at the desired value. Used to push consent walls into
  * their dismissed state on first visit.
@@ -3314,6 +3511,7 @@ export const SCRIPTLET_MAP = new Map([
   ['gumgum-hls-unwrap',       gumgumHlsUnwrap],
   ['videojs-no-ads',          videojsNoAds],
   ['wbd-bolt-ssai',           wbdBoltSsai],
+  ['chatgpt-no-ads',          chatgptNoAds],
   ['spoof-css',               spoofCss],
   ['set-cookie-reload',       setCookieReload],
   ['cookie-remover',          cookieRemover],

@@ -244,3 +244,18 @@ rumble.com##rum-rac-ad
 ! credits, Report a Problem help rows, or player.pbs.org video playback.
 pbs.org##[data-sentry-component="SponsorshipUnit"]
 pbs.org##+js(remove-attr, class, [data-sentry-component="SponsorshipUnit"][class*="sponsorship_unit__in_flow"])
+
+! ChatGPT (Bazaar first-party ads): disable Statsig ad feature gates
+! (1357702419 chatgpt.ads capability, 665873859 authenticated ads,
+! 912212197 anonymous ads, 1250100759 pending ads, 1968468115 Ads Manager
+! sidebar promo) and layer 1402002035 ad flags inside client-bootstrap
+! statsig-columns-v1 and standard Statsig JSON payloads before reviver
+! decoding, avoiding eW8s SSE visibility-mutation traps, hBSo suppress_ads
+! tamper checks, and blockerCheck image probes. Block first-party Bazaar
+! and Ads Manager XHR endpoints as defense-in-depth without touching
+! /backend-api/f/conversation, /backend-api/conversations/<id>,
+! /backend-api/settings/user, or images.openai.com.
+chatgpt.com##+js(chatgpt-no-ads)
+||chatgpt.com/backend-api/bazaar/$xhr,domain=chatgpt.com
+||chatgpt.com/backend-api/conversations/*/message_supplements$xhr,domain=chatgpt.com
+||chatgpt.com/backend-api/ads-manager/sidebar/$xhr,domain=chatgpt.com

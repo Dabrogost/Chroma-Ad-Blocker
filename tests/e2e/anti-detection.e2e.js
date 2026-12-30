@@ -1277,6 +1277,157 @@ async function pbsFixture(browser, hostname, expectProtected = false) {
   }
 }
 
+async function chatgptFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const columnsPayload = JSON.stringify([
+    'statsig-columns-v1',
+    { time: 1798613718838, has_updates: true, hash_used: 'djb2' },
+    [[
+      1,
+      ['id_type', 'rule_id', 'secondary_exposures', 'version', 'value'],
+      ['1357702419', '665873859', '912212197', '1250100759', '1968468115', '999999999'],
+      ['userID', 'userID', 'userID', 'userID', 'userID', 'userID'],
+      ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'],
+      [[], [], [], [], [], []],
+      [3, 122, 10, 17, 5, 1],
+      [true, true, true, true, true, true]
+    ]],
+    [],
+    [[
+      1,
+      ['explicit_parameters', 'id_type', 'is_device_based', 'rule_id', 'secondary_exposures', 'undelegated_secondary_exposures', 'version', 'value'],
+      ['1402002035', '1648954249'],
+      [[], []],
+      ['ads_segment_id', 'userID'],
+      [false, false],
+      ['default', 'default'],
+      [[], []],
+      [[], []],
+      [63, 42],
+      [
+        {
+          enabled: true,
+          conversation_ads_hydration_enabled: true,
+          enable_image_gen_render_while_streaming: true,
+          multi_ad_navigation_enabled: true
+        },
+        {
+          suppress_ads: false,
+          suppress_upsell: false
+        }
+      ]
+    ]]
+  ]);
+  const bootstrapJson = JSON.stringify({
+    statsigPayloadEncoding: 'columns-v1',
+    statsigPayload: columnsPayload
+  }).replace(/</g, '\\u003c');
+  const standardStatsigJson = JSON.stringify({
+    feature_gates: {
+      '1357702419': { value: true },
+      '665873859': { value: true },
+      '912212197': { value: true },
+      '1250100759': { value: true },
+      '1968468115': { value: true },
+      '999999999': { value: true }
+    },
+    layer_configs: {
+      '1402002035': {
+        value: {
+          enabled: true,
+          conversation_ads_hydration_enabled: true,
+          enable_image_gen_render_while_streaming: true,
+          multi_ad_navigation_enabled: true
+        }
+      },
+      '1648954249': { value: { suppress_ads: false } }
+    }
+  });
+  const sseAdJson = JSON.stringify({
+    type: 'ads',
+    placement_name: 'conversational_bottom',
+    visibility: { status: 'allowed' },
+    content: { ads_request_id: 'req-1', carousel_cards: [{ ad_data_token: 'tok-1' }] }
+  });
+  const html = `<!doctype html><html><head>
+    <script id="client-bootstrap" type="application/json">${bootstrapJson}</script>
+    <script>
+      (async () => {
+        const bootEl = document.getElementById('client-bootstrap');
+        const l = JSON.parse(bootEl.textContent);
+        let captured;
+        JSON.parse(l.statsigPayload, (k, v) => {
+          if (k === '') captured = structuredClone(v);
+          return v;
+        });
+
+        let directCaptured;
+        JSON.parse(${JSON.stringify(columnsPayload)}, (k, v) => {
+          if (k === '') directCaptured = structuredClone(v);
+          return v;
+        });
+
+        const respJson = await new Response(${JSON.stringify(standardStatsigJson)}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+
+        let extractedSse;
+        const dummy = {};
+        const sseRet = JSON.parse(${JSON.stringify(sseAdJson)}, function(k, v) {
+          return k === '' && v && typeof v === 'object' && v.type === 'ads' ? (extractedSse = v, dummy) : v;
+        });
+        const sseObj = extractedSse ?? sseRet;
+
+        const gateValues = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+        const layerValues = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+        const bootGates = gateValues(captured[2][0]);
+        const bootLayers = layerValues(captured[4][0]);
+        const directGates = gateValues(directCaptured[2][0]);
+
+        window.__chatgptData = {
+          bootstrapGates: {
+            '1357702419': bootGates['1357702419'],
+            '665873859': bootGates['665873859'],
+            '912212197': bootGates['912212197'],
+            '1250100759': bootGates['1250100759'],
+            '1968468115': bootGates['1968468115']
+          },
+          bootstrapLayer: {
+            enabled: bootLayers['1402002035'].enabled,
+            conversation_ads_hydration_enabled: bootLayers['1402002035'].conversation_ads_hydration_enabled,
+            enable_image_gen_render_while_streaming: bootLayers['1402002035'].enable_image_gen_render_while_streaming,
+            multi_ad_navigation_enabled: bootLayers['1402002035'].multi_ad_navigation_enabled
+          },
+          nonAdGate: bootGates['999999999'],
+          suppressAds: bootLayers['1648954249'].suppress_ads,
+          directColumnsGate: directGates['1357702419'],
+          responseJsonGate: respJson.feature_gates['1357702419'].value,
+          sseVisibilityStatus: sseObj.visibility.status,
+          sseCardsCount: sseObj.content.carousel_cards.length
+        };
+      })();
+    </script>
+  </head><body><main>ok</main></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-chatgpt-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__chatgptData'), 'chatgpt fixture ready');
+    return await evaluate(cdp, page.sessionId, 'window.__chatgptData');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2564,6 +2715,91 @@ test('bundled site rules in Chrome', async (t) => {
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://player.pbs.org`);
     }
+  });
+
+  await t.test('ChatGPT disables Bazaar ad Statsig gates without tripping SSE/suppress_ads probes and blocks Bazaar XHR endpoints', async () => {
+    const protectedResult = await chatgptFixture(browser, 'chatgpt.com');
+    assert.deepEqual(protectedResult, {
+      bootstrapGates: {
+        '1357702419': false,
+        '665873859': false,
+        '912212197': false,
+        '1250100759': false,
+        '1968468115': false
+      },
+      bootstrapLayer: {
+        enabled: false,
+        conversation_ads_hydration_enabled: false,
+        enable_image_gen_render_while_streaming: false,
+        multi_ad_navigation_enabled: true
+      },
+      nonAdGate: true,
+      suppressAds: false,
+      directColumnsGate: false,
+      responseJsonGate: false,
+      sseVisibilityStatus: 'allowed',
+      sseCardsCount: 1
+    }, 'chatgpt.com');
+
+    const controlResult = await chatgptFixture(browser, 'chatgpt.com.example');
+    assert.deepEqual(controlResult, {
+      bootstrapGates: {
+        '1357702419': true,
+        '665873859': true,
+        '912212197': true,
+        '1250100759': true,
+        '1968468115': true
+      },
+      bootstrapLayer: {
+        enabled: true,
+        conversation_ads_hydration_enabled: true,
+        enable_image_gen_render_while_streaming: true,
+        multi_ad_navigation_enabled: true
+      },
+      nonAdGate: true,
+      suppressAds: false,
+      directColumnsGate: true,
+      responseJsonGate: true,
+      sseVisibilityStatus: 'allowed',
+      sseCardsCount: 1
+    }, 'chatgpt.com.example');
+
+    for (const url of [
+      'https://chatgpt.com/backend-api/bazaar/conversation/6b34ad27-9ab0-83e8-ada3-3fb1eae8164d/ads',
+      'https://chatgpt.com/backend-api/bazaar/visibility',
+      'https://chatgpt.com/backend-api/bazaar/event',
+      'https://chatgpt.com/backend-api/bazaar/signal-event',
+      'https://chatgpt.com/backend-api/bazaar/obi/sync-token',
+      'https://chatgpt.com/backend-api/conversations/6b34ad27-9ab0-83e8-ada3-3fb1eae8164d/message_supplements',
+      'https://chatgpt.com/backend-api/ads-manager/sidebar/opportunity'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://chatgpt.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://chatgpt.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://chatgpt.com/backend-api/f/conversation', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/f/conversation/prepare', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/conversations/6b34ad27-9ab0-83e8-ada3-3fb1eae8164d?num_turns=10', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/settings/user', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/me', 'xmlhttprequest'],
+      ['https://images.openai.com/static-rsc-5/example', 'image']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://chatgpt.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://chatgpt.com`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://chatgpt.com/backend-api/bazaar/visibility', type: 'xmlhttprequest',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
   });
 
   await t.test('streaming loaders stop while player buttons and native stream links work', async () => {

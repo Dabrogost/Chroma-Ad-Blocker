@@ -1981,6 +1981,210 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('ChatGPT rules disable Bazaar ad Statsig gates without touching SSE/suppress_ads probes or core endpoints', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const scriptletRule = parsedList.scriptletRules.find(rule =>
+      rule.scriptlet === 'chatgpt-no-ads' &&
+      rule.domains?.includes('chatgpt.com')
+    );
+    assert.ok(scriptletRule, 'must include chatgpt-no-ads scriptlet on chatgpt.com');
+
+    for (const expectedFilter of [
+      '||chatgpt.com/backend-api/bazaar/',
+      '||chatgpt.com/backend-api/conversations/*/message_supplements',
+      '||chatgpt.com/backend-api/ads-manager/sidebar/'
+    ]) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('chatgpt.com') &&
+        r.condition?.resourceTypes?.includes('xmlhttprequest')
+      );
+      assert.ok(rule, `must block ${expectedFilter} XHR on chatgpt.com`);
+    }
+
+    for (const safeUrl of [
+      '/backend-api/f/conversation',
+      '/backend-api/settings/user',
+      '/backend-api/me',
+      'images.openai.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeUrl) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('chatgpt.com'))
+        ),
+        `must not block ${safeUrl} on chatgpt.com`
+      );
+    }
+
+    const buildColumnsPayload = () => JSON.stringify([
+      'statsig-columns-v1',
+      { time: 1798613718838, has_updates: true, hash_used: 'djb2' },
+      [[
+        1,
+        ['id_type', 'rule_id', 'secondary_exposures', 'version', 'value'],
+        ['1357702419', '665873859', '912212197', '1250100759', '1968468115', '999999999'],
+        ['userID', 'userID', 'userID', 'userID', 'userID', 'userID'],
+        ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'],
+        [[], [], [], [], [], []],
+        [3, 122, 10, 17, 5, 1],
+        [true, true, true, true, true, true]
+      ]],
+      [],
+      [[
+        1,
+        ['explicit_parameters', 'id_type', 'is_device_based', 'rule_id', 'secondary_exposures', 'undelegated_secondary_exposures', 'version', 'value'],
+        ['1402002035', '1648954249'],
+        [[], []],
+        ['ads_segment_id', 'userID'],
+        [false, false],
+        ['default', 'default'],
+        [[], []],
+        [[], []],
+        [63, 42],
+        [
+          {
+            enabled: true,
+            conversation_ads_hydration_enabled: true,
+            enable_image_gen_render_while_streaming: true,
+            multi_ad_navigation_enabled: true
+          },
+          {
+            suppress_ads: false,
+            suppress_upsell: false
+          }
+        ]
+      ]]
+    ]);
+
+    const bootstrapRaw = JSON.stringify({
+      statsigPayloadEncoding: 'columns-v1',
+      statsigPayload: buildColumnsPayload()
+    });
+    const columnsRaw = buildColumnsPayload();
+    const standardStatsigRaw = JSON.stringify({
+      feature_gates: {
+        '1357702419': { value: true },
+        '665873859': { value: true },
+        '912212197': { value: true },
+        '1250100759': { value: true },
+        '1968468115': { value: true },
+        '999999999': { value: true }
+      },
+      layer_configs: {
+        '1402002035': {
+          value: {
+            enabled: true,
+            conversation_ads_hydration_enabled: true,
+            enable_image_gen_render_while_streaming: true,
+            multi_ad_navigation_enabled: true
+          }
+        },
+        '1648954249': {
+          value: { suppress_ads: false }
+        }
+      }
+    });
+    const sseAdRaw = JSON.stringify({
+      type: 'ads',
+      placement_name: 'conversational_bottom',
+      visibility: { status: 'allowed' },
+      content: { ads_request_id: 'req-1', carousel_cards: [{ ad_data_token: 'tok-1' }] }
+    });
+
+    for (const host of ['chatgpt.com', 'www.chatgpt.com', 'notchatgpt.com', 'chatgpt.com.example']) {
+      const shouldDisable = host === 'chatgpt.com' || host === 'www.chatgpt.com';
+      const expectedAdFlag = !shouldDisable;
+
+      const { sandbox } = page(host, {
+        Response: class MockResponse {
+          constructor(body) { this._body = body; }
+          json() { return Promise.resolve(JSON.parse(this._body)); }
+        }
+      });
+
+      const result = vm.runInContext(`(async () => {
+        // Test 1: client-bootstrap + columns-v1 + reviver structuredClone bypass
+        const boot = JSON.parse(${JSON.stringify(bootstrapRaw)});
+        let captured;
+        JSON.parse(boot.statsigPayload, (k, v) => {
+          if (k === '') captured = JSON.parse(JSON.stringify(v));
+          return v;
+        });
+
+        // Test 2: direct JSON.parse(columnsV1Str, reviver)
+        let directCaptured;
+        JSON.parse(${JSON.stringify(columnsRaw)}, (k, v) => {
+          if (k === '') directCaptured = JSON.parse(JSON.stringify(v));
+          return v;
+        });
+
+        // Test 3: standard Statsig JSON via JSON.parse (with & without reviver) and Response.prototype.json
+        const stdNoReviver = JSON.parse(${JSON.stringify(standardStatsigRaw)});
+        let stdReviverCaptured;
+        JSON.parse(${JSON.stringify(standardStatsigRaw)}, (k, v) => {
+          if (k === '') stdReviverCaptured = JSON.parse(JSON.stringify(v));
+          return v;
+        });
+        const stdResp = await new Response(${JSON.stringify(standardStatsigRaw)}).json();
+
+        // Test 4: A5YA.c SSE reviver bypass MUST stay completely untouched
+        let extractedSse;
+        const dummy = {};
+        const sseRet = JSON.parse(${JSON.stringify(sseAdRaw)}, function(k, v) {
+          return k === '' && v && typeof v === 'object' && v.type === 'ads' ? (extractedSse = v, dummy) : v;
+        });
+        const sseObj = extractedSse ?? sseRet;
+
+        const gateValues = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+        const layerMap = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+
+        return {
+          bootGates: gateValues(captured[2][0]),
+          bootLayers: layerMap(captured[4][0]),
+          directGates: gateValues(directCaptured[2][0]),
+          directLayers: layerMap(directCaptured[4][0]),
+          stdNoReviver,
+          stdReviverCaptured,
+          stdResp,
+          sseObj
+        };
+      })()`, sandbox);
+
+      const resolved = await result;
+      for (const gateId of ['1357702419', '665873859', '912212197', '1250100759', '1968468115']) {
+        assert.strictEqual(resolved.bootGates[gateId], expectedAdFlag, `${host} boot gate ${gateId}`);
+        assert.strictEqual(resolved.directGates[gateId], expectedAdFlag, `${host} direct gate ${gateId}`);
+        assert.strictEqual(resolved.stdNoReviver.feature_gates[gateId].value, expectedAdFlag, `${host} stdNoReviver gate ${gateId}`);
+        assert.strictEqual(resolved.stdReviverCaptured.feature_gates[gateId].value, expectedAdFlag, `${host} stdReviver gate ${gateId}`);
+        assert.strictEqual(resolved.stdResp.feature_gates[gateId].value, expectedAdFlag, `${host} stdResp gate ${gateId}`);
+      }
+
+      assert.strictEqual(resolved.bootGates['999999999'], true, `${host} boot non-ad gate`);
+      assert.strictEqual(resolved.directGates['999999999'], true, `${host} direct non-ad gate`);
+      assert.strictEqual(resolved.stdNoReviver.feature_gates['999999999'].value, true, `${host} stdNoReviver non-ad gate`);
+      assert.strictEqual(resolved.stdResp.feature_gates['999999999'].value, true, `${host} stdResp non-ad gate`);
+
+      for (const flag of ['enabled', 'conversation_ads_hydration_enabled', 'enable_image_gen_render_while_streaming']) {
+        assert.strictEqual(resolved.bootLayers['1402002035'][flag], expectedAdFlag, `${host} boot layer ${flag}`);
+        assert.strictEqual(resolved.directLayers['1402002035'][flag], expectedAdFlag, `${host} direct layer ${flag}`);
+        assert.strictEqual(resolved.stdNoReviver.layer_configs['1402002035'].value[flag], expectedAdFlag, `${host} stdNoReviver layer ${flag}`);
+        assert.strictEqual(resolved.stdReviverCaptured.layer_configs['1402002035'].value[flag], expectedAdFlag, `${host} stdReviver layer ${flag}`);
+        assert.strictEqual(resolved.stdResp.layer_configs['1402002035'].value[flag], expectedAdFlag, `${host} stdResp layer ${flag}`);
+      }
+
+      assert.strictEqual(resolved.bootLayers['1402002035'].multi_ad_navigation_enabled, true, `${host} boot multi_ad_navigation_enabled`);
+      assert.strictEqual(resolved.bootLayers['1648954249'].suppress_ads, false, `${host} boot suppress_ads untouched`);
+      assert.strictEqual(resolved.stdNoReviver.layer_configs['1648954249'].value.suppress_ads, false, `${host} std suppress_ads untouched`);
+
+      assert.strictEqual(resolved.sseObj.visibility.status, 'allowed', `${host} SSE visibility.status untouched`);
+      assert.strictEqual(resolved.sseObj.content.carousel_cards.length, 1, `${host} SSE carousel_cards untouched`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
