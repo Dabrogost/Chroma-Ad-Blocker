@@ -1215,6 +1215,68 @@ async function rumbleFixture(browser, hostname, expectHidden = false) {
   }
 }
 
+async function pbsFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head><style>
+    .ClNjcG_episodes_tab:has([class*=sponsorship_unit__in_flow]):not(:has(div[data-google-query-id][style="display: none;"])) {
+      display: grid;
+      grid-template-columns: 1fr 300px;
+      gap: 64px;
+    }
+  </style></head><body>
+    <div id="episodes-tab" class="ClNjcG_episodes_tab">
+      <div id="episodes-list"><p>Episode 1</p></div>
+      <div id="inflow-ad" class="fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__in_flow" data-sentry-component="SponsorshipUnit" style="min-width:300px;min-height:279px">Ad</div>
+    </div>
+    <div id="billboard-unit" class="fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__full_width" data-sentry-component="SponsorshipUnit" style="min-width:970px;min-height:279px"><div id="billboard"></div>Billboard</div>
+    <div id="credits" class="sUywgG_sponsorship_text" data-sentry-component="SponsorshipText"><p>Funding provided by...</p></div>
+    <div id="help-row" class="f-EKcW_sponsorship_video_help_row"><button>Report a Problem</button></div>
+    <script>
+      window.__pbsReadDom = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        const tab = document.getElementById('episodes-tab');
+        const inflow = document.getElementById('inflow-ad');
+        const billboard = document.getElementById('billboard-unit');
+        return {
+          inflowHidden: isHidden(inflow),
+          billboardHidden: isHidden(billboard),
+          inflowHasClassAttr: inflow.hasAttribute('class'),
+          billboardHasClassAttr: billboard.hasAttribute('class'),
+          episodesGridActive: getComputedStyle(tab).display === 'grid',
+          creditsHidden: isHidden(document.getElementById('credits')),
+          helpRowHidden: isHidden(document.getElementById('help-row'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-pbs-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__pbsReadDom === "function"'), 'pbs fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__pbsReadDom(); return s.inflowHidden === true && s.inflowHasClassAttr === false; })()'),
+        'pbs SponsorshipUnit hidden and in-flow class stripped'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__pbsReadDom()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2455,6 +2517,52 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://rumble.com', tabId: -1
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://rumble.com`);
+    }
+  });
+
+  await t.test('PBS hides SponsorshipUnit slots, collapses in-flow ad grid column, and preserves VOD/Live/DRM playback', async () => {
+    for (const host of ['www.pbs.org', 'pbs.org']) {
+      const result = await pbsFixture(browser, host, true);
+      assert.deepEqual(result, {
+        inflowHidden: true,
+        billboardHidden: true,
+        inflowHasClassAttr: false,
+        billboardHasClassAttr: true,
+        episodesGridActive: false,
+        creditsHidden: false,
+        helpRowHidden: false
+      }, host);
+    }
+
+    const control = await pbsFixture(browser, 'pbs.org.example', false);
+    assert.deepEqual(control, {
+      inflowHidden: false,
+      billboardHidden: false,
+      inflowHasClassAttr: true,
+      billboardHasClassAttr: true,
+      episodesGridActive: true,
+      creditsHidden: false,
+      helpRowHidden: false
+    }, 'pbs.org.example');
+
+    const imaOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://imasdk.googleapis.com/js/sdkloader/ima3.js', type: 'script',
+      initiator: 'https://player.pbs.org', tabId: -1
+    })`);
+    assert.ok(imaOutcome.matchedRules.length > 0, 'expected imasdk.googleapis.com/js/sdkloader/ima3.js to match a block rule from https://player.pbs.org');
+
+    for (const [url, type] of [
+      ['https://vjs.zencdn.net/8.23.6/video.min.js', 'script'],
+      ['https://urs.pbs.org/redirect/test/p/pbs-cs/?format=jsonp', 'script'],
+      ['https://ga.pbs-video.pbs.org/p/pbs-cs/sid/test/playlist.m3u8', 'xmlhttprequest'],
+      ['https://wgvudt.lls.pbs.org/lls/wgvudt/wgvudt-hls-drm/hls-drm.m3u8', 'xmlhttprequest'],
+      ['https://proxy.drm.pbs.org/license/widevine/test-hls', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://player.pbs.org', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://player.pbs.org`);
     }
   });
 

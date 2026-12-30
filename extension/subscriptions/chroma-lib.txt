@@ -235,3 +235,12 @@ rumble.com##[data-zone-id].js-rac-desktop-container
 rumble.com##[data-zone-id].js-rac-tablet-container
 rumble.com##[data-zone-id].js-rac-mobile-container
 rumble.com##rum-rac-ad
+
+! PBS: hide empty GPT SponsorshipUnit containers (970x279 billboard,
+! 320x79 mobile banner, 300x279 in-flow rectangles) and strip the
+! hashed *_sponsorship_unit__in_flow class after hydration so Episodes,
+! Clips & Previews, Specials, and Collections tabs collapse their empty
+! 300px+64px right-hand ad grid column without touching SponsorshipText
+! credits, Report a Problem help rows, or player.pbs.org video playback.
+pbs.org##[data-sentry-component="SponsorshipUnit"]
+pbs.org##+js(remove-attr, class, [data-sentry-component="SponsorshipUnit"][class*="sponsorship_unit__in_flow"])

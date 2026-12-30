@@ -1860,6 +1860,127 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('PBS rules hide SponsorshipUnit slots and strip in-flow ad class without touching credits, SSR units, or player hosts', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const hideRule = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '[data-sentry-component="SponsorshipUnit"]' &&
+      rule.domains?.includes('pbs.org') &&
+      !rule.isException
+    );
+    assert.ok(hideRule, 'must hide [data-sentry-component="SponsorshipUnit"] on pbs.org');
+
+    const removeAttrRule = parsedList.scriptletRules.find(rule =>
+      rule.scriptlet === 'remove-attr' &&
+      rule.domains?.includes('pbs.org')
+    );
+    assert.ok(removeAttrRule, 'must include remove-attr scriptlet on pbs.org');
+    assert.deepStrictEqual(
+      plain(removeAttrRule.args),
+      ['class', '[data-sentry-component="SponsorshipUnit"][class*="sponsorship_unit__in_flow"]']
+    );
+
+    assert.ok(
+      !parsedList.scriptletRules.some(rule =>
+        rule.scriptlet === 'google-ima' &&
+        (rule.domains?.includes('pbs.org') || rule.domains?.includes('player.pbs.org'))
+      ),
+      'must not add google-ima stub on pbs.org or player.pbs.org'
+    );
+
+    for (const safeHost of [
+      'player.pbs.org',
+      'vjs.zencdn.net',
+      'ga.pbs-video.pbs.org',
+      'lls.pbs.org',
+      'proxy.drm.pbs.org',
+      'urs.pbs.org'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('pbs.org'))
+        ),
+        `must not block ${safeHost} on pbs.org`
+      );
+    }
+
+    const makeEl = (attrs) => {
+      const map = new Map(Object.entries(attrs));
+      return {
+        hasAttribute(name) { return map.has(name); },
+        getAttribute(name) { return map.has(name) ? map.get(name) : null; },
+        setAttribute(name, val) { map.set(name, String(val)); },
+        removeAttribute(name) { map.delete(name); }
+      };
+    };
+
+    const matchesTarget = (el, sel) => {
+      if (sel !== '[data-sentry-component="SponsorshipUnit"][class*="sponsorship_unit__in_flow"]') return false;
+      return el.getAttribute('data-sentry-component') === 'SponsorshipUnit' &&
+        String(el.getAttribute('class') || '').includes('sponsorship_unit__in_flow');
+    };
+
+    for (const host of ['pbs.org', 'www.pbs.org', 'notpbs.org', 'pbs.org.example']) {
+      const shouldProtect = host === 'pbs.org' || host === 'www.pbs.org';
+      const inFlowUnit = makeEl({
+        'data-sentry-component': 'SponsorshipUnit',
+        class: 'fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__in_flow'
+      });
+      const lateInFlowUnit = makeEl({
+        'data-sentry-component': 'SponsorshipUnit',
+        class: 'fSHMQW_sponsorship_unit'
+      });
+      const ssrBillboardUnit = makeEl({
+        'data-sentry-component': 'SponsorshipUnit',
+        class: 'fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__full_width'
+      });
+      const credits = makeEl({
+        'data-sentry-component': 'SponsorshipText',
+        class: 'sUywgG_sponsorship_text visible_above_sm'
+      });
+      const helpRow = makeEl({
+        class: 'f-EKcW_sponsorship_video_help_row sponsorship_row__top'
+      });
+      const allEls = [inFlowUnit, lateInFlowUnit, ssrBillboardUnit, credits, helpRow];
+
+      const observers = [];
+      const rafQueue = [];
+      const doc = {
+        documentElement: { nodeType: 1 },
+        querySelectorAll(sel) { return allEls.filter(el => matchesTarget(el, sel)); }
+      };
+      class MockObserver {
+        constructor(cb) { this.cb = cb; observers.push(this); }
+        observe() {}
+        disconnect() {}
+      }
+
+      page(host, {
+        document: doc,
+        MutationObserver: MockObserver,
+        requestAnimationFrame(cb) { rafQueue.push(cb); }
+      });
+
+      assert.strictEqual(inFlowUnit.hasAttribute('class'), !shouldProtect, `${host} initial in-flow unit`);
+      assert.strictEqual(lateInFlowUnit.hasAttribute('class'), true, `${host} pre-hydration unit untouched`);
+      assert.strictEqual(ssrBillboardUnit.hasAttribute('class'), true, `${host} SSR billboard unit untouched`);
+      assert.strictEqual(credits.hasAttribute('class'), true, `${host} SponsorshipText untouched`);
+      assert.strictEqual(helpRow.hasAttribute('class'), true, `${host} help row untouched`);
+
+      // Simulate post-hydration addition of *_sponsorship_unit__in_flow
+      lateInFlowUnit.setAttribute('class', 'fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__in_flow');
+      for (const obs of observers) obs.cb();
+      while (rafQueue.length > 0) rafQueue.shift()();
+
+      assert.strictEqual(lateInFlowUnit.hasAttribute('class'), !shouldProtect, `${host} late in-flow unit`);
+      assert.strictEqual(ssrBillboardUnit.hasAttribute('class'), true, `${host} SSR billboard still untouched`);
+      assert.strictEqual(credits.hasAttribute('class'), true, `${host} SponsorshipText still untouched`);
+      assert.strictEqual(helpRow.hasAttribute('class'), true, `${host} help row still untouched`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
