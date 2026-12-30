@@ -1048,6 +1048,173 @@ async function cbsFixture(browser, hostname) {
   }
 }
 
+async function rumbleFixture(browser, hostname, expectHidden = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const vodEmbedPayload = {
+    live: 0,
+    duration: 38,
+    u: { mp4: { url: 'https://hugh.cdn.rumble.cloud/video/test.mp4' } },
+    a: {
+      timeout: -1,
+      u: '3',
+      aden: [1, 0, 1],
+      ov: false,
+      ads: [{ timecode: 0, waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] }],
+      pause_ads_params: { zone: 469 }
+    }
+  };
+  const liveEmbedPayload = {
+    live: 2,
+    livestream_has_dvr: true,
+    u: { hls: { url: 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8' } },
+    a: {
+      timeout: -1,
+      u: '3',
+      ads: [{ timecode: 0 }],
+      ls_midroll: { waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] },
+      pause_ads_params: { zone: 469 }
+    }
+  };
+  const homepageClaimPayload = {
+    user: { logged_in: false },
+    data: {
+      kind: 'mixed_content',
+      items: [
+        { id: 1, title: 'Organic Video' },
+        { id: 2, title: 'Null Boosted', boosted: null },
+        {
+          id: 3,
+          title: 'Boosted Ad',
+          boosted: {
+            type: 1,
+            impression: 'https://d4.ads.rmbl.ws/i?tid=1',
+            asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/0e/ca/49776/3a/176470.jpg'
+          }
+        }
+      ]
+    }
+  };
+  const autoplayPayload = {
+    data: {
+      videos: [
+        { id: 10, boosted: { type: 1, impression: 'https://d4.ads.rmbl.ws/i?tid=2' } },
+        { id: 11, title: 'Related Organic' }
+      ]
+    }
+  };
+  const homepageLayoutPayload = {
+    data: {
+      sections: [
+        {
+          id: 'mixed_content',
+          kind: 'mixed_content',
+          params: null,
+          items: [
+            { id: 101, title: 'Organic Section Item' },
+            { id: 102, title: 'Null Boosted Section Item', boosted: null },
+            {
+              id: 103,
+              title: 'Inline Boosted Ad',
+              boosted: {
+                type: 1,
+                impression: 'https://d4.ads.rmbl.ws/i?tid=10',
+                asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/73/0b/50571/40/176474.jpg'
+              }
+            }
+          ]
+        },
+        { id: 'ad_block', kind: 'ad_block', params: { desktop_zone_id: 40, mobile_zone_id: 41 } },
+        {
+          id: 'mixed_content:2',
+          kind: 'mixed_content',
+          params: null,
+          items: [
+            { id: 201, title: 'Second Organic Item' },
+            {
+              id: 202,
+              title: 'Second Inline Boosted Ad',
+              boosted: {
+                type: 1,
+                impression: 'https://d4.ads.rmbl.ws/i?tid=11',
+                asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/2f/2d/50118/74/176364.jpg'
+              }
+            }
+          ]
+        },
+        { id: 'shorts_videos', kind: 'shorts', params: null, items: [] }
+      ]
+    }
+  };
+  const html = `<!doctype html><html><head></head><body>
+    <div id="organic-video"><p>Video content</p></div>
+    <div id="rac-desc-desktop" class="js-rac-desktop-container h-[90px]" data-zone-id="12" data-section="description">Ad</div>
+    <div id="rac-desc-tablet" class="js-rac-tablet-container h-[280px]" data-zone-id="13" data-section="description">Ad</div>
+    <div id="rac-desc-mobile" class="js-rac-mobile-container h-[280px]" data-zone-id="13" data-section="description">Ad</div>
+    <rum-rac-ad id="rac-home-banner" desktop-zone="40" mobile-zone="41">Ad</rum-rac-ad>
+    <script>
+      (async () => {
+        const vod = JSON.parse(${JSON.stringify(JSON.stringify(vodEmbedPayload))});
+        const live = JSON.parse(${JSON.stringify(JSON.stringify(liveEmbedPayload))});
+        const claim = await new Response(${JSON.stringify(JSON.stringify(homepageClaimPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const autoplay = await new Response(${JSON.stringify(JSON.stringify(autoplayPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const layout = await new Response(${JSON.stringify(JSON.stringify(homepageLayoutPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        const readDom = () => ({
+          racDesktopHidden: isHidden(document.getElementById('rac-desc-desktop')),
+          racTabletHidden: isHidden(document.getElementById('rac-desc-tablet')),
+          racMobileHidden: isHidden(document.getElementById('rac-desc-mobile')),
+          racHomeBannerHidden: isHidden(document.getElementById('rac-home-banner')),
+          organicHidden: isHidden(document.getElementById('organic-video'))
+        });
+        window.__rumbleData = {
+          vodHasAds: Object.prototype.hasOwnProperty.call(vod.a, 'ads'),
+          vodHasPauseAds: Object.prototype.hasOwnProperty.call(vod.a, 'pause_ads_params'),
+          vodHasSettingsU: vod.a.u === '3',
+          vodHasStream: vod.u.mp4.url === 'https://hugh.cdn.rumble.cloud/video/test.mp4',
+          liveHasAds: Object.prototype.hasOwnProperty.call(live.a, 'ads'),
+          liveHasMidroll: Object.prototype.hasOwnProperty.call(live.a, 'ls_midroll'),
+          liveHasPauseAds: Object.prototype.hasOwnProperty.call(live.a, 'pause_ads_params'),
+          liveHasStream: live.u.hls.url === 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8',
+          claimItemIds: claim.data.items.map(i => i.id),
+          autoplayVideoIds: autoplay.data.videos.map(v => v.id),
+          layoutSectionIds: layout.data.sections.map(s => s.id),
+          layoutInlineItemIds: layout.data.sections.flatMap(s => (s.items || []).map(i => i.id))
+        };
+        window.__rumbleReadDom = readDom;
+      })();
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-rumble-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__rumbleReadDom === "function"'), 'rumble fixture ready');
+    if (expectHidden) {
+      await waitFor(() => evaluate(cdp, page.sessionId, 'window.__rumbleReadDom().racDesktopHidden === true'), 'rumble RAC banner hidden');
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, '({ ...window.__rumbleData, ...window.__rumbleReadDom() })');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2204,6 +2371,90 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://sports.yahoo.com', tabId: -1
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://sports.yahoo.com`);
+    }
+  });
+
+  await t.test('Rumble prunes embedJS/feed RAC ads, hides empty RAC slots, and scopes rac/creatives block', async () => {
+    for (const host of ['rumble.com', 'www.rumble.com']) {
+      const result = await rumbleFixture(browser, host, true);
+      assert.deepEqual(result, {
+        vodHasAds: false,
+        vodHasPauseAds: false,
+        vodHasSettingsU: true,
+        vodHasStream: true,
+        liveHasAds: false,
+        liveHasMidroll: false,
+        liveHasPauseAds: false,
+        liveHasStream: true,
+        claimItemIds: [1, 2],
+        autoplayVideoIds: [11],
+        layoutSectionIds: ['mixed_content', 'mixed_content:2', 'shorts_videos'],
+        layoutInlineItemIds: [101, 102, 201],
+        racDesktopHidden: true,
+        racTabletHidden: true,
+        racMobileHidden: true,
+        racHomeBannerHidden: true,
+        organicHidden: false
+      }, host);
+    }
+
+    const control = await rumbleFixture(browser, 'rumble.com.example', false);
+    assert.deepEqual(control, {
+      vodHasAds: true,
+      vodHasPauseAds: true,
+      vodHasSettingsU: true,
+      vodHasStream: true,
+      liveHasAds: true,
+      liveHasMidroll: true,
+      liveHasPauseAds: true,
+      liveHasStream: true,
+      claimItemIds: [1, 2, 3],
+      autoplayVideoIds: [10, 11],
+      layoutSectionIds: ['mixed_content', 'ad_block', 'mixed_content:2', 'shorts_videos'],
+      layoutInlineItemIds: [101, 102, 103, 201, 202],
+      racDesktopHidden: false,
+      racTabletHidden: false,
+      racMobileHidden: false,
+      racHomeBannerHidden: false,
+      organicHidden: false
+    }, 'rumble.com.example');
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    for (const [url, type] of [
+      ['https://hugh.cdn.rumble.cloud/rac/creatives/0e/ca/49776/3a/176470.jpg', 'image'],
+      ['https://hugh.cdn.rumble.cloud/rac/creatives/8e/44/6775/00/158405.3963569.mp4', 'media']
+    ]) {
+      const blocked = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://rumble.com', tabId: -1
+      })`);
+      assert.ok(
+        blocked.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for ${url} from https://rumble.com`
+      );
+
+      const other = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://example.com', tabId: -1
+      })`);
+      assert.ok(
+        !other.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected no dynamic block for ${url} from https://example.com`
+      );
+    }
+
+    for (const [url, type] of [
+      ['https://hugh.cdn.rumble.cloud/video/fww1/25/s8/2/K/2/b/q/K2bqB.caa.mp4', 'media'],
+      ['https://hugh.cdn.rumble.cloud/live/v13wgnv6/live-hls/wl1d-bepj/chunklist_720p_i0_DVR.m3u8', 'xmlhttprequest'],
+      ['https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://rumble.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://rumble.com`);
     }
   });
 

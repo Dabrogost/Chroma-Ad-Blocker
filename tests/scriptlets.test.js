@@ -1636,6 +1636,230 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Rumble rules prune embedJS/feed RAC ads, block rac/creatives, and hide empty RAC banner slots', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const blockRacCreatives = parsedList.networkRules.find(
+      rule => rule.condition?.urlFilter === '||hugh.cdn.rumble.cloud/rac/creatives/'
+    );
+    assert.ok(blockRacCreatives, 'must block ||hugh.cdn.rumble.cloud/rac/creatives/');
+    assert.strictEqual(blockRacCreatives.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockRacCreatives.condition?.initiatorDomains), ['rumble.com']);
+
+    for (const safePattern of [
+      'hugh.cdn.rumble.cloud/video/',
+      'hugh.cdn.rumble.cloud/live/',
+      'hugh.cdn.rumble.cloud/s/',
+      'rumble.com/live-hls-dvr/',
+      'rumble.com/hls-vod/',
+      'global.ketchcdn.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('rumble.com'))
+        ),
+        `must not block ${safePattern} on rumble.com`
+      );
+    }
+
+    const cosmeticSelectors = parsedList.cosmeticRules
+      .filter(rule => rule.domains?.includes('rumble.com') && !rule.isException)
+      .map(rule => rule.selector);
+    for (const sel of [
+      '[data-zone-id].js-rac-desktop-container',
+      '[data-zone-id].js-rac-tablet-container',
+      '[data-zone-id].js-rac-mobile-container',
+      'rum-rac-ad'
+    ]) {
+      assert.ok(cosmeticSelectors.includes(sel), `must hide ${sel} on rumble.com`);
+    }
+
+    const vodEmbedPayload = {
+      live: 0,
+      duration: 38,
+      u: { mp4: { url: 'https://hugh.cdn.rumble.cloud/video/test.mp4' } },
+      a: {
+        timeout: -1,
+        u: '3',
+        aden: [1, 0, 1],
+        ov: false,
+        ads: [{ timecode: 0, waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] }],
+        pause_ads_params: { zone: 469 }
+      }
+    };
+    const expectedVodEmbedPruned = {
+      live: 0,
+      duration: 38,
+      u: { mp4: { url: 'https://hugh.cdn.rumble.cloud/video/test.mp4' } },
+      a: { timeout: -1, u: '3', aden: [1, 0, 1], ov: false }
+    };
+
+    const liveEmbedPayload = {
+      live: 2,
+      livestream_has_dvr: true,
+      u: { hls: { url: 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8' } },
+      a: {
+        timeout: -1,
+        u: '3',
+        ads: [{ timecode: 0 }],
+        ls_midroll: { waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] },
+        pause_ads_params: { zone: 469 }
+      }
+    };
+    const expectedLiveEmbedPruned = {
+      live: 2,
+      livestream_has_dvr: true,
+      u: { hls: { url: 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8' } },
+      a: { timeout: -1, u: '3' }
+    };
+
+    const homepageClaimPayload = {
+      user: { logged_in: false },
+      data: {
+        kind: 'mixed_content',
+        items: [
+          { id: 1, title: 'Organic Video' },
+          { id: 2, title: 'Null Boosted', boosted: null },
+          {
+            id: 3,
+            title: 'Boosted Ad',
+            boosted: {
+              type: 1,
+              impression: 'https://d4.ads.rmbl.ws/i?tid=1',
+              asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/0e/ca/49776/3a/176470.jpg'
+            }
+          }
+        ]
+      }
+    };
+    const expectedHomepageClaimPruned = {
+      user: { logged_in: false },
+      data: {
+        kind: 'mixed_content',
+        items: [
+          { id: 1, title: 'Organic Video' },
+          { id: 2, title: 'Null Boosted', boosted: null }
+        ]
+      }
+    };
+
+    const autoplayPayload = {
+      data: {
+        videos: [
+          { id: 10, boosted: { type: 1, impression: 'https://d4.ads.rmbl.ws/i?tid=2' } },
+          { id: 11, title: 'Related Organic' }
+        ]
+      }
+    };
+    const expectedAutoplayPruned = {
+      data: {
+        videos: [{ id: 11, title: 'Related Organic' }]
+      }
+    };
+
+    const homepageLayoutPayload = {
+      data: {
+        sections: [
+          {
+            id: 'mixed_content',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 101, title: 'Organic Section Item' },
+              { id: 102, title: 'Null Boosted Section Item', boosted: null },
+              {
+                id: 103,
+                title: 'Inline Boosted Ad',
+                boosted: {
+                  type: 1,
+                  impression: 'https://d4.ads.rmbl.ws/i?tid=10',
+                  asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/73/0b/50571/40/176474.jpg'
+                }
+              }
+            ]
+          },
+          { id: 'ad_block', kind: 'ad_block', params: { desktop_zone_id: 40, mobile_zone_id: 41 } },
+          {
+            id: 'mixed_content:2',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 201, title: 'Second Organic Item' },
+              {
+                id: 202,
+                title: 'Second Inline Boosted Ad',
+                boosted: {
+                  type: 1,
+                  impression: 'https://d4.ads.rmbl.ws/i?tid=11',
+                  asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/2f/2d/50118/74/176364.jpg'
+                }
+              }
+            ]
+          },
+          { id: 'shorts_videos', kind: 'shorts', params: null, items: [] }
+        ]
+      }
+    };
+    const expectedHomepageLayoutPruned = {
+      data: {
+        sections: [
+          {
+            id: 'mixed_content',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 101, title: 'Organic Section Item' },
+              { id: 102, title: 'Null Boosted Section Item', boosted: null }
+            ]
+          },
+          {
+            id: 'mixed_content:2',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 201, title: 'Second Organic Item' }
+            ]
+          },
+          { id: 'shorts_videos', kind: 'shorts', params: null, items: [] }
+        ]
+      }
+    };
+
+    for (const host of ['rumble.com', 'www.rumble.com', 'notrumble.com', 'rumble.com.example']) {
+      const shouldPrune = host === 'rumble.com' || host === 'www.rumble.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      for (const [label, before, after] of [
+        ['embedJS VOD', vodEmbedPayload, expectedVodEmbedPruned],
+        ['embedJS Live', liveEmbedPayload, expectedLiveEmbedPruned],
+        ['homepage/claim', homepageClaimPayload, expectedHomepageClaimPruned],
+        ['video.autoplay', autoplayPayload, expectedAutoplayPruned],
+        ['homepage/layout', homepageLayoutPayload, expectedHomepageLayoutPruned]
+      ]) {
+        sandbox.input = JSON.stringify(before);
+        assert.deepStrictEqual(
+          plain(vm.runInContext('JSON.parse(input)', sandbox)),
+          shouldPrune ? after : before,
+          `${host} JSON.parse ${label}`
+        );
+
+        sandbox.rawPayload = before;
+        const viaResponse = await vm.runInContext('new Response(rawPayload).json()', sandbox);
+        assert.deepStrictEqual(
+          plain(viaResponse),
+          shouldPrune ? after : before,
+          `${host} Response.json ${label}`
+        );
+      }
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

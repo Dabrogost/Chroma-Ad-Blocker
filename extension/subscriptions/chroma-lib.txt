@@ -220,3 +220,18 @@ yahoo.com##+js(rmnt, script, /self\.__next_s[\s\S]*ad-shield-container/)
 yahoo.com##+js(acs, fetch, /s\.yimg\.com\/du\/site\/|__benjiAdblockTimings/)
 yahoo.com##+js(acs, document.createElement, /s\.yimg\.com\/du\/site\/|__benjiAdblockTimings/)
 ||s.yimg.com/du/site/$script,domain=yahoo.com
+
+! Rumble: prune pre-roll/mid-roll/pause ad configs from embedJS/u3/ (keeping
+! the `a` settings object and VOD/Live stream sources intact), splice Boosted
+! native RAC ad cards out of /-api/homepage/claim (data.items),
+! /-api/homepage/layout (data.sections[].items), and
+! /service.php?name=video.autoplay (data.videos), and remove the homepage
+! ad_block section from /-api/homepage/layout (data.sections). Block Rumble Ad
+! Center creatives on hugh.cdn.rumble.cloud/rac/creatives/ (preserving /video/,
+! /live/, and /s/) and collapse fixed-height empty RAC banner slots.
+rumble.com##+js(json-prune, a.ads a.ls_midroll a.pause_ads_params data.items.[-].boosted.impression data.sections.[].items.[-].boosted.impression data.videos.[-].boosted.impression data.sections.[-].params.desktop_zone_id)
+||hugh.cdn.rumble.cloud/rac/creatives/$domain=rumble.com
+rumble.com##[data-zone-id].js-rac-desktop-container
+rumble.com##[data-zone-id].js-rac-tablet-container
+rumble.com##[data-zone-id].js-rac-mobile-container
+rumble.com##rum-rac-ad
