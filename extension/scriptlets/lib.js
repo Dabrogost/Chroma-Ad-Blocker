@@ -954,6 +954,44 @@ export function removeAttr(args) {
 
 
 /**
+ * set-attr(selector, attr, value)
+ * Sets a safe DOM attribute on matching elements immediately and via MutationObserver.
+ * Rejects event-handler and executable/navigation attributes for safety.
+ */
+export function setAttr(args) {
+  const selector = args[0];
+  const attr = args[1];
+  const value = args[2] !== undefined ? String(args[2]) : '';
+  if (!selector || !attr) return;
+  if (/^on/i.test(attr) || /^(?:src|srcdoc|href|xlink:href|action|formaction|integrity|nonce|style)$/i.test(attr)) {
+    return;
+  }
+
+  const apply = () => {
+    try {
+      document.querySelectorAll(selector).forEach(el => {
+        if (el.getAttribute(attr) !== value) {
+          el.setAttribute(attr, value);
+        }
+      });
+    } catch (e) {}
+  };
+
+  apply();
+
+  if (typeof MutationObserver !== 'function') return;
+  try {
+    new MutationObserver(apply).observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [attr]
+    });
+  } catch (e) {}
+}
+
+
+/**
  * Clears matching node text, including parser-inserted inline ad scripts.
  * Like uBO's rmnt, mutation handling must run before the parser executes the
  * script; deferring to an animation frame or removing the node is too late.
@@ -3546,6 +3584,7 @@ export const SCRIPTLET_MAP = new Map([
   ['rc',                      removeClass], // uBlock alias
   ['remove-attr',             removeAttr],
   ['ra',                      removeAttr], // uBlock alias
+  ['set-attr',                setAttr],
   ['remove-node-text',        removeNodeText],
   ['rmnt',                    removeNodeText], // uBlock alias
   ['prevent-addEventListener', preventAddEventListener],

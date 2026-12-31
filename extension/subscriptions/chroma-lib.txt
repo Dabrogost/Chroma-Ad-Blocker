@@ -437,3 +437,20 @@ fandom.com##.fandom-ad-label
 fandom.com###rail-boxad-wrapper
 fandom.com##fandom-ad
 fandom.com##fandom-video-ad
+
+! GameSpot: set data-ads-disabled="1" on JW Player video-embed blocks before
+! DOMContentLoaded so gamespot-blocks-video-embed skips <fandom-video-ad> and
+! window.fandomAds.cmd (which deadlocks on player-loading when GPT/Prebid are
+! blocked), and JW placement embed.js skips googima pre-rolls cleanly. Block
+! Fandom Odyssey/IntentIQ/Morpheus ad scripts and hide empty display wrappers
+! without touching JW Player CDNs, YouTube embeds, OneTrust, or GameSpot assets.
+gamespot.com##+js(set-attr, .wp-block-gamespot-blocks-video-embed[data-player-type="jw"], data-ads-disabled, 1)
+||wikia.nocookie.net/fandom-ae-assets/odyssey/$script,domain=gamespot.com
+||wikia.nocookie.net/fandom-ae-assets/intentiq/$script,domain=gamespot.com
+||wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/$script,domain=gamespot.com
+gamespot.com##.fandom-ad-wrapper
+gamespot.com##.fandom-ad-placeholder
+gamespot.com##.fandom-ad-sticky-container
+gamespot.com##.fandom-ad-label
+gamespot.com##fandom-ad
+gamespot.com##fandom-video-ad

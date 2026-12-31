@@ -3465,6 +3465,125 @@ test('bundled site rules in Chrome', async (t) => {
     }
   });
 
+  await t.test('GameSpot sets data-ads-disabled="1" on JW blocks so player boots without fandomAds deadlock and blocks Odyssey/IntentIQ/Morpheus', async () => {
+    const cdp = browser.cdp;
+    const runGameSpotFixture = async (hostname, expectProtected) => {
+      const page = await createPage(cdp, 'about:blank');
+      const html = `<!doctype html><html><head></head><body>
+        <div id="sticky-top" class="fandom-ad-sticky-container">Top Ad</div>
+        <div id="ad-wrap" class="fandom-ad-wrapper">Ad Wrap</div>
+        <fandom-ad id="top_leaderboard"></fandom-ad>
+        <fandom-video-ad id="featured-ad"></fandom-video-ad>
+        <div id="jw-embed" class="video-embed-block wp-block-gamespot-blocks-video-embed" data-player-type="jw" data-jw-id="FJmpOepi" data-ads-disabled="0">
+          <div class="video-embed-container"></div>
+        </div>
+        <div id="yt-embed" class="video-embed-block wp-block-gamespot-blocks-video-embed" data-player-type="youtube" data-youtube-id="BwYNNQJO-AE" data-ads-disabled="0"></div>
+        <article id="gs-article">GameSpot Video Article</article>
+        <script>
+          window.__gsJwBootedAdFree = false;
+          window.__gsAppReady = false;
+          document.addEventListener('DOMContentLoaded', () => {
+            const jw = document.getElementById('jw-embed');
+            if (jw.getAttribute('data-ads-disabled') === '1') {
+              jw.classList.add('player-ready');
+              window.__gsJwBootedAdFree = true;
+            } else {
+              jw.classList.add('player-loading');
+              const adEl = document.createElement('fandom-video-ad');
+              adEl.id = 'featured';
+              jw.appendChild(adEl);
+            }
+            window.__gsAppReady = true;
+          });
+          window.__gsReadState = () => {
+            const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+            const jw = document.getElementById('jw-embed');
+            const yt = document.getElementById('yt-embed');
+            return {
+              jwAdsDisabled: jw ? jw.getAttribute('data-ads-disabled') : null,
+              ytAdsDisabled: yt ? yt.getAttribute('data-ads-disabled') : null,
+              jwBootedAdFree: window.__gsJwBootedAdFree === true,
+              stickyHidden: isHidden(document.getElementById('sticky-top')),
+              adWrapHidden: isHidden(document.getElementById('ad-wrap')),
+              fandomAdHidden: isHidden(document.getElementById('top_leaderboard')),
+              fandomVideoAdHidden: isHidden(document.getElementById('featured-ad')),
+              jwHidden: isHidden(jw),
+              articleHidden: isHidden(document.getElementById('gs-article'))
+            };
+          };
+        </script>
+      </body></html>`;
+      const removeListener = cdp.on('Fetch.requestPaused', event => {
+        cdp.send('Fetch.fulfillRequest', {
+          requestId: event.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+          body: Buffer.from(html).toString('base64')
+        }, page.sessionId).catch(() => {});
+      }, page.sessionId);
+      try {
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+        await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-gamespot-fixture` }, page.sessionId);
+        await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__gsReadState === "function" && window.__gsAppReady === true'), 'gamespot fixture ready');
+        if (expectProtected) {
+          await waitFor(() => evaluate(cdp, page.sessionId, '(() => { const s = window.__gsReadState(); return s.stickyHidden && s.adWrapHidden && s.fandomAdHidden && s.fandomVideoAdHidden && s.jwAdsDisabled === "1"; })()'), 'gamespot wrappers hidden and jw ad-free');
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        return await evaluate(cdp, page.sessionId, 'window.__gsReadState()');
+      } finally {
+        removeListener();
+        await closeTarget(cdp, page.targetId);
+      }
+    };
+
+    const protectedState = await runGameSpotFixture('www.gamespot.com', true);
+    assert.deepEqual(protectedState, {
+      jwAdsDisabled: '1',
+      ytAdsDisabled: '0',
+      jwBootedAdFree: true,
+      stickyHidden: true,
+      adWrapHidden: true,
+      fandomAdHidden: true,
+      fandomVideoAdHidden: true,
+      jwHidden: false,
+      articleHidden: false
+    }, 'www.gamespot.com');
+
+    const controlState = await runGameSpotFixture('www.gamespot.com.example', false);
+    assert.equal(controlState.jwAdsDisabled, '0', 'gamespot control jwAdsDisabled');
+    assert.equal(controlState.jwBootedAdFree, false, 'gamespot control jwBootedAdFree');
+    assert.equal(controlState.articleHidden, false, 'gamespot control articleHidden');
+
+    for (const [url, type] of [
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/odyssey/prebid/production/main.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/odyssey/ad-engine/production/main.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/intentiq/6.258/IIQUniversalID.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/prod/morpheus-video-engine.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.gamespot.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://www.gamespot.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://cdn.jwplayer.com/v2/sites/Dpojs0uI/placements/CiKkjJ76/embed.js', 'script'],
+      ['https://ssl.p.jwpcdn.com/player/v/8.51.22/jwplayer.core.controls.js', 'script'],
+      ['https://videos-cloudfront-usp.jwpsrv.com/test/manifest.ism/manifest.m3u8', 'xmlhttprequest'],
+      ['https://cdn.jwplayer.com/v2/sites/Dpojs0uI/media/FJmpOepi/playback.json?page_domain=www.gamespot.com', 'xmlhttprequest'],
+      ['https://www.youtube.com/embed/BwYNNQJO-AE?feature=oembed', 'sub_frame'],
+      ['https://cdn.cookielaw.org/scripttemplates/otSDKStub.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.gamespot.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://www.gamespot.com`);
+    }
+  });
+
   await t.test('Recipe blogs neutralize Raptive/Ad-Shield loaders, preserve body.adthrive-* and recipe cards, and hide ad slots without MAIN bridge', async () => {
     const cdp = browser.cdp;
     const runRecipeFixture = async (hostname, extraHtml) => {

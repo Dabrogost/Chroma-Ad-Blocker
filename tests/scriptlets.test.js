@@ -2696,6 +2696,113 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('setAttr sets safe attributes immediately and on mutations while rejecting dangerous attributes', () => {
+    const libCode = fs.readFileSync(path.join(__dirname, '../extension/scriptlets/lib.js'), 'utf8')
+      .replace(/^export /gm, '');
+    const attrMap = new Map([['data-ads-disabled', '0']]);
+    const el = {
+      getAttribute: k => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => { attrMap.set(k, String(v)); }
+    };
+    let observerCb = null;
+    const observed = [];
+    const sandbox = {
+      document: {
+        querySelectorAll: sel => (sel === '.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]' ? [el] : [])
+      },
+      MutationObserver: class {
+        constructor(cb) { observerCb = cb; }
+        observe(target, opts) { observed.push({ target, opts }); }
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(`${libCode}
+      setAttr(['.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]', 'data-ads-disabled', '1']);
+      for (const bad of ['onload', 'onerror', 'ONCLICK', 'src', 'srcdoc', 'href', 'xlink:href', 'action', 'formaction', 'integrity', 'nonce', 'style']) {
+        setAttr(['.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]', bad, 'bad-value']);
+      }
+    `, sandbox);
+
+    assert.strictEqual(el.getAttribute('data-ads-disabled'), '1', 'must set safe attribute immediately');
+    assert.strictEqual(observed.length, 1, 'must only attach observer for safe attribute');
+    assert.strictEqual(observed[0].target, sandbox.document);
+    assert.deepEqual(observed[0].opts.attributeFilter, ['data-ads-disabled']);
+    for (const bad of ['onload', 'onerror', 'ONCLICK', 'src', 'srcdoc', 'href', 'xlink:href', 'action', 'formaction', 'integrity', 'nonce', 'style']) {
+      assert.strictEqual(el.getAttribute(bad), null, `must reject dangerous attribute ${bad}`);
+    }
+
+    attrMap.set('data-ads-disabled', '0');
+    observerCb();
+    assert.strictEqual(el.getAttribute('data-ads-disabled'), '1', 'must re-apply on MutationObserver callback');
+  });
+
+  await t.test('GameSpot rules set data-ads-disabled="1" on JW blocks, block Odyssey/IntentIQ/Morpheus, hide display wrappers, and preserve JW Player/YouTube', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const gsScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('gamespot.com'));
+    assert.strictEqual(gsScriptlets.length, 1, 'must have 1 gamespot.com scriptlet rule');
+    const setAttrRule = gsScriptlets[0];
+    assert.strictEqual(setAttrRule.scriptlet, 'set-attr');
+    assert.deepEqual(plain(setAttrRule.args), [
+      '.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]',
+      'data-ads-disabled',
+      '1'
+    ]);
+
+    for (const expectedFilter of [
+      '||wikia.nocookie.net/fandom-ae-assets/odyssey/',
+      '||wikia.nocookie.net/fandom-ae-assets/intentiq/',
+      '||wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/'
+    ]) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('gamespot.com')
+      ), `must block ${expectedFilter} on gamespot.com`);
+    }
+
+    for (const safeHost of ['cdn.jwplayer.com', 'ssl.p.jwpcdn.com', 'videos-cloudfront-usp.jwpsrv.com', 'assets-jpcust.jwpsrv.com', 'youtube.com', 'cdn.cookielaw.org', 'www.gamespot.com']) {
+      assert.ok(!parsedList.networkRules.some(r =>
+        String(r.condition?.urlFilter || '').includes(safeHost) &&
+        (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('gamespot.com'))
+      ), `must not block ${safeHost} on gamespot.com`);
+    }
+
+    for (const selector of [
+      '.fandom-ad-wrapper',
+      '.fandom-ad-placeholder',
+      '.fandom-ad-sticky-container',
+      '.fandom-ad-label',
+      'fandom-ad',
+      'fandom-video-ad'
+    ]) {
+      assert.ok(parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('gamespot.com') && !r.isException),
+        `must hide ${selector} on gamespot.com`);
+    }
+
+    for (const host of ['www.gamespot.com', 'gamespot.com.example']) {
+      const shouldSet = host === 'www.gamespot.com';
+      const makeEmbed = (playerType) => {
+        const attrs = { 'data-player-type': playerType, 'data-ads-disabled': '0' };
+        return {
+          getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+          setAttribute: (k, v) => { attrs[k] = String(v); }
+        };
+      };
+      const jwEl = makeEmbed('jw');
+      const ytEl = makeEmbed('youtube');
+      page(host, {
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: {
+          querySelectorAll: sel => (sel === '.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]' ? [jwEl] : [])
+        }
+      });
+      assert.strictEqual(jwEl.getAttribute('data-ads-disabled'), shouldSet ? '1' : '0', `JW block on ${host}`);
+      assert.strictEqual(ytEl.getAttribute('data-ads-disabled'), '0', `YouTube block untouched on ${host}`);
+    }
+  });
+
   await t.test('Recipe rules migrate all 21 domains cleanly without hiding body.adthrive-* or recipe cards', () => {
     const parsedList = parser.parseList(fs.readFileSync(
       path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
@@ -4597,6 +4704,7 @@ test('persistent observer scriptlets', async (t) => {
       ['hideUpward', ['.ad-slot', 'div']],
       ['removeClass', ['noscroll']],
       ['removeAttr', ['disabled']],
+      ['setAttr', ['div', 'data-test', '1']],
       ['replaceNodeText', ['#text', 'a', 'b']]
     ]) {
       const win = makeWindow();
@@ -4612,7 +4720,7 @@ test('persistent observer scriptlets', async (t) => {
       runScriptlet(name, args, win);
     }
 
-    assert.strictEqual(observedTargets.length, 6);
+    assert.strictEqual(observedTargets.length, 7);
     assert.ok(observedTargets.every(entry => entry.target === doc));
   });
 });
