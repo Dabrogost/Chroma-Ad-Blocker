@@ -1585,6 +1585,92 @@ async function opggFixture(browser, hostname, expectProtected = false) {
   }
 }
 
+async function uggFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      window.__adShieldRan = false;
+      window.__freestarAdbRan = false;
+      window.__uggAppReady = false;
+    </script>
+    <script data-cfasync="false" nowprocket>
+      (() => {
+        const Collectors = { HTMLIFrameElement_contentWindow: () => 1 };
+        const safeKey = '__sa_' + window.btoa(location.href);
+        window[safeKey] = Collectors;
+        window.__as_ready_resolve = [];
+        window.__adShieldRan = true;
+      })();
+    </script>
+    <script data-cfasync="false">
+      (() => {
+        const u = '/u-gg.json';
+        const s = document.createElement('style');
+        s.dataset.u = u;
+        try { localStorage.setItem('fs.adb', '1'); } catch (_) {}
+        window.__freestarAdbRan = true;
+      })();
+    </script>
+    <script>
+      window.__REACTN_PRELOADED_STATE__ = { language: 'en_US' };
+      window.__ordinaryBtoa = window.btoa('ugg');
+      window.__ordinaryDiv = document.createElement('div').tagName;
+      window.__uggAppReady = true;
+    </script>
+  </head><body>
+    <div id="ad-rail" data-ad-unit="u-gg_left_rail">Ad</div>
+    <div id="house-ad" data-house-ad="left-rail">House</div>
+    <div id="sticky-footer" class="fs-sticky-footer">Sticky</div>
+    <div id="oop-flex" name="u-gg_oop-flex">OOP</div>
+    <div id="primis-box" data-primis-wrapper="1">Primis</div>
+    <div id="tier-list">Tier List Content</div>
+    <script>
+      window.__uggReadState = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        return {
+          adShieldRan: window.__adShieldRan === true,
+          freestarAdbRan: window.__freestarAdbRan === true,
+          ssrStateOk: window.__uggAppReady === true && window.__REACTN_PRELOADED_STATE__?.language === 'en_US',
+          ordinaryBtoa: window.__ordinaryBtoa,
+          ordinaryDiv: window.__ordinaryDiv,
+          adRailHidden: isHidden(document.getElementById('ad-rail')),
+          houseAdHidden: isHidden(document.getElementById('house-ad')),
+          stickyHidden: isHidden(document.getElementById('sticky-footer')),
+          oopHidden: isHidden(document.getElementById('oop-flex')),
+          primisHidden: isHidden(document.getElementById('primis-box')),
+          tierListHidden: isHidden(document.getElementById('tier-list'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-ugg-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__uggReadState === "function" && window.__uggAppReady === true'), 'ugg fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__uggReadState(); return s.adRailHidden && s.houseAdHidden && s.stickyHidden && s.oopHidden && s.primisHidden; })()'),
+        'ugg ad slots hidden'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__uggReadState()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -3091,6 +3177,66 @@ test('bundled site rules in Chrome', async (t) => {
 
     const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
       url: 'https://js.opgg.beer/', type: 'script',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('U.GG stops Ad-Shield and Freestar inline recovery without breaking SSR/app scripts, blocks rotating recovery hosts, and hides ad slots', async () => {
+    const protectedState = await uggFixture(browser, 'u.gg', true);
+    assert.deepEqual(protectedState, {
+      adShieldRan: false,
+      freestarAdbRan: false,
+      ssrStateOk: true,
+      ordinaryBtoa: 'dWdn',
+      ordinaryDiv: 'DIV',
+      adRailHidden: true,
+      houseAdHidden: true,
+      stickyHidden: true,
+      oopHidden: true,
+      primisHidden: true,
+      tierListHidden: false
+    }, 'u.gg');
+
+    const controlState = await uggFixture(browser, 'u.gg.example', false);
+    assert.equal(controlState.adShieldRan, true, 'u.gg.example adShieldRan');
+    assert.equal(controlState.freestarAdbRan, true, 'u.gg.example freestarAdbRan');
+    assert.equal(controlState.ssrStateOk, true, 'u.gg.example ssrStateOk');
+    assert.equal(controlState.tierListHidden, false, 'u.gg.example tierListHidden');
+
+    for (const [url, type] of [
+      ['https://4.stg.coal.bestborder.biz/session/1lg/62m/q97/u.gg/ijk/test', 'script'],
+      ['https://html-load.cc/zvkt2/test.js', 'script'],
+      ['https://lamp.quietmaple.info/test.js', 'script'],
+      ['https://chap.quietmaple.mobi/test.js', 'script'],
+      ['https://king.modesthill.info/test.js', 'script'],
+      ['https://config.site-config.com/u-gg.json', 'xmlhttprequest'],
+      ['https://config.frfigures.com/u-gg.json', 'xmlhttprequest'],
+      ['https://site-config.com/v2/abr', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://u.gg', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://u.gg`);
+    }
+
+    for (const [url, type] of [
+      ['https://static-bigbrain.u.gg/lol/static/js/main.219e6c9e3547f4909752.js', 'script'],
+      ['https://stats2.u.gg/lol/1.5/champion_ranking/world/16_24/ranked_solo_5x5/emerald_plus/1.5.0.json', 'xmlhttprequest'],
+      ['https://u.gg/api', 'xmlhttprequest'],
+      ['https://auth.u.gg/api', 'xmlhttprequest'],
+      ['https://wp-prod.bigbrain.gg/graphql', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://u.gg', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://u.gg`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://4.stg.coal.bestborder.biz/session/test.js', type: 'script',
       initiator: 'https://example.com', tabId: -1
     })`);
     assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');

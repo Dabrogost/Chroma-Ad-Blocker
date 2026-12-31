@@ -279,3 +279,32 @@ soundcloud.com###div-gpt-ad-interstitial
 ||opgg.beer^$domain=op.gg
 op.gg##[data-opgg-ad-slot]
 op.gg##[data-reviq-sticky-ad]
+
+! U.GG: clear and synchronously abort both Ad-Shield (Collectors /
+! __as_ready_resolve / html-load.cc / coal.bestborder.biz) and Freestar
+! anti-adblock recovery (fs.adb / /u-gg.json / /v2/abr) inline <head>
+! scripts before prototype prehooking or modal injection, without touching
+! __REACTN_PRELOADED_STATE__, __SSR_DATA__, static-bigbrain.u.gg,
+! stats2.u.gg, or u.gg/api. Block rotating Ad-Shield and Freestar recovery
+! domains and collapse empty ad slots while keeping flex-1 rail layout
+! spacers intact.
+u.gg##+js(rmnt, script, /const Collectors=\{HTMLIFrameElement_contentWindow:|__as_ready_resolve/)
+u.gg##+js(rmnt, script, /localStorage\.setItem\("fs\.adb"|\/u-gg\.json[\s\S]*\/v2\/abr/)
+u.gg##+js(acs, btoa, /HTMLIFrameElement_contentWindow|__as_ready_resolve/)
+u.gg##+js(acs, document.createElement, /HTMLIFrameElement_contentWindow|__as_ready_resolve|fs\.adb|\/u-gg\.json/)
+u.gg##+js(acs, atob, /HTMLIFrameElement_contentWindow|__as_ready_resolve|fs\.adb|\/u-gg\.json/)
+||html-load.cc^$domain=u.gg
+||bestborder.biz^$domain=u.gg
+||quietmaple.info^$domain=u.gg
+||quietmaple.mobi^$domain=u.gg
+||modesthill.info^$domain=u.gg
+||config.config-factory.com^$domain=u.gg
+||config.content-settings.com^$domain=u.gg
+||config.site-config.com^$domain=u.gg
+||config.frfigures.com^$domain=u.gg
+||site-config.com/v2/abr$domain=u.gg
+u.gg##[data-ad-unit^="u-gg_"]
+u.gg##[data-house-ad]
+u.gg##.fs-sticky-footer
+u.gg###oop-flex
+u.gg##[data-primis-wrapper]

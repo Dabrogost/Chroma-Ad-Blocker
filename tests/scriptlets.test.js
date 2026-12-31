@@ -2269,6 +2269,111 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('U.GG rules neutralize Ad-Shield and Freestar inline recovery without breaking ordinary scripts or core hosts', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const uggScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('u.gg'));
+    assert.strictEqual(uggScriptlets.length, 5, 'must have 5 u.gg scriptlet rules');
+    assert.ok(uggScriptlets.some(r => r.scriptlet === 'rmnt' && r.args[0] === 'script' && r.args[1].includes('Collectors')));
+    assert.ok(uggScriptlets.some(r => r.scriptlet === 'rmnt' && r.args[0] === 'script' && r.args[1].includes('fs\\.adb')));
+    for (const prop of ['btoa', 'document.createElement', 'atob']) {
+      assert.ok(uggScriptlets.some(r => r.scriptlet === 'acs' && r.args[0] === prop), `must include acs trap for ${prop}`);
+    }
+
+    for (const expectedFilter of [
+      '||html-load.cc^',
+      '||bestborder.biz^',
+      '||quietmaple.info^',
+      '||quietmaple.mobi^',
+      '||modesthill.info^',
+      '||config.config-factory.com^',
+      '||config.content-settings.com^',
+      '||config.site-config.com^',
+      '||config.frfigures.com^',
+      '||site-config.com/v2/abr'
+    ]) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('u.gg')
+      );
+      assert.ok(rule, `must block ${expectedFilter} on u.gg`);
+    }
+
+    for (const selector of ['[data-ad-unit^="u-gg_"]', '[data-house-ad]', '.fs-sticky-footer', '#oop-flex', '[data-primis-wrapper]']) {
+      assert.ok(
+        parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('u.gg') && !r.isException),
+        `must hide ${selector} on u.gg`
+      );
+    }
+
+    for (const safeHost of ['static-bigbrain.u.gg', 'static.bigbrain.gg', 'stats2.u.gg', 'wp-prod.bigbrain.gg', 'auth.u.gg', 'u.gg/api']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('u.gg'))
+        ),
+        `must not block ${safeHost} on u.gg`
+      );
+    }
+
+    for (const host of ['u.gg', 'www.u.gg', 'notu.gg', 'u.gg.example']) {
+      const shouldAbort = host === 'u.gg' || host === 'www.u.gg';
+      const currentScript = { src: '', textContent: '' };
+      const { sandbox } = page(host, {
+        btoa: (s) => Buffer.from(String(s)).toString('base64'),
+        atob: (s) => Buffer.from(String(s), 'base64').toString('utf8'),
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: {
+          documentElement: { nodeType: 1 },
+          readyState: 'loading',
+          currentScript,
+          createElement: (tag) => ({ tagName: String(tag).toUpperCase() }),
+          createTreeWalker: () => ({ nextNode: () => null }),
+          querySelectorAll: () => [],
+          addEventListener() {}
+        }
+      });
+
+      const runInline = (code, body) => {
+        currentScript.textContent = code;
+        try {
+          body();
+          return true;
+        } catch (err) {
+          if (err && err.name === 'ReferenceError') return false;
+          throw err;
+        }
+      };
+
+      const adShieldCode = 'const Collectors={HTMLIFrameElement_contentWindow:()=>1}; const k="__sa_"+window.btoa(location.href); window.__as_ready_resolve=[]; atob("aHRtbC1sb2FkLmNj");';
+      const adShieldCompleted = runInline(adShieldCode, () => {
+        sandbox.btoa('https://u.gg/');
+        sandbox.__as_ready_resolve = [];
+        sandbox.atob('aHRtbC1sb2FkLmNj');
+      });
+      assert.strictEqual(adShieldCompleted, !shouldAbort, `${host} Ad-Shield inline script`);
+      assert.strictEqual(Array.isArray(sandbox.__as_ready_resolve), !shouldAbort, `${host} __as_ready_resolve`);
+
+      const freestarCode = 'localStorage.setItem("fs.adb","1"); document.createElement("style"); fetch("https://config.site-config.com/u-gg.json");';
+      const freestarCompleted = runInline(freestarCode, () => {
+        sandbox.document.createElement('style');
+      });
+      assert.strictEqual(freestarCompleted, !shouldAbort, `${host} Freestar recovery inline script`);
+
+      const ordinaryCode = 'window.__REACTN_PRELOADED_STATE__ = {}; window.btoa("ok"); document.createElement("div"); window.atob("b2s=");';
+      const ordinaryCompleted = runInline(ordinaryCode, () => {
+        sandbox.__REACTN_PRELOADED_STATE__ = {};
+        assert.strictEqual(sandbox.btoa('ok'), 'b2s=');
+        assert.strictEqual(sandbox.document.createElement('div').tagName, 'DIV');
+        assert.strictEqual(sandbox.atob('b2s='), 'ok');
+      });
+      assert.strictEqual(ordinaryCompleted, true, `${host} ordinary SSR/app script must succeed`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
