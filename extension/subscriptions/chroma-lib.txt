@@ -404,3 +404,36 @@ pcgamer.com##.sponsored-post--placeholder
 pcgamer.com##.jw-flag-floating
 pcgamer.com###ad-unit-1
 pcgamer.com###ad-unit-2
+
+! Fandom: clear Ad-Shield v3 proxy bootstrapper before execution (avoiding acs
+! inside its try/catch, which falls through to report.error-report.com/modal),
+! strip Tag 2 onload/onerror handlers before DNR-blocked loader triggers them,
+! block rotating Ad-Shield proxy/fallback domains plus Fandom Odyssey ad/prebid/
+! identity/IntentIQ and Morpheus video-ad assets (preserving Rubik fonts under
+! static.wikia.nocookie.net/fandom-ae-assets/fonts/, MediaWiki assets,
+! scriptlr.wikia.nocookie.net utility widgets, auth/services/discussions, and
+! OneTrust CMP), and hide empty ad wrappers.
+fandom.com##+js(rmnt, script, /HTMLIFrameElement_contentWindow|window\.adshield|error-report\.com\/modal|html-load\.com/, stay, 1)
+fandom.com##+js(remove-attr, onload onerror, script[data-sdk][data-cfasync="false"][nowprocket], asap)
+fandom.com##+js(remove-attr, onload onerror, script[src*="html-load.com"], asap)
+fandom.com##+js(prevent-innerhtml-clear)
+fandom.com##+js(release-scroll-lock)
+||usefullilac.com^$domain=fandom.com
+||html-load.com^$domain=fandom.com
+||content-loader.com^$domain=fandom.com
+||wikia.nocookie.net/fandom-ae-assets/odyssey/$script,domain=fandom.com
+||wikia.nocookie.net/fandom-ae-assets/intentiq/$script,domain=fandom.com
+||wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/$script,domain=fandom.com
+||ats-wrapper.privacymanager.io^$domain=fandom.com
+||cdn.hadronid.net^$domain=fandom.com
+||static.anonm.io^$domain=fandom.com
+||sli.fandom.com^$domain=fandom.com
+||cds.connatix.com^$domain=fandom.com
+fandom.com##.top_leaderboard-odyssey-wrapper
+fandom.com##.fandom-ad-wrapper
+fandom.com##.fandom-ad-placeholder
+fandom.com##.fandom-ad-sticky-container
+fandom.com##.fandom-ad-label
+fandom.com###rail-boxad-wrapper
+fandom.com##fandom-ad
+fandom.com##fandom-video-ad

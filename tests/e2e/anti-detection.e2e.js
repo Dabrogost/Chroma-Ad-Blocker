@@ -3339,6 +3339,132 @@ test('bundled site rules in Chrome', async (t) => {
     }
   });
 
+  await t.test('Fandom clears Ad-Shield v3 proxy bootstrapper, strips Tag 2 handlers, blocks Odyssey/Morpheus/recovery, and hides ad wrappers', async () => {
+    const cdp = browser.cdp;
+    const runFandomFixture = async (hostname, expectProtected) => {
+      const page = await createPage(cdp, 'about:blank');
+      const html = `<!doctype html><html><head>
+        <script data-cfasync="false" nowprocket>
+          (() => {
+            var i = { HTMLIFrameElement_contentWindow: () => null };
+            var E = "html-load.com";
+            var m = "https://report.error-report.com/modal?domain=" + E;
+            if (window.adshield && !window.adshield.isAdBlockerDetected) return m;
+            window.__fandomAdShieldRan = Boolean(i && m);
+          })();
+        </script>
+        <script id="fandom-tag2" data-sdk="wp-ls/di-v3-hb3b-1798552936260" data-cfasync="false" nowprocket onload="window.__fandomTag2HandlerRan = true" onerror="window.__fandomTag2HandlerRan = true"></script>
+        <script>
+          window.RLCONF = { wgPageName: 'House_of_the_Dragon', wgTitle: 'House of the Dragon' };
+          window.__fandomWikiReady = true;
+        </script>
+      </head><body>
+        <div id="top-lb-wrap" class="top_leaderboard-odyssey-wrapper">Top Leaderboard</div>
+        <div id="ad-wrap" class="fandom-ad-wrapper">Ad Wrapper</div>
+        <div id="rail-boxad-wrapper">Rail Boxad</div>
+        <fandom-ad id="top_leaderboard"></fandom-ad>
+        <fandom-video-ad id="incontent_player"></fandom-video-ad>
+        <div id="mw-content-text">House of the Dragon wiki article content</div>
+        <script>
+          window.__fandomReadState = () => {
+            const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+            const tag2 = document.getElementById('fandom-tag2');
+            return {
+              adShieldRan: window.__fandomAdShieldRan === true,
+              tag2HasOnload: Boolean(tag2 && tag2.hasAttribute('onload')),
+              tag2HasOnerror: Boolean(tag2 && tag2.hasAttribute('onerror')),
+              wikiReady: window.__fandomWikiReady === true,
+              topLbHidden: isHidden(document.getElementById('top-lb-wrap')),
+              adWrapHidden: isHidden(document.getElementById('ad-wrap')),
+              railBoxHidden: isHidden(document.getElementById('rail-boxad-wrapper')),
+              fandomAdHidden: isHidden(document.getElementById('top_leaderboard')),
+              fandomVideoAdHidden: isHidden(document.getElementById('incontent_player')),
+              contentHidden: isHidden(document.getElementById('mw-content-text'))
+            };
+          };
+        </script>
+      </body></html>`;
+      const removeListener = cdp.on('Fetch.requestPaused', event => {
+        cdp.send('Fetch.fulfillRequest', {
+          requestId: event.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+          body: Buffer.from(html).toString('base64')
+        }, page.sessionId).catch(() => {});
+      }, page.sessionId);
+      try {
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+        await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-fandom-fixture` }, page.sessionId);
+        await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__fandomReadState === "function" && window.__fandomWikiReady === true'), 'fandom fixture ready');
+        if (expectProtected) {
+          await waitFor(() => evaluate(cdp, page.sessionId, '(() => { const s = window.__fandomReadState(); return s.topLbHidden && s.adWrapHidden && s.railBoxHidden && s.fandomAdHidden && s.fandomVideoAdHidden && !s.tag2HasOnload && !s.tag2HasOnerror; })()'), 'fandom slots hidden and tag2 stripped');
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        return await evaluate(cdp, page.sessionId, 'window.__fandomReadState()');
+      } finally {
+        removeListener();
+        await closeTarget(cdp, page.targetId);
+      }
+    };
+
+    const protectedState = await runFandomFixture('gameofthrones.fandom.com', true);
+    assert.deepEqual(protectedState, {
+      adShieldRan: false,
+      tag2HasOnload: false,
+      tag2HasOnerror: false,
+      wikiReady: true,
+      topLbHidden: true,
+      adWrapHidden: true,
+      railBoxHidden: true,
+      fandomAdHidden: true,
+      fandomVideoAdHidden: true,
+      contentHidden: false
+    }, 'gameofthrones.fandom.com');
+
+    const controlState = await runFandomFixture('gameofthrones.fandom.com.example', false);
+    assert.equal(controlState.adShieldRan, true, 'fandom control adShieldRan');
+    assert.equal(controlState.wikiReady, true, 'fandom control wikiReady');
+    assert.equal(controlState.contentHidden, false, 'fandom control contentHidden');
+
+    for (const [url, type] of [
+      ['https://taro.usefullilac.com/lh59r/Wle5dh/btoh8/9b-X77T-bd0c4bbc.js', 'script'],
+      ['https://0.stg.taro.usefullilac.com/blog/jer/ubj/gameofthrones.fandom.com/cfk/test', 'xmlhttprequest'],
+      ['https://html-load.com/lh59r/test.js', 'script'],
+      ['https://fb.content-loader.com/lh59r/test.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/odyssey/ad-engine/production/main.js', 'script'],
+      ['https://static.wikia.nocookie.net/fandom-ae-assets/odyssey/host/production/main.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/intentiq/6.258/IIQUniversalID.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/prod/morpheus-video-engine.js', 'script'],
+      ['https://ats-wrapper.privacymanager.io/ats-modules/test/ats.js', 'script'],
+      ['https://cdn.hadronid.net/hadron.js', 'script'],
+      ['https://static.anonm.io/light/check3pc.html', 'sub_frame'],
+      ['https://sli.fandom.com/baker?dtstmp=1', 'image'],
+      ['https://cds.connatix.com/p/plugins/connatix.omsdk.session.client.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://gameofthrones.fandom.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://gameofthrones.fandom.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://static.wikia.nocookie.net/fandom-ae-assets/fonts/rubik/v23_new/font.woff2', 'font'],
+      ['https://static.wikia.nocookie.net/silversurfer/prod/latest/sdk.js', 'script'],
+      ['https://scriptlr.wikia.nocookie.net/utility-framework/fandentity-game-of-thrones/2.5.11/main.js', 'script'],
+      ['https://gameofthrones.fandom.com/wikia.php?controller=DiscussionThread&method=getFeaturedOrPopularThreads', 'xmlhttprequest'],
+      ['https://services.fandom.com/icbm/api/config?app=fandomdesktop&compact=true', 'xmlhttprequest'],
+      ['https://cdn.cookielaw.org/scripttemplates/otSDKStub.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://gameofthrones.fandom.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://gameofthrones.fandom.com`);
+    }
+  });
+
   await t.test('Recipe blogs neutralize Raptive/Ad-Shield loaders, preserve body.adthrive-* and recipe cards, and hide ad slots without MAIN bridge', async () => {
     const cdp = browser.cdp;
     const runRecipeFixture = async (hostname, extraHtml) => {

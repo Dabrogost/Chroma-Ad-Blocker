@@ -2544,6 +2544,158 @@ test('bundled anti-detection rules', async (t) => {
     assert.strictEqual(sandbox.disableBordeaux, true, 'disableBordeaux constant must be true on www.pcgamer.com');
   });
 
+  await t.test('Fandom rules clear Ad-Shield v3 proxy bootstrapper, strip Tag 2 handlers, block Odyssey/Morpheus/recovery, and preserve wiki assets', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const fandomScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('fandom.com'));
+    assert.strictEqual(fandomScriptlets.length, 5, 'must have 5 fandom.com scriptlet rules');
+    const rmntRule = fandomScriptlets.find(r => r.scriptlet === 'rmnt' && r.args[0] === 'script');
+    assert.ok(rmntRule, 'must include rmnt rule for Fandom Ad-Shield Tag 1');
+    assert.strictEqual(rmntRule.args[2], 'stay', 'Fandom rmnt must use stay mode');
+    assert.strictEqual(rmntRule.args[3], '1', 'Fandom rmnt must pass stay=1');
+    assert.ok(fandomScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[data-sdk][data-cfasync="false"][nowprocket]' &&
+      r.args[2] === 'asap'
+    ));
+    assert.ok(fandomScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[src*="html-load.com"]' &&
+      r.args[2] === 'asap'
+    ));
+    assert.ok(fandomScriptlets.some(r => r.scriptlet === 'prevent-innerhtml-clear'));
+    assert.ok(fandomScriptlets.some(r => r.scriptlet === 'release-scroll-lock'));
+    assert.ok(!fandomScriptlets.some(r => r.scriptlet === 'acs'),
+      'must not use acs on fandom.com (Ad-Shield Tag 1 catch falls through to error-report modal)');
+
+    for (const expectedFilter of [
+      '||usefullilac.com^',
+      '||html-load.com^',
+      '||content-loader.com^',
+      '||wikia.nocookie.net/fandom-ae-assets/odyssey/',
+      '||wikia.nocookie.net/fandom-ae-assets/intentiq/',
+      '||wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/',
+      '||ats-wrapper.privacymanager.io^',
+      '||cdn.hadronid.net^',
+      '||static.anonm.io^',
+      '||sli.fandom.com^',
+      '||cds.connatix.com^'
+    ]) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('fandom.com')
+      ), `must block ${expectedFilter} on fandom.com`);
+    }
+
+    for (const safeHost of [
+      'static.wikia.nocookie.net/fandom-ae-assets/fonts/',
+      'scriptlr.wikia.nocookie.net',
+      'auth.fandom.com',
+      'services.fandom.com',
+      'cdn.cookielaw.org',
+      'dev.fandom.com'
+    ]) {
+      assert.ok(!parsedList.networkRules.some(r =>
+        String(r.condition?.urlFilter || '').includes(safeHost) &&
+        (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('fandom.com'))
+      ), `must not block ${safeHost} on fandom.com`);
+    }
+
+    for (const selector of [
+      '.top_leaderboard-odyssey-wrapper',
+      '.fandom-ad-wrapper',
+      '.fandom-ad-placeholder',
+      '.fandom-ad-sticky-container',
+      '.fandom-ad-label',
+      '#rail-boxad-wrapper',
+      'fandom-ad',
+      'fandom-video-ad'
+    ]) {
+      assert.ok(parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('fandom.com') && !r.isException),
+        `must hide ${selector} on fandom.com`);
+    }
+
+    const match = rmntRule.args[1].match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
+    assert.ok(match, 'Fandom rmnt pattern must be a valid regex literal');
+    const rmntRe = new RegExp(match[1], match[2]);
+    const tag1Sample = '(()=>{var e="_1tfc3nk0itwqdy1ugt9t4";var i={HTMLIFrameElement_contentWindow:()=>Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,"contentWindow")};var E="html-load.com";let t="https://report.error-report.com/modal?error="+E;window.adshield&&!window.adshield.isAdBlockerDetected;})()';
+    const mwSample = 'document.documentElement.className="client-js";RLCONF={"wgPageName":"House_of_the_Dragon","wgTitle":"House of the Dragon"};';
+    assert.ok(rmntRe.test(tag1Sample), 'Fandom rmnt regex must match Ad-Shield v3 Tag 1');
+    assert.ok(!rmntRe.test(mwSample), 'Fandom rmnt regex must not match MediaWiki RLCONF script');
+
+    for (const host of ['gameofthrones.fandom.com', 'fandom.com.example']) {
+      const shouldRun = host === 'gameofthrones.fandom.com';
+      const makeScript = (text, attrs = {}) => {
+        const attrMap = { ...attrs };
+        const handlers = { onload: attrs.onload ?? null, onerror: attrs.onerror ?? null };
+        const el = {
+          nodeType: 1,
+          tagName: 'SCRIPT',
+          nodeName: 'SCRIPT',
+          textContent: text,
+          get onload() { return handlers.onload; },
+          set onload(v) { handlers.onload = v; },
+          get onerror() { return handlers.onerror; },
+          set onerror(v) { handlers.onerror = v; },
+          hasAttribute: name => Object.prototype.hasOwnProperty.call(attrMap, name),
+          getAttribute: name => attrMap[name] ?? null,
+          removeAttribute: name => { delete attrMap[name]; },
+          matches(selector) {
+            if (selector === 'script[data-sdk][data-cfasync="false"][nowprocket]') {
+              return el.hasAttribute('data-sdk') && el.getAttribute('data-cfasync') === 'false' && el.hasAttribute('nowprocket');
+            }
+            if (selector === 'script[src*="html-load.com"]') {
+              return String(el.getAttribute('src') || '').includes('html-load.com');
+            }
+            return selector === 'script';
+          }
+        };
+        return el;
+      };
+      const tag1 = makeScript(tag1Sample, { 'data-cfasync': 'false', nowprocket: '' });
+      const tag2 = makeScript('', {
+        'data-sdk': 'wp-ls/di-v3-hb3b-1798552936260',
+        'data-cfasync': 'false',
+        nowprocket: '',
+        onload: 'OdKJhPWuuzaBE(event)',
+        onerror: 'OdKJhPWuuzaBE(event)'
+      });
+      const wikiScript = makeScript(mwSample);
+      const nodes = [tag1, tag2, wikiScript];
+      const doc = {
+        documentElement: { nodeType: 1, style: { overflow: '', overflowY: '', removeProperty() {} } },
+        readyState: 'loading',
+        currentScript: null,
+        createTreeWalker: () => {
+          let i = 0;
+          return { nextNode: () => nodes[i++] || null };
+        },
+        querySelectorAll: selector => nodes.filter(n => n.matches(selector)),
+        addEventListener() {}
+      };
+      class MockElement {
+        get innerHTML() { return this._html || ''; }
+        set innerHTML(v) { this._html = v; }
+        remove() {}
+        replaceChildren() {}
+      }
+      page(host, {
+        Element: MockElement,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: doc
+      });
+      assert.strictEqual(tag1.textContent, shouldRun ? '' : tag1Sample, `Tag 1 text on ${host}`);
+      assert.strictEqual(tag2.hasAttribute('onload'), !shouldRun, `Tag 2 onload on ${host}`);
+      assert.strictEqual(tag2.hasAttribute('onerror'), !shouldRun, `Tag 2 onerror on ${host}`);
+      assert.strictEqual(wikiScript.textContent, mwSample, `MediaWiki RLCONF intact on ${host}`);
+    }
+  });
+
   await t.test('Recipe rules migrate all 21 domains cleanly without hiding body.adthrive-* or recipe cards', () => {
     const parsedList = parser.parseList(fs.readFileSync(
       path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
