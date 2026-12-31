@@ -1048,6 +1048,629 @@ async function cbsFixture(browser, hostname) {
   }
 }
 
+async function rumbleFixture(browser, hostname, expectHidden = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const vodEmbedPayload = {
+    live: 0,
+    duration: 38,
+    u: { mp4: { url: 'https://hugh.cdn.rumble.cloud/video/test.mp4' } },
+    a: {
+      timeout: -1,
+      u: '3',
+      aden: [1, 0, 1],
+      ov: false,
+      ads: [{ timecode: 0, waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] }],
+      pause_ads_params: { zone: 469 }
+    }
+  };
+  const liveEmbedPayload = {
+    live: 2,
+    livestream_has_dvr: true,
+    u: { hls: { url: 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8' } },
+    a: {
+      timeout: -1,
+      u: '3',
+      ads: [{ timecode: 0 }],
+      ls_midroll: { waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] },
+      pause_ads_params: { zone: 469 }
+    }
+  };
+  const homepageClaimPayload = {
+    user: { logged_in: false },
+    data: {
+      kind: 'mixed_content',
+      items: [
+        { id: 1, title: 'Organic Video' },
+        { id: 2, title: 'Null Boosted', boosted: null },
+        {
+          id: 3,
+          title: 'Boosted Ad',
+          boosted: {
+            type: 1,
+            impression: 'https://d4.ads.rmbl.ws/i?tid=1',
+            asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/0e/ca/49776/3a/176470.jpg'
+          }
+        }
+      ]
+    }
+  };
+  const autoplayPayload = {
+    data: {
+      videos: [
+        { id: 10, boosted: { type: 1, impression: 'https://d4.ads.rmbl.ws/i?tid=2' } },
+        { id: 11, title: 'Related Organic' }
+      ]
+    }
+  };
+  const homepageLayoutPayload = {
+    data: {
+      sections: [
+        {
+          id: 'mixed_content',
+          kind: 'mixed_content',
+          params: null,
+          items: [
+            { id: 101, title: 'Organic Section Item' },
+            { id: 102, title: 'Null Boosted Section Item', boosted: null },
+            {
+              id: 103,
+              title: 'Inline Boosted Ad',
+              boosted: {
+                type: 1,
+                impression: 'https://d4.ads.rmbl.ws/i?tid=10',
+                asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/73/0b/50571/40/176474.jpg'
+              }
+            }
+          ]
+        },
+        { id: 'ad_block', kind: 'ad_block', params: { desktop_zone_id: 40, mobile_zone_id: 41 } },
+        {
+          id: 'mixed_content:2',
+          kind: 'mixed_content',
+          params: null,
+          items: [
+            { id: 201, title: 'Second Organic Item' },
+            {
+              id: 202,
+              title: 'Second Inline Boosted Ad',
+              boosted: {
+                type: 1,
+                impression: 'https://d4.ads.rmbl.ws/i?tid=11',
+                asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/2f/2d/50118/74/176364.jpg'
+              }
+            }
+          ]
+        },
+        { id: 'shorts_videos', kind: 'shorts', params: null, items: [] }
+      ]
+    }
+  };
+  const html = `<!doctype html><html><head></head><body>
+    <div id="organic-video"><p>Video content</p></div>
+    <div id="rac-desc-desktop" class="js-rac-desktop-container h-[90px]" data-zone-id="12" data-section="description">Ad</div>
+    <div id="rac-desc-tablet" class="js-rac-tablet-container h-[280px]" data-zone-id="13" data-section="description">Ad</div>
+    <div id="rac-desc-mobile" class="js-rac-mobile-container h-[280px]" data-zone-id="13" data-section="description">Ad</div>
+    <rum-rac-ad id="rac-home-banner" desktop-zone="40" mobile-zone="41">Ad</rum-rac-ad>
+    <script>
+      (async () => {
+        const vod = JSON.parse(${JSON.stringify(JSON.stringify(vodEmbedPayload))});
+        const live = JSON.parse(${JSON.stringify(JSON.stringify(liveEmbedPayload))});
+        const claim = await new Response(${JSON.stringify(JSON.stringify(homepageClaimPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const autoplay = await new Response(${JSON.stringify(JSON.stringify(autoplayPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const layout = await new Response(${JSON.stringify(JSON.stringify(homepageLayoutPayload))}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        const readDom = () => ({
+          racDesktopHidden: isHidden(document.getElementById('rac-desc-desktop')),
+          racTabletHidden: isHidden(document.getElementById('rac-desc-tablet')),
+          racMobileHidden: isHidden(document.getElementById('rac-desc-mobile')),
+          racHomeBannerHidden: isHidden(document.getElementById('rac-home-banner')),
+          organicHidden: isHidden(document.getElementById('organic-video'))
+        });
+        window.__rumbleData = {
+          vodHasAds: Object.prototype.hasOwnProperty.call(vod.a, 'ads'),
+          vodHasPauseAds: Object.prototype.hasOwnProperty.call(vod.a, 'pause_ads_params'),
+          vodHasSettingsU: vod.a.u === '3',
+          vodHasStream: vod.u.mp4.url === 'https://hugh.cdn.rumble.cloud/video/test.mp4',
+          liveHasAds: Object.prototype.hasOwnProperty.call(live.a, 'ads'),
+          liveHasMidroll: Object.prototype.hasOwnProperty.call(live.a, 'ls_midroll'),
+          liveHasPauseAds: Object.prototype.hasOwnProperty.call(live.a, 'pause_ads_params'),
+          liveHasStream: live.u.hls.url === 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8',
+          claimItemIds: claim.data.items.map(i => i.id),
+          autoplayVideoIds: autoplay.data.videos.map(v => v.id),
+          layoutSectionIds: layout.data.sections.map(s => s.id),
+          layoutInlineItemIds: layout.data.sections.flatMap(s => (s.items || []).map(i => i.id))
+        };
+        window.__rumbleReadDom = readDom;
+      })();
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-rumble-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__rumbleReadDom === "function"'), 'rumble fixture ready');
+    if (expectHidden) {
+      await waitFor(() => evaluate(cdp, page.sessionId, 'window.__rumbleReadDom().racDesktopHidden === true'), 'rumble RAC banner hidden');
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, '({ ...window.__rumbleData, ...window.__rumbleReadDom() })');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function pbsFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head><style>
+    .ClNjcG_episodes_tab:has([class*=sponsorship_unit__in_flow]):not(:has(div[data-google-query-id][style="display: none;"])) {
+      display: grid;
+      grid-template-columns: 1fr 300px;
+      gap: 64px;
+    }
+  </style></head><body>
+    <div id="episodes-tab" class="ClNjcG_episodes_tab">
+      <div id="episodes-list"><p>Episode 1</p></div>
+      <div id="inflow-ad" class="fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__in_flow" data-sentry-component="SponsorshipUnit" style="min-width:300px;min-height:279px">Ad</div>
+    </div>
+    <div id="billboard-unit" class="fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__full_width" data-sentry-component="SponsorshipUnit" style="min-width:970px;min-height:279px"><div id="billboard"></div>Billboard</div>
+    <div id="credits" class="sUywgG_sponsorship_text" data-sentry-component="SponsorshipText"><p>Funding provided by...</p></div>
+    <div id="help-row" class="f-EKcW_sponsorship_video_help_row"><button>Report a Problem</button></div>
+    <script>
+      window.__pbsReadDom = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        const tab = document.getElementById('episodes-tab');
+        const inflow = document.getElementById('inflow-ad');
+        const billboard = document.getElementById('billboard-unit');
+        return {
+          inflowHidden: isHidden(inflow),
+          billboardHidden: isHidden(billboard),
+          inflowHasClassAttr: inflow.hasAttribute('class'),
+          billboardHasClassAttr: billboard.hasAttribute('class'),
+          episodesGridActive: getComputedStyle(tab).display === 'grid',
+          creditsHidden: isHidden(document.getElementById('credits')),
+          helpRowHidden: isHidden(document.getElementById('help-row'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-pbs-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__pbsReadDom === "function"'), 'pbs fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__pbsReadDom(); return s.inflowHidden === true && s.inflowHasClassAttr === false; })()'),
+        'pbs SponsorshipUnit hidden and in-flow class stripped'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__pbsReadDom()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function chatgptFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const columnsPayload = JSON.stringify([
+    'statsig-columns-v1',
+    { time: 1798613718838, has_updates: true, hash_used: 'djb2' },
+    [[
+      1,
+      ['id_type', 'rule_id', 'secondary_exposures', 'version', 'value'],
+      ['1357702419', '665873859', '912212197', '1250100759', '1968468115', '999999999'],
+      ['userID', 'userID', 'userID', 'userID', 'userID', 'userID'],
+      ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'],
+      [[], [], [], [], [], []],
+      [3, 122, 10, 17, 5, 1],
+      [true, true, true, true, true, true]
+    ]],
+    [],
+    [[
+      1,
+      ['explicit_parameters', 'id_type', 'is_device_based', 'rule_id', 'secondary_exposures', 'undelegated_secondary_exposures', 'version', 'value'],
+      ['1402002035', '1648954249'],
+      [[], []],
+      ['ads_segment_id', 'userID'],
+      [false, false],
+      ['default', 'default'],
+      [[], []],
+      [[], []],
+      [63, 42],
+      [
+        {
+          enabled: true,
+          conversation_ads_hydration_enabled: true,
+          enable_image_gen_render_while_streaming: true,
+          multi_ad_navigation_enabled: true
+        },
+        {
+          suppress_ads: false,
+          suppress_upsell: false
+        }
+      ]
+    ]]
+  ]);
+  const bootstrapJson = JSON.stringify({
+    statsigPayloadEncoding: 'columns-v1',
+    statsigPayload: columnsPayload
+  }).replace(/</g, '\\u003c');
+  const standardStatsigJson = JSON.stringify({
+    feature_gates: {
+      '1357702419': { value: true },
+      '665873859': { value: true },
+      '912212197': { value: true },
+      '1250100759': { value: true },
+      '1968468115': { value: true },
+      '999999999': { value: true }
+    },
+    layer_configs: {
+      '1402002035': {
+        value: {
+          enabled: true,
+          conversation_ads_hydration_enabled: true,
+          enable_image_gen_render_while_streaming: true,
+          multi_ad_navigation_enabled: true
+        }
+      },
+      '1648954249': { value: { suppress_ads: false } }
+    }
+  });
+  const sseAdJson = JSON.stringify({
+    type: 'ads',
+    placement_name: 'conversational_bottom',
+    visibility: { status: 'allowed' },
+    content: { ads_request_id: 'req-1', carousel_cards: [{ ad_data_token: 'tok-1' }] }
+  });
+  const html = `<!doctype html><html><head>
+    <script id="client-bootstrap" type="application/json">${bootstrapJson}</script>
+    <script>
+      (async () => {
+        const bootEl = document.getElementById('client-bootstrap');
+        const l = JSON.parse(bootEl.textContent);
+        let captured;
+        JSON.parse(l.statsigPayload, (k, v) => {
+          if (k === '') captured = structuredClone(v);
+          return v;
+        });
+
+        let directCaptured;
+        JSON.parse(${JSON.stringify(columnsPayload)}, (k, v) => {
+          if (k === '') directCaptured = structuredClone(v);
+          return v;
+        });
+
+        const respJson = await new Response(${JSON.stringify(standardStatsigJson)}, {
+          headers: { 'content-type': 'application/json' }
+        }).json();
+
+        let extractedSse;
+        const dummy = {};
+        const sseRet = JSON.parse(${JSON.stringify(sseAdJson)}, function(k, v) {
+          return k === '' && v && typeof v === 'object' && v.type === 'ads' ? (extractedSse = v, dummy) : v;
+        });
+        const sseObj = extractedSse ?? sseRet;
+
+        const gateValues = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+        const layerValues = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+        const bootGates = gateValues(captured[2][0]);
+        const bootLayers = layerValues(captured[4][0]);
+        const directGates = gateValues(directCaptured[2][0]);
+
+        window.__chatgptData = {
+          bootstrapGates: {
+            '1357702419': bootGates['1357702419'],
+            '665873859': bootGates['665873859'],
+            '912212197': bootGates['912212197'],
+            '1250100759': bootGates['1250100759'],
+            '1968468115': bootGates['1968468115']
+          },
+          bootstrapLayer: {
+            enabled: bootLayers['1402002035'].enabled,
+            conversation_ads_hydration_enabled: bootLayers['1402002035'].conversation_ads_hydration_enabled,
+            enable_image_gen_render_while_streaming: bootLayers['1402002035'].enable_image_gen_render_while_streaming,
+            multi_ad_navigation_enabled: bootLayers['1402002035'].multi_ad_navigation_enabled
+          },
+          nonAdGate: bootGates['999999999'],
+          suppressAds: bootLayers['1648954249'].suppress_ads,
+          directColumnsGate: directGates['1357702419'],
+          responseJsonGate: respJson.feature_gates['1357702419'].value,
+          sseVisibilityStatus: sseObj.visibility.status,
+          sseCardsCount: sseObj.content.carousel_cards.length
+        };
+      })();
+    </script>
+  </head><body><main>ok</main></body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-chatgpt-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, '!!window.__chatgptData'), 'chatgpt fixture ready');
+    return await evaluate(cdp, page.sessionId, 'window.__chatgptData');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function shoutTvFixture(browser, hostname) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div class="dice-player-wrapper">
+      <div class="dice-player-background">
+        <div id="dice-player"></div>
+        <div class="dice-player-overlay ds-ad-ui">
+          <div id="ds-ad-container-root"></div>
+        </div>
+      </div>
+    </div>
+    <div id="ad-slot-leftover">banner</div>
+    <script>
+      window.__shoutTestCommit = () => {
+        const overlay = document.querySelector('.dice-player-overlay');
+        const dsRoot = document.getElementById('ds-ad-container-root');
+        const leftover = document.getElementById('ad-slot-leftover');
+        let insertBeforeSucceeded = false;
+        let playBeforeAdContainer = false;
+        if (overlay && dsRoot) {
+          try {
+            const playBtn = document.createElement('button');
+            playBtn.id = 'pause';
+            overlay.insertBefore(playBtn, dsRoot);
+            insertBeforeSucceeded = true;
+            playBeforeAdContainer = playBtn.nextElementSibling === dsRoot;
+          } catch (_) {}
+        }
+        return {
+          dsAdContainerConnected: !!(dsRoot && dsRoot.isConnected),
+          insertBeforeSucceeded,
+          playBeforeAdContainer,
+          leftoverRemoved: !leftover
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/video/606779` }, page.sessionId);
+    await waitFor(
+      () => evaluate(cdp, page.sessionId, '!document.getElementById("ad-slot-leftover")'),
+      'content.js removes standalone leftover ad slot'
+    );
+    return await evaluate(cdp, page.sessionId, 'window.__shoutTestCommit()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function soundcloudFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div id="leaderboard-ad" class="bannerAd bannerAd--leaderboard">
+      <div class="bannerAd__text">Advertisement</div>
+      <div id="v2-display-ad"></div>
+    </div>
+    <div id="div-gpt-ad-interstitial"></div>
+    <div id="play-controls" class="playControls"><button>Play</button></div>
+    <div id="track-item" class="soundList__item"><p>Organic Track</p></div>
+    <script>
+      window.__scReadDom = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        return {
+          bannerAdHidden: isHidden(document.getElementById('leaderboard-ad')),
+          interstitialHidden: isHidden(document.getElementById('div-gpt-ad-interstitial')),
+          playControlsHidden: isHidden(document.getElementById('play-controls')),
+          trackItemHidden: isHidden(document.getElementById('track-item'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-soundcloud-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__scReadDom === "function"'), 'soundcloud fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__scReadDom(); return s.bannerAdHidden === true && s.interstitialHidden === true; })()'),
+        'soundcloud display ad slots hidden'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__scReadDom()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function opggFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div id="opgg-page-takeover-slot" data-opgg-ad-slot="home-billboard" style="min-width:970px;min-height:250px"><div>AD</div></div>
+    <div id="left-rail-slot" data-opgg-ad-slot="left-rail-1" style="min-width:300px;min-height:250px"></div>
+    <div id="sticky-bar" data-reviq-sticky-ad="">Sticky Ad</div>
+    <div id="home-content" data-home-content="true"><p>Summoner Search</p></div>
+    <script>
+      window.__opggReadDom = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        return {
+          billboardHidden: isHidden(document.getElementById('opgg-page-takeover-slot')),
+          railHidden: isHidden(document.getElementById('left-rail-slot')),
+          stickyHidden: isHidden(document.getElementById('sticky-bar')),
+          homeContentHidden: isHidden(document.getElementById('home-content'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-opgg-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__opggReadDom === "function"'), 'opgg fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__opggReadDom(); return s.billboardHidden && s.railHidden && s.stickyHidden; })()'),
+        'opgg ad slots hidden'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__opggReadDom()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
+async function uggFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head>
+    <script>
+      window.__adShieldRan = false;
+      window.__freestarAdbRan = false;
+      window.__uggAppReady = false;
+    </script>
+    <script data-cfasync="false" nowprocket>
+      (() => {
+        const Collectors = { HTMLIFrameElement_contentWindow: () => 1 };
+        const safeKey = '__sa_' + window.btoa(location.href);
+        window[safeKey] = Collectors;
+        window.__as_ready_resolve = [];
+        window.__adShieldRan = true;
+      })();
+    </script>
+    <script data-cfasync="false">
+      (() => {
+        const u = '/u-gg.json';
+        const s = document.createElement('style');
+        s.dataset.u = u;
+        try { localStorage.setItem('fs.adb', '1'); } catch (_) {}
+        window.__freestarAdbRan = true;
+      })();
+    </script>
+    <script>
+      window.__REACTN_PRELOADED_STATE__ = { language: 'en_US' };
+      window.__ordinaryBtoa = window.btoa('ugg');
+      window.__ordinaryDiv = document.createElement('div').tagName;
+      window.__uggAppReady = true;
+    </script>
+  </head><body>
+    <div id="ad-rail" data-ad-unit="u-gg_left_rail">Ad</div>
+    <div id="house-ad" data-house-ad="left-rail">House</div>
+    <div id="sticky-footer" class="fs-sticky-footer">Sticky</div>
+    <div id="oop-flex" name="u-gg_oop-flex">OOP</div>
+    <div id="primis-box" data-primis-wrapper="1">Primis</div>
+    <div id="tier-list">Tier List Content</div>
+    <script>
+      window.__uggReadState = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        return {
+          adShieldRan: window.__adShieldRan === true,
+          freestarAdbRan: window.__freestarAdbRan === true,
+          ssrStateOk: window.__uggAppReady === true && window.__REACTN_PRELOADED_STATE__?.language === 'en_US',
+          ordinaryBtoa: window.__ordinaryBtoa,
+          ordinaryDiv: window.__ordinaryDiv,
+          adRailHidden: isHidden(document.getElementById('ad-rail')),
+          houseAdHidden: isHidden(document.getElementById('house-ad')),
+          stickyHidden: isHidden(document.getElementById('sticky-footer')),
+          oopHidden: isHidden(document.getElementById('oop-flex')),
+          primisHidden: isHidden(document.getElementById('primis-box')),
+          tierListHidden: isHidden(document.getElementById('tier-list'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-ugg-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__uggReadState === "function" && window.__uggAppReady === true'), 'ugg fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__uggReadState(); return s.adRailHidden && s.houseAdHidden && s.stickyHidden && s.oopHidden && s.primisHidden; })()'),
+        'ugg ad slots hidden'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__uggReadState()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2204,6 +2827,972 @@ test('bundled site rules in Chrome', async (t) => {
         initiator: 'https://sports.yahoo.com', tabId: -1
       })`);
       assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://sports.yahoo.com`);
+    }
+  });
+
+  await t.test('Rumble prunes embedJS/feed RAC ads, hides empty RAC slots, and scopes rac/creatives block', async () => {
+    for (const host of ['rumble.com', 'www.rumble.com']) {
+      const result = await rumbleFixture(browser, host, true);
+      assert.deepEqual(result, {
+        vodHasAds: false,
+        vodHasPauseAds: false,
+        vodHasSettingsU: true,
+        vodHasStream: true,
+        liveHasAds: false,
+        liveHasMidroll: false,
+        liveHasPauseAds: false,
+        liveHasStream: true,
+        claimItemIds: [1, 2],
+        autoplayVideoIds: [11],
+        layoutSectionIds: ['mixed_content', 'mixed_content:2', 'shorts_videos'],
+        layoutInlineItemIds: [101, 102, 201],
+        racDesktopHidden: true,
+        racTabletHidden: true,
+        racMobileHidden: true,
+        racHomeBannerHidden: true,
+        organicHidden: false
+      }, host);
+    }
+
+    const control = await rumbleFixture(browser, 'rumble.com.example', false);
+    assert.deepEqual(control, {
+      vodHasAds: true,
+      vodHasPauseAds: true,
+      vodHasSettingsU: true,
+      vodHasStream: true,
+      liveHasAds: true,
+      liveHasMidroll: true,
+      liveHasPauseAds: true,
+      liveHasStream: true,
+      claimItemIds: [1, 2, 3],
+      autoplayVideoIds: [10, 11],
+      layoutSectionIds: ['mixed_content', 'ad_block', 'mixed_content:2', 'shorts_videos'],
+      layoutInlineItemIds: [101, 102, 103, 201, 202],
+      racDesktopHidden: false,
+      racTabletHidden: false,
+      racMobileHidden: false,
+      racHomeBannerHidden: false,
+      organicHidden: false
+    }, 'rumble.com.example');
+
+    const dynamicRules = await evaluate(browser.cdp, browser.workerSession, 'chrome.declarativeNetRequest.getDynamicRules()');
+    const ruleActionById = new Map(dynamicRules.map(rule => [rule.id, rule.action?.type]));
+
+    for (const [url, type] of [
+      ['https://hugh.cdn.rumble.cloud/rac/creatives/0e/ca/49776/3a/176470.jpg', 'image'],
+      ['https://hugh.cdn.rumble.cloud/rac/creatives/8e/44/6775/00/158405.3963569.mp4', 'media']
+    ]) {
+      const blocked = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://rumble.com', tabId: -1
+      })`);
+      assert.ok(
+        blocked.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected dynamic block for ${url} from https://rumble.com`
+      );
+
+      const other = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://example.com', tabId: -1
+      })`);
+      assert.ok(
+        !other.matchedRules.some(m => ruleActionById.get(m.ruleId) === 'block'),
+        `expected no dynamic block for ${url} from https://example.com`
+      );
+    }
+
+    for (const [url, type] of [
+      ['https://hugh.cdn.rumble.cloud/video/fww1/25/s8/2/K/2/b/q/K2bqB.caa.mp4', 'media'],
+      ['https://hugh.cdn.rumble.cloud/live/v13wgnv6/live-hls/wl1d-bepj/chunklist_720p_i0_DVR.m3u8', 'xmlhttprequest'],
+      ['https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://rumble.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://rumble.com`);
+    }
+  });
+
+  await t.test('PBS hides SponsorshipUnit slots, collapses in-flow ad grid column, and preserves VOD/Live/DRM playback', async () => {
+    for (const host of ['www.pbs.org', 'pbs.org']) {
+      const result = await pbsFixture(browser, host, true);
+      assert.deepEqual(result, {
+        inflowHidden: true,
+        billboardHidden: true,
+        inflowHasClassAttr: false,
+        billboardHasClassAttr: true,
+        episodesGridActive: false,
+        creditsHidden: false,
+        helpRowHidden: false
+      }, host);
+    }
+
+    const control = await pbsFixture(browser, 'pbs.org.example', false);
+    assert.deepEqual(control, {
+      inflowHidden: false,
+      billboardHidden: false,
+      inflowHasClassAttr: true,
+      billboardHasClassAttr: true,
+      episodesGridActive: true,
+      creditsHidden: false,
+      helpRowHidden: false
+    }, 'pbs.org.example');
+
+    const imaOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://imasdk.googleapis.com/js/sdkloader/ima3.js', type: 'script',
+      initiator: 'https://player.pbs.org', tabId: -1
+    })`);
+    assert.ok(imaOutcome.matchedRules.length > 0, 'expected imasdk.googleapis.com/js/sdkloader/ima3.js to match a block rule from https://player.pbs.org');
+
+    for (const [url, type] of [
+      ['https://vjs.zencdn.net/8.23.6/video.min.js', 'script'],
+      ['https://urs.pbs.org/redirect/test/p/pbs-cs/?format=jsonp', 'script'],
+      ['https://ga.pbs-video.pbs.org/p/pbs-cs/sid/test/playlist.m3u8', 'xmlhttprequest'],
+      ['https://wgvudt.lls.pbs.org/lls/wgvudt/wgvudt-hls-drm/hls-drm.m3u8', 'xmlhttprequest'],
+      ['https://proxy.drm.pbs.org/license/widevine/test-hls', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://player.pbs.org', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://player.pbs.org`);
+    }
+  });
+
+  await t.test('ChatGPT disables Bazaar ad Statsig gates without tripping SSE/suppress_ads probes and blocks Bazaar XHR endpoints', async () => {
+    const protectedResult = await chatgptFixture(browser, 'chatgpt.com');
+    assert.deepEqual(protectedResult, {
+      bootstrapGates: {
+        '1357702419': false,
+        '665873859': false,
+        '912212197': false,
+        '1250100759': false,
+        '1968468115': false
+      },
+      bootstrapLayer: {
+        enabled: false,
+        conversation_ads_hydration_enabled: false,
+        enable_image_gen_render_while_streaming: false,
+        multi_ad_navigation_enabled: true
+      },
+      nonAdGate: true,
+      suppressAds: false,
+      directColumnsGate: false,
+      responseJsonGate: false,
+      sseVisibilityStatus: 'allowed',
+      sseCardsCount: 1
+    }, 'chatgpt.com');
+
+    const controlResult = await chatgptFixture(browser, 'chatgpt.com.example');
+    assert.deepEqual(controlResult, {
+      bootstrapGates: {
+        '1357702419': true,
+        '665873859': true,
+        '912212197': true,
+        '1250100759': true,
+        '1968468115': true
+      },
+      bootstrapLayer: {
+        enabled: true,
+        conversation_ads_hydration_enabled: true,
+        enable_image_gen_render_while_streaming: true,
+        multi_ad_navigation_enabled: true
+      },
+      nonAdGate: true,
+      suppressAds: false,
+      directColumnsGate: true,
+      responseJsonGate: true,
+      sseVisibilityStatus: 'allowed',
+      sseCardsCount: 1
+    }, 'chatgpt.com.example');
+
+    for (const url of [
+      'https://chatgpt.com/backend-api/bazaar/conversation/6b34ad27-9ab0-83e8-ada3-3fb1eae8164d/ads',
+      'https://chatgpt.com/backend-api/bazaar/visibility',
+      'https://chatgpt.com/backend-api/bazaar/event',
+      'https://chatgpt.com/backend-api/bazaar/signal-event',
+      'https://chatgpt.com/backend-api/bazaar/obi/sync-token',
+      'https://chatgpt.com/backend-api/conversations/6b34ad27-9ab0-83e8-ada3-3fb1eae8164d/message_supplements',
+      'https://chatgpt.com/backend-api/ads-manager/sidebar/opportunity'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://chatgpt.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://chatgpt.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://chatgpt.com/backend-api/f/conversation', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/f/conversation/prepare', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/conversations/6b34ad27-9ab0-83e8-ada3-3fb1eae8164d?num_turns=10', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/settings/user', 'xmlhttprequest'],
+      ['https://chatgpt.com/backend-api/me', 'xmlhttprequest'],
+      ['https://images.openai.com/static-rsc-5/example', 'image']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://chatgpt.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://chatgpt.com`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://chatgpt.com/backend-api/bazaar/visibility', type: 'xmlhttprequest',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('Shout! TV preserves DicePlatform #ds-ad-container-root so React player insertBefore succeeds while removing standalone leftover ad slots', async () => {
+    const result = await shoutTvFixture(browser, 'watch.shout-tv.com');
+    assert.deepEqual(result, {
+      dsAdContainerConnected: true,
+      insertBeforeSucceeded: true,
+      playBeforeAdContainer: true,
+      leftoverRemoved: true
+    }, 'watch.shout-tv.com');
+
+    for (const [url, type] of [
+      ['https://web.api.onvesper.com/api/v5/manifest/video/621825', 'xmlhttprequest'],
+      ['https://5a11c0ebfc8b4f74a97c80194b46747a.mediatailor.us-east-1.amazonaws.com/v1/master/test.m3u8', 'xmlhttprequest'],
+      ['https://dve-streams.akamaized.net/ns-003/test/1.ts', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://watch.shout-tv.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://watch.shout-tv.com`);
+    }
+  });
+
+  await t.test('SoundCloud blocks first-party audio-ads and promoted XHRs, hides display ad slots, and preserves track streaming', async () => {
+    const protectedDom = await soundcloudFixture(browser, 'soundcloud.com', true);
+    assert.deepEqual(protectedDom, {
+      bannerAdHidden: true,
+      interstitialHidden: true,
+      playControlsHidden: false,
+      trackItemHidden: false
+    }, 'soundcloud.com');
+
+    const controlDom = await soundcloudFixture(browser, 'soundcloud.com.example', false);
+    assert.equal(controlDom.playControlsHidden, false, 'soundcloud.com.example playControls');
+    assert.equal(controlDom.trackItemHidden, false, 'soundcloud.com.example trackItem');
+
+    const subCosmetics = await evaluate(
+      browser.cdp,
+      browser.workerSession,
+      `chrome.storage.local.get('subscriptionCosmeticRules').then(d => d.subscriptionCosmeticRules || [])`
+    );
+    for (const selector of ['.bannerAd', '#div-gpt-ad-interstitial']) {
+      assert.ok(
+        subCosmetics.some(rule =>
+          rule &&
+          rule.selector === selector &&
+          Array.isArray(rule.domains) &&
+          rule.domains.includes('soundcloud.com') &&
+          !rule.isException
+        ),
+        `expected soundcloud.com-scoped cosmetic rule for ${selector}`
+      );
+    }
+
+    for (const url of [
+      'https://api-v2.soundcloud.com/audio-ads?sc_a_id=test&device_locale=en&track_id=1166149507',
+      'https://api-v2.soundcloud.com/promoted/users?sc_a_id=test&device_locale=en',
+      'https://api-v2.soundcloud.com/promoted/upload-takeover'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://soundcloud.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://soundcloud.com`);
+    }
+
+    for (const url of [
+      'https://api-v2.soundcloud.com/media/soundcloud:tracks:1084382086/666aa8c1/stream/hls',
+      'https://api-v2.soundcloud.com/tracks?ids=1016874655',
+      'https://api-v2.soundcloud.com/me/suggested/users/who_to_follow',
+      'https://playback.media-streaming.soundcloud.cloud/5Yorr69L0Zmi/aac_160k/data002.m4s',
+      'https://wave.sndcdn.com/waveform.json'
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: 'xmlhttprequest',
+        initiator: 'https://soundcloud.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://soundcloud.com`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://api-v2.soundcloud.com/audio-ads?track_id=1166149507', type: 'xmlhttprequest',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('OP.GG blocks opgg.beer ad stack, hides opgg/reviq ad slots, and preserves Next.js and stats CDNs', async () => {
+    const protectedDom = await opggFixture(browser, 'op.gg', true);
+    assert.deepEqual(protectedDom, {
+      billboardHidden: true,
+      railHidden: true,
+      stickyHidden: true,
+      homeContentHidden: false
+    }, 'op.gg');
+
+    const controlDom = await opggFixture(browser, 'op.gg.example', false);
+    assert.deepEqual(controlDom, {
+      billboardHidden: false,
+      railHidden: false,
+      stickyHidden: false,
+      homeContentHidden: false
+    }, 'op.gg.example');
+
+    for (const [url, type] of [
+      ['https://js.opgg.beer/', 'script'],
+      ['https://js.opgg.beer/gam-D09fQPpx-04c3f6aa-BS71sr3b.js', 'script'],
+      ['https://js.opgg.beer/libs/pb-1030-tpbn63.js', 'script'],
+      ['https://css.opgg.beer/', 'stylesheet'],
+      ['https://e.opgg.beer/event', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://op.gg', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://op.gg`);
+    }
+
+    for (const [url, type] of [
+      ['https://c-lol-web.op.gg/app-router/releases/test/_next/static/chunks/app/layout.js', 'script'],
+      ['https://s-opgg-kit.op.gg/gnb/config/images/home-banner/test.webp', 'image'],
+      ['https://s-stats-platform-cdn.op.gg/data/champions.json', 'xmlhttprequest'],
+      ['https://opgg-static.akamaized.net/images/teamLogo/test.png', 'image']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://op.gg', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://op.gg`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://js.opgg.beer/', type: 'script',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('U.GG stops Ad-Shield and Freestar inline recovery without breaking SSR/app scripts, blocks rotating recovery hosts, and hides ad slots', async () => {
+    const protectedState = await uggFixture(browser, 'u.gg', true);
+    assert.deepEqual(protectedState, {
+      adShieldRan: false,
+      freestarAdbRan: false,
+      ssrStateOk: true,
+      ordinaryBtoa: 'dWdn',
+      ordinaryDiv: 'DIV',
+      adRailHidden: true,
+      houseAdHidden: true,
+      stickyHidden: true,
+      oopHidden: true,
+      primisHidden: true,
+      tierListHidden: false
+    }, 'u.gg');
+
+    const controlState = await uggFixture(browser, 'u.gg.example', false);
+    assert.equal(controlState.adShieldRan, true, 'u.gg.example adShieldRan');
+    assert.equal(controlState.freestarAdbRan, true, 'u.gg.example freestarAdbRan');
+    assert.equal(controlState.ssrStateOk, true, 'u.gg.example ssrStateOk');
+    assert.equal(controlState.tierListHidden, false, 'u.gg.example tierListHidden');
+
+    for (const [url, type] of [
+      ['https://4.stg.coal.bestborder.biz/session/1lg/62m/q97/u.gg/ijk/test', 'script'],
+      ['https://html-load.cc/zvkt2/test.js', 'script'],
+      ['https://lamp.quietmaple.info/test.js', 'script'],
+      ['https://chap.quietmaple.mobi/test.js', 'script'],
+      ['https://king.modesthill.info/test.js', 'script'],
+      ['https://config.site-config.com/u-gg.json', 'xmlhttprequest'],
+      ['https://config.frfigures.com/u-gg.json', 'xmlhttprequest'],
+      ['https://site-config.com/v2/abr', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://u.gg', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://u.gg`);
+    }
+
+    for (const [url, type] of [
+      ['https://static-bigbrain.u.gg/lol/static/js/main.219e6c9e3547f4909752.js', 'script'],
+      ['https://stats2.u.gg/lol/1.5/champion_ranking/world/16_24/ranked_solo_5x5/emerald_plus/1.5.0.json', 'xmlhttprequest'],
+      ['https://u.gg/api', 'xmlhttprequest'],
+      ['https://auth.u.gg/api', 'xmlhttprequest'],
+      ['https://wp-prod.bigbrain.gg/graphql', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://u.gg', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://u.gg`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://4.stg.coal.bestborder.biz/session/test.js', type: 'script',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('PC Gamer neutralizes Ad-Shield Tag 1/Tag 2, disables Bordeaux, hides ad slots, and preserves article content without MAIN bridge', async () => {
+    const cdp = browser.cdp;
+    const page = await createPage(cdp, 'about:blank');
+    const html = `<!doctype html><html><head>
+      <script>
+        window.__pcgTag1Onload = false;
+        window.__pcgTag1Onerror = false;
+        window.__pcgTag2Ran = false;
+        window.__pcgAppReady = false;
+      </script>
+      <script async id="DUrYulQrRTJOTA" data-sdk="l/1.2.22" data-cfasync="false" nowprocket="" src="https://html-load.com/themeBundle/3vkz-J.js" onload="window.__pcgTag1Onload = true;" onerror="window.__pcgTag1Onerror = true;"></script>
+      <script data-cfasync="false" nowprocket="">((e,t,r)=>{var a=(y,n)=>y;(async()=>{n=r.k[a(r.r)],new(0,r.k[a(t.b)])(r.t,n(a(t.R)));window.__pcgTag2Ran = true;})(),window.__pcgTag2Ran = true;})({},{b:'b',R:'R'},{k:window,r:'r',t:'t'});</script>
+      <script>
+        window.__pcgAppReady = true;
+      </script>
+    </head><body>
+      <div id="bordeaux-slot" class="bordeaux-slot">Ad</div>
+      <div id="sponsored-post" class="sponsored-post">Sponsored</div>
+      <div id="ad-unit-1">Ad 1</div>
+      <article id="pcg-article">PC Gamer News Article</article>
+      <script>
+        window.__pcgReadState = () => {
+          const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+          return {
+            tag1Onload: window.__pcgTag1Onload === true,
+            tag1Onerror: window.__pcgTag1Onerror === true,
+            tag2Ran: window.__pcgTag2Ran === true,
+            disableBordeaux: window.disableBordeaux === true,
+            hasBridge: Object.hasOwn(window, '__CHROMA_INTERNAL__'),
+            appReady: window.__pcgAppReady === true,
+            bordeauxHidden: isHidden(document.getElementById('bordeaux-slot')),
+            sponsoredHidden: isHidden(document.getElementById('sponsored-post')),
+            adUnit1Hidden: isHidden(document.getElementById('ad-unit-1')),
+            articleHidden: isHidden(document.getElementById('pcg-article'))
+          };
+        };
+      </script>
+    </body></html>`;
+    const removeListener = cdp.on('Fetch.requestPaused', event => {
+      cdp.send('Fetch.fulfillRequest', {
+        requestId: event.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+        body: Buffer.from(html).toString('base64')
+      }, page.sessionId).catch(() => {});
+    }, page.sessionId);
+    try {
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+      await cdp.send('Page.navigate', { url: 'https://www.pcgamer.com/chroma-pcgamer-fixture' }, page.sessionId);
+      await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__pcgReadState === "function" && window.__pcgAppReady === true'), 'pcgamer fixture ready');
+      await waitFor(() => evaluate(cdp, page.sessionId, '(() => { const s = window.__pcgReadState(); return s.bordeauxHidden && s.sponsoredHidden && s.adUnit1Hidden; })()'), 'pcgamer ad slots hidden');
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const state = await evaluate(cdp, page.sessionId, 'window.__pcgReadState()');
+      assert.deepEqual(state, {
+        tag1Onload: false,
+        tag1Onerror: false,
+        tag2Ran: false,
+        disableBordeaux: true,
+        hasBridge: false,
+        appReady: true,
+        bordeauxHidden: true,
+        sponsoredHidden: true,
+        adUnit1Hidden: true,
+        articleHidden: false
+      }, 'pcgamer fixture state');
+    } finally {
+      removeListener();
+      await closeTarget(cdp, page.targetId);
+    }
+
+    for (const [url, type] of [
+      ['https://bordeaux.futurecdn.net/bordeaux.js', 'script'],
+      ['https://champagne.futurecdn.net/champagne.js', 'script'],
+      ['https://d3ltremmfnj4zh.cloudfront.net/api.js', 'script'],
+      ['https://html-load.com/themeBundle/3vkz-J.js', 'script'],
+      ['https://content-loader.com/preloadChunks/P_jjhwb.js', 'script'],
+      ['https://error-report.com/report', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.pcgamer.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://www.pcgamer.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://cdn.mos.cms.futurecdn.net/example.jpg', 'image'],
+      ['https://vanilla.futurecdn.net/pcgamer/main.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.pcgamer.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://www.pcgamer.com`);
+    }
+  });
+
+  await t.test('Fandom clears Ad-Shield v3 proxy bootstrapper, strips Tag 2 handlers, blocks Odyssey/Morpheus/recovery, and hides ad wrappers', async () => {
+    const cdp = browser.cdp;
+    const runFandomFixture = async (hostname, expectProtected) => {
+      const page = await createPage(cdp, 'about:blank');
+      const html = `<!doctype html><html><head>
+        <script data-cfasync="false" nowprocket>
+          (() => {
+            var i = { HTMLIFrameElement_contentWindow: () => null };
+            var E = "html-load.com";
+            var m = "https://report.error-report.com/modal?domain=" + E;
+            if (window.adshield && !window.adshield.isAdBlockerDetected) return m;
+            window.__fandomAdShieldRan = Boolean(i && m);
+          })();
+        </script>
+        <script id="fandom-tag2" data-sdk="wp-ls/di-v3-hb3b-1798552936260" data-cfasync="false" nowprocket onload="window.__fandomTag2HandlerRan = true" onerror="window.__fandomTag2HandlerRan = true"></script>
+        <script>
+          window.RLCONF = { wgPageName: 'House_of_the_Dragon', wgTitle: 'House of the Dragon' };
+          window.__fandomWikiReady = true;
+        </script>
+      </head><body>
+        <div id="top-lb-wrap" class="top_leaderboard-odyssey-wrapper">Top Leaderboard</div>
+        <div id="ad-wrap" class="fandom-ad-wrapper">Ad Wrapper</div>
+        <div id="rail-boxad-wrapper">Rail Boxad</div>
+        <fandom-ad id="top_leaderboard"></fandom-ad>
+        <fandom-video-ad id="incontent_player"></fandom-video-ad>
+        <div id="mw-content-text">House of the Dragon wiki article content</div>
+        <script>
+          window.__fandomReadState = () => {
+            const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+            const tag2 = document.getElementById('fandom-tag2');
+            return {
+              adShieldRan: window.__fandomAdShieldRan === true,
+              tag2HasOnload: Boolean(tag2 && tag2.hasAttribute('onload')),
+              tag2HasOnerror: Boolean(tag2 && tag2.hasAttribute('onerror')),
+              wikiReady: window.__fandomWikiReady === true,
+              topLbHidden: isHidden(document.getElementById('top-lb-wrap')),
+              adWrapHidden: isHidden(document.getElementById('ad-wrap')),
+              railBoxHidden: isHidden(document.getElementById('rail-boxad-wrapper')),
+              fandomAdHidden: isHidden(document.getElementById('top_leaderboard')),
+              fandomVideoAdHidden: isHidden(document.getElementById('incontent_player')),
+              contentHidden: isHidden(document.getElementById('mw-content-text'))
+            };
+          };
+        </script>
+      </body></html>`;
+      const removeListener = cdp.on('Fetch.requestPaused', event => {
+        cdp.send('Fetch.fulfillRequest', {
+          requestId: event.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+          body: Buffer.from(html).toString('base64')
+        }, page.sessionId).catch(() => {});
+      }, page.sessionId);
+      try {
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+        await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-fandom-fixture` }, page.sessionId);
+        await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__fandomReadState === "function" && window.__fandomWikiReady === true'), 'fandom fixture ready');
+        if (expectProtected) {
+          await waitFor(() => evaluate(cdp, page.sessionId, '(() => { const s = window.__fandomReadState(); return s.topLbHidden && s.adWrapHidden && s.railBoxHidden && s.fandomAdHidden && s.fandomVideoAdHidden && !s.tag2HasOnload && !s.tag2HasOnerror; })()'), 'fandom slots hidden and tag2 stripped');
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        return await evaluate(cdp, page.sessionId, 'window.__fandomReadState()');
+      } finally {
+        removeListener();
+        await closeTarget(cdp, page.targetId);
+      }
+    };
+
+    const protectedState = await runFandomFixture('gameofthrones.fandom.com', true);
+    assert.deepEqual(protectedState, {
+      adShieldRan: false,
+      tag2HasOnload: false,
+      tag2HasOnerror: false,
+      wikiReady: true,
+      topLbHidden: true,
+      adWrapHidden: true,
+      railBoxHidden: true,
+      fandomAdHidden: true,
+      fandomVideoAdHidden: true,
+      contentHidden: false
+    }, 'gameofthrones.fandom.com');
+
+    const controlState = await runFandomFixture('gameofthrones.fandom.com.example', false);
+    assert.equal(controlState.adShieldRan, true, 'fandom control adShieldRan');
+    assert.equal(controlState.wikiReady, true, 'fandom control wikiReady');
+    assert.equal(controlState.contentHidden, false, 'fandom control contentHidden');
+
+    for (const [url, type] of [
+      ['https://taro.usefullilac.com/lh59r/Wle5dh/btoh8/9b-X77T-bd0c4bbc.js', 'script'],
+      ['https://0.stg.taro.usefullilac.com/blog/jer/ubj/gameofthrones.fandom.com/cfk/test', 'xmlhttprequest'],
+      ['https://html-load.com/lh59r/test.js', 'script'],
+      ['https://fb.content-loader.com/lh59r/test.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/odyssey/ad-engine/production/main.js', 'script'],
+      ['https://static.wikia.nocookie.net/fandom-ae-assets/odyssey/host/production/main.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/intentiq/6.258/IIQUniversalID.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/prod/morpheus-video-engine.js', 'script'],
+      ['https://ats-wrapper.privacymanager.io/ats-modules/test/ats.js', 'script'],
+      ['https://cdn.hadronid.net/hadron.js', 'script'],
+      ['https://static.anonm.io/light/check3pc.html', 'sub_frame'],
+      ['https://sli.fandom.com/baker?dtstmp=1', 'image'],
+      ['https://cds.connatix.com/p/plugins/connatix.omsdk.session.client.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://gameofthrones.fandom.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://gameofthrones.fandom.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://static.wikia.nocookie.net/fandom-ae-assets/fonts/rubik/v23_new/font.woff2', 'font'],
+      ['https://static.wikia.nocookie.net/silversurfer/prod/latest/sdk.js', 'script'],
+      ['https://scriptlr.wikia.nocookie.net/utility-framework/fandentity-game-of-thrones/2.5.11/main.js', 'script'],
+      ['https://gameofthrones.fandom.com/wikia.php?controller=DiscussionThread&method=getFeaturedOrPopularThreads', 'xmlhttprequest'],
+      ['https://services.fandom.com/icbm/api/config?app=fandomdesktop&compact=true', 'xmlhttprequest'],
+      ['https://cdn.cookielaw.org/scripttemplates/otSDKStub.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://gameofthrones.fandom.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://gameofthrones.fandom.com`);
+    }
+  });
+
+  await t.test('GameSpot sets data-ads-disabled="1" on JW blocks so player boots without fandomAds deadlock and blocks Odyssey/IntentIQ/Morpheus', async () => {
+    const cdp = browser.cdp;
+    const runGameSpotFixture = async (hostname, expectProtected) => {
+      const page = await createPage(cdp, 'about:blank');
+      const html = `<!doctype html><html><head></head><body>
+        <div id="sticky-top" class="fandom-ad-sticky-container">Top Ad</div>
+        <div id="ad-wrap" class="fandom-ad-wrapper">Ad Wrap</div>
+        <fandom-ad id="top_leaderboard"></fandom-ad>
+        <fandom-video-ad id="featured-ad"></fandom-video-ad>
+        <div id="jw-embed" class="video-embed-block wp-block-gamespot-blocks-video-embed" data-player-type="jw" data-jw-id="FJmpOepi" data-ads-disabled="0">
+          <div class="video-embed-container"></div>
+        </div>
+        <div id="yt-embed" class="video-embed-block wp-block-gamespot-blocks-video-embed" data-player-type="youtube" data-youtube-id="BwYNNQJO-AE" data-ads-disabled="0"></div>
+        <article id="gs-article">GameSpot Video Article</article>
+        <script>
+          window.__gsJwBootedAdFree = false;
+          window.__gsAppReady = false;
+          document.addEventListener('DOMContentLoaded', () => {
+            const jw = document.getElementById('jw-embed');
+            if (jw.getAttribute('data-ads-disabled') === '1') {
+              jw.classList.add('player-ready');
+              window.__gsJwBootedAdFree = true;
+            } else {
+              jw.classList.add('player-loading');
+              const adEl = document.createElement('fandom-video-ad');
+              adEl.id = 'featured';
+              jw.appendChild(adEl);
+            }
+            window.__gsAppReady = true;
+          });
+          window.__gsReadState = () => {
+            const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+            const jw = document.getElementById('jw-embed');
+            const yt = document.getElementById('yt-embed');
+            return {
+              jwAdsDisabled: jw ? jw.getAttribute('data-ads-disabled') : null,
+              ytAdsDisabled: yt ? yt.getAttribute('data-ads-disabled') : null,
+              jwBootedAdFree: window.__gsJwBootedAdFree === true,
+              stickyHidden: isHidden(document.getElementById('sticky-top')),
+              adWrapHidden: isHidden(document.getElementById('ad-wrap')),
+              fandomAdHidden: isHidden(document.getElementById('top_leaderboard')),
+              fandomVideoAdHidden: isHidden(document.getElementById('featured-ad')),
+              jwHidden: isHidden(jw),
+              articleHidden: isHidden(document.getElementById('gs-article'))
+            };
+          };
+        </script>
+      </body></html>`;
+      const removeListener = cdp.on('Fetch.requestPaused', event => {
+        cdp.send('Fetch.fulfillRequest', {
+          requestId: event.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+          body: Buffer.from(html).toString('base64')
+        }, page.sessionId).catch(() => {});
+      }, page.sessionId);
+      try {
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+        await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-gamespot-fixture` }, page.sessionId);
+        await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__gsReadState === "function" && window.__gsAppReady === true'), 'gamespot fixture ready');
+        if (expectProtected) {
+          await waitFor(() => evaluate(cdp, page.sessionId, '(() => { const s = window.__gsReadState(); return s.stickyHidden && s.adWrapHidden && s.fandomAdHidden && s.fandomVideoAdHidden && s.jwAdsDisabled === "1"; })()'), 'gamespot wrappers hidden and jw ad-free');
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        return await evaluate(cdp, page.sessionId, 'window.__gsReadState()');
+      } finally {
+        removeListener();
+        await closeTarget(cdp, page.targetId);
+      }
+    };
+
+    const protectedState = await runGameSpotFixture('www.gamespot.com', true);
+    assert.deepEqual(protectedState, {
+      jwAdsDisabled: '1',
+      ytAdsDisabled: '0',
+      jwBootedAdFree: true,
+      stickyHidden: true,
+      adWrapHidden: true,
+      fandomAdHidden: true,
+      fandomVideoAdHidden: true,
+      jwHidden: false,
+      articleHidden: false
+    }, 'www.gamespot.com');
+
+    const controlState = await runGameSpotFixture('www.gamespot.com.example', false);
+    assert.equal(controlState.jwAdsDisabled, '0', 'gamespot control jwAdsDisabled');
+    assert.equal(controlState.jwBootedAdFree, false, 'gamespot control jwBootedAdFree');
+    assert.equal(controlState.articleHidden, false, 'gamespot control articleHidden');
+
+    for (const [url, type] of [
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/odyssey/prebid/production/main.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/odyssey/ad-engine/production/main.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/intentiq/6.258/IIQUniversalID.js', 'script'],
+      ['https://script.wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/prod/morpheus-video-engine.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.gamespot.com', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://www.gamespot.com`);
+    }
+
+    for (const [url, type] of [
+      ['https://cdn.jwplayer.com/v2/sites/Dpojs0uI/placements/CiKkjJ76/embed.js', 'script'],
+      ['https://ssl.p.jwpcdn.com/player/v/8.51.22/jwplayer.core.controls.js', 'script'],
+      ['https://videos-cloudfront-usp.jwpsrv.com/test/manifest.ism/manifest.m3u8', 'xmlhttprequest'],
+      ['https://cdn.jwplayer.com/v2/sites/Dpojs0uI/media/FJmpOepi/playback.json?page_domain=www.gamespot.com', 'xmlhttprequest'],
+      ['https://www.youtube.com/embed/BwYNNQJO-AE?feature=oembed', 'sub_frame'],
+      ['https://cdn.cookielaw.org/scripttemplates/otSDKStub.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.gamespot.com', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://www.gamespot.com`);
+    }
+  });
+
+  await t.test('Recipe blogs neutralize Raptive/Ad-Shield loaders, preserve body.adthrive-* and recipe cards, and hide ad slots without MAIN bridge', async () => {
+    const cdp = browser.cdp;
+    const runRecipeFixture = async (hostname, extraHtml) => {
+      const page = await createPage(cdp, 'about:blank');
+      const html = `<!doctype html><html><head>
+        <style id="site-theme">.keep { color: green; }</style>
+        <script>
+          window.__raptiveDetectRan = false;
+          window.__raptiveLightRan = false;
+        </script>
+        <script data-no-optimize="1" data-cfasync="false" id="adblock-detection-6e0e645">
+          (function(){ var h = 'ads.rapt-c-1.net'; window.__raptiveDetectRan = true; })();
+        </script>
+        <script data-no-optimize="1" data-cfasync="false" data-abr-mode="light" id="rtv-6f0a">
+          function addLightScripts(){ var s = document.createElement('script'); s.src = 'https://html-load.com/bundle.js'; }
+          window.__raptiveLightRan = true;
+        </script>
+      </head><body class="single adthrive-device-desktop adthrive-cat-desserts">
+        ${extraHtml}
+        <script>
+          window.__recipeReadState = () => {
+            const styleEl = document.getElementById('site-theme');
+            if (styleEl) styleEl.remove();
+            const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+            return {
+              hasCookieFalse: document.cookie.includes('__adblocker=false'),
+              raptiveDetectRan: window.__raptiveDetectRan === true,
+              raptiveLightRan: window.__raptiveLightRan === true,
+              styleSurvived: !!document.getElementById('site-theme'),
+              bodyVisible: !isHidden(document.body),
+              hasBridge: Object.hasOwn(window, '__CHROMA_INTERNAL__'),
+              recipeCardVisible: !isHidden(document.getElementById('recipe-card')),
+              adHiddenCount: Array.from(document.querySelectorAll('[data-expect-hidden="1"]')).filter(isHidden).length,
+              adTotalCount: document.querySelectorAll('[data-expect-hidden="1"]').length
+            };
+          };
+        </script>
+      </body></html>`;
+      const removeListener = cdp.on('Fetch.requestPaused', event => {
+        cdp.send('Fetch.fulfillRequest', {
+          requestId: event.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+          body: Buffer.from(html).toString('base64')
+        }, page.sessionId).catch(() => {});
+      }, page.sessionId);
+      try {
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+        await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-recipe-fixture` }, page.sessionId);
+        await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__recipeReadState === "function"'), `${hostname} fixture ready`);
+        try {
+          await waitFor(() => evaluate(cdp, page.sessionId, '(() => { const s = window.__recipeReadState(); return s.adHiddenCount === s.adTotalCount; })()'), `${hostname} ad slots hidden`);
+        } catch (err) {
+          const diag = await evaluate(cdp, page.sessionId, `({
+            state: window.__recipeReadState(),
+            items: Array.from(document.querySelectorAll('[data-expect-hidden="1"]')).map(el => ({
+              cls: el.className, id: el.id, display: getComputedStyle(el).display, visibility: getComputedStyle(el).visibility
+            })),
+            sheets: document.adoptedStyleSheets.length
+          })`).catch(e => ({ error: String(e) }));
+          throw new Error(`${err.message} :: ${JSON.stringify(diag)}`);
+        }
+        return await evaluate(cdp, page.sessionId, 'window.__recipeReadState()');
+      } finally {
+        removeListener();
+        await closeTarget(cdp, page.targetId);
+      }
+    };
+
+    for (const [host, markup] of [
+      ['bellyfull.net', `
+        <div class="adthrive-ad" data-expect-hidden="1">ad</div>
+        <div id="AdThrive_Content_1_desktop" data-expect-hidden="1">ad</div>
+        <div class="grow-iframe-container" data-expect-hidden="1">grow</div>
+        <div id="recipe-card" class="wprm-recipe-container">Recipe Card</div>
+      `],
+      ['sallysbakingaddiction.com', `
+        <div class="adthrive-ad" data-expect-hidden="1">ad</div>
+        <div id="AdThrive_Content_1_desktop" data-expect-hidden="1">ad</div>
+        <div id="recipe-card" class="tasty-recipes">Recipe Card</div>
+      `],
+      ['www.allrecipes.com', `
+        <div class="mntl-sc-block-adslot" data-expect-hidden="1">ad</div>
+        <div class="mm-ads-gpt-adunit" data-expect-hidden="1">ad</div>
+        <div class="infinite-ad-unit-container" data-expect-hidden="1">ad</div>
+        <div id="recipe-card" class="recipe-card">Recipe Card</div>
+      `],
+      ['www.foodnetwork.com', `
+        <div class="ad-slot" data-expect-hidden="1">ad</div>
+        <div data-module="video-rail" data-expect-hidden="1">rail</div>
+        <div id="recipe-card" class="recipe-card">Recipe Card</div>
+      `]
+    ]) {
+      const state = await runRecipeFixture(host, markup);
+      assert.deepEqual(state, {
+        hasCookieFalse: true,
+        raptiveDetectRan: false,
+        raptiveLightRan: false,
+        styleSurvived: true,
+        bodyVisible: true,
+        hasBridge: false,
+        recipeCardVisible: true,
+        adHiddenCount: state.adTotalCount,
+        adTotalCount: state.adTotalCount
+      }, host);
+    }
+
+    for (const [url, type] of [
+      ['https://ads.rapt-c-1.net/abd/abd.js', 'xmlhttprequest'],
+      ['https://pbs-raptive-us.ay.delivery/setuid', 'image'],
+      ['https://bd.raptivecdn.com/cf/bd.json', 'xmlhttprequest'],
+      ['https://ads.adthrive.com/sites/test/ads.min.js', 'script'],
+      ['https://faves.grow.me/initializeApp.js', 'script']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://bellyfull.net', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://bellyfull.net`);
+    }
+
+    // Dynamic Ad-Shield v1.2.26 injection regression test captured on www.allrecipes.com
+    // Serve the injector from an external same-origin script URL (matching eNqNV...min.js)
+    // so inline acs does not short-circuit the test before dynamic appendChild runs.
+    const arPage = await createPage(cdp, 'about:blank');
+    const arInjectorUrl = 'https://www.allrecipes.com/static/5.226.0/cache/chroma-adshield-injector.min.js';
+    const arInjectorJs = `(function() {
+      const e = document.createElement('script');
+      e.setAttribute('async', '');
+      e.setAttribute('id', 'UzYogMHsGmuXaQ');
+      e.setAttribute('data-sdk', 'l/1.2.26');
+      e.setAttribute('data-cfasync', 'false');
+      e.setAttribute('nowprocket', '');
+      e.setAttribute('src', 'https://html-load.com/_default-app.bundle/1lq_uiX.js');
+      e.setAttribute('onload', 'window.__arTag1Onload = true;');
+      e.setAttribute('onerror', 'window.__arTag1Onerror = true;');
+      document.head.appendChild(e);
+
+      const t = document.createElement('script');
+      t.setAttribute('data-cfasync', 'false');
+      t.setAttribute('nowprocket', '');
+      t.textContent = "((e,h)=>{var a=(y)=>y;(async()=>{n=h.X[a(e.P)],new(0,h.X[a(e.z)])(e.h,n);window.__arTag2Ran = true;})(),window.__arTag2Ran = true;})({P:'P',z:'z',h:'h'},{X:window});";
+      document.head.appendChild(t);
+
+      const ok = document.createElement('script');
+      ok.textContent = 'window.__arOrdinaryDynamicRan = true;';
+      document.head.appendChild(ok);
+
+      window.__arDone = true;
+    })();`;
+    const arHtml = `<!doctype html><html><head>
+      <script>
+        window.__arTag1Onload = false;
+        window.__arTag1Onerror = false;
+        window.__arTag2Ran = false;
+        window.__arOrdinaryDynamicRan = false;
+        window.__arDone = false;
+      </script>
+      <script src="${arInjectorUrl}"></script>
+    </head><body><main>Recipe</main></body></html>`;
+    const removeArListener = cdp.on('Fetch.requestPaused', event => {
+      const isInjector = event.request.url === arInjectorUrl;
+      cdp.send('Fetch.fulfillRequest', {
+        requestId: event.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: isInjector ? 'application/javascript' : 'text/html' }],
+        body: Buffer.from(isInjector ? arInjectorJs : arHtml).toString('base64')
+      }, arPage.sessionId).catch(() => {});
+    }, arPage.sessionId);
+    try {
+      await cdp.send('Fetch.enable', { patterns: [
+        { urlPattern: 'https://www.allrecipes.com/chroma-adshield-dynamic-fixture', resourceType: 'Document' },
+        { urlPattern: arInjectorUrl, resourceType: 'Script' }
+      ] }, arPage.sessionId);
+      await cdp.send('Page.navigate', { url: 'https://www.allrecipes.com/chroma-adshield-dynamic-fixture' }, arPage.sessionId);
+      await waitFor(() => evaluate(cdp, arPage.sessionId, 'window.__arDone === true'), 'allrecipes dynamic fixture ready');
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const arState = await evaluate(cdp, arPage.sessionId, `({
+        tag1Onload: window.__arTag1Onload === true,
+        tag1Onerror: window.__arTag1Onerror === true,
+        tag2Ran: window.__arTag2Ran === true,
+        ordinaryDynamicRan: window.__arOrdinaryDynamicRan === true
+      })`);
+      assert.deepEqual(arState, {
+        tag1Onload: false,
+        tag1Onerror: false,
+        tag2Ran: false,
+        ordinaryDynamicRan: true
+      }, 'allrecipes dynamic Ad-Shield neutralization');
+    } finally {
+      removeArListener();
+      await closeTarget(cdp, arPage.targetId);
+    }
+
+    for (const [url, type] of [
+      ['https://df0wuqg8e68zm.cloudfront.net/bundle.js', 'script'],
+      ['https://6.stg.safe.excitedcanoe.com/session/test', 'script']
+    ]) {
+      const arOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://www.allrecipes.com', tabId: -1
+      })`);
+      assert.ok(arOutcome.matchedRules.length > 0, `expected block rule match for ${url} from https://www.allrecipes.com`);
+
+      const otherOutcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://example.com', tabId: -1
+      })`);
+      assert.equal(otherOutcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://example.com`);
     }
   });
 

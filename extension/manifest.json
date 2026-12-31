@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "122",
   "name": "Chroma Ad-Blocker",
-  "version": "1.13.1",
+  "version": "1.14.0",
   "description": "Multi-layered ad-blocker using ad-acceleration, network blocking, and cosmetic filtering.",
   "permissions": [
     "declarativeNetRequest",
@@ -39,31 +39,7 @@
     },
     {
       "matches": [
-        "*://*.youtube.com/*",
-        "*://*.bellyfull.net/*",
-        "*://*.allrecipes.com/*",
-        "*://*.foodnetwork.com/*",
-        "*://*.epicurious.com/*",
-        "*://*.bbcgoodfood.com/*",
-        "*://*.thekitchn.com/*",
-        "*://*.seriouseats.com/*",
-        "*://*.recipetineats.com/*",
-        "*://*.smittenkitchen.com/*",
-        "*://*.budgetbytes.com/*",
-        "*://*.pinchofyum.com/*",
-        "*://*.sallysbakingaddiction.com/*",
-        "*://*.minimalistbaker.com/*",
-        "*://*.thewoksoflife.com/*",
-        "*://*.americastestkitchen.com/*",
-        "*://cooking.nytimes.com/*",
-        "*://*.weelicious.com/*",
-        "*://*.therecipecritic.com/*",
-        "*://*.acozykitchen.com/*",
-        "*://*.twopeasandtheirpod.com/*",
-        "*://*.halfbakedharvest.com/*",
-        "*://*.pcgamer.com/*",
-        "*://yahoo.com/*",
-        "*://www.yahoo.com/*"
+        "*://*.youtube.com/*"
       ],
       "js": [
         "core/messaging.js",
@@ -74,31 +50,7 @@
     },
     {
       "matches": [
-        "*://*.youtube.com/*",
-        "*://*.bellyfull.net/*",
-        "*://*.allrecipes.com/*",
-        "*://*.foodnetwork.com/*",
-        "*://*.epicurious.com/*",
-        "*://*.bbcgoodfood.com/*",
-        "*://*.thekitchn.com/*",
-        "*://*.seriouseats.com/*",
-        "*://*.recipetineats.com/*",
-        "*://*.smittenkitchen.com/*",
-        "*://*.budgetbytes.com/*",
-        "*://*.pinchofyum.com/*",
-        "*://*.sallysbakingaddiction.com/*",
-        "*://*.minimalistbaker.com/*",
-        "*://*.thewoksoflife.com/*",
-        "*://*.americastestkitchen.com/*",
-        "*://cooking.nytimes.com/*",
-        "*://*.weelicious.com/*",
-        "*://*.therecipecritic.com/*",
-        "*://*.acozykitchen.com/*",
-        "*://*.twopeasandtheirpod.com/*",
-        "*://*.halfbakedharvest.com/*",
-        "*://*.pcgamer.com/*",
-        "*://yahoo.com/*",
-        "*://www.yahoo.com/*"
+        "*://*.youtube.com/*"
       ],
       "js": [
         "content/interceptor.js"
@@ -113,38 +65,6 @@
       ],
       "js": [
         "content/yt_handler.js"
-      ],
-      "run_at": "document_start",
-      "world": "MAIN",
-      "all_frames": true
-    },
-    {
-      "matches": [
-        "*://*.bellyfull.net/*",
-        "*://*.allrecipes.com/*",
-        "*://*.foodnetwork.com/*",
-        "*://*.epicurious.com/*",
-        "*://*.bbcgoodfood.com/*",
-        "*://*.thekitchn.com/*",
-        "*://*.seriouseats.com/*",
-        "*://*.recipetineats.com/*",
-        "*://*.smittenkitchen.com/*",
-        "*://*.budgetbytes.com/*",
-        "*://*.pinchofyum.com/*",
-        "*://*.sallysbakingaddiction.com/*",
-        "*://*.minimalistbaker.com/*",
-        "*://*.thewoksoflife.com/*",
-        "*://*.americastestkitchen.com/*",
-        "*://cooking.nytimes.com/*",
-        "*://*.weelicious.com/*",
-        "*://*.therecipecritic.com/*",
-        "*://*.acozykitchen.com/*",
-        "*://*.twopeasandtheirpod.com/*",
-        "*://*.halfbakedharvest.com/*",
-        "*://*.pcgamer.com/*"
-      ],
-      "js": [
-        "content/recipes.js"
       ],
       "run_at": "document_start",
       "world": "MAIN",

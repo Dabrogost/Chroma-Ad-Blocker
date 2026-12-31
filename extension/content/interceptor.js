@@ -453,17 +453,10 @@
 
   // Domains where the secure bridge and pristine API wrappers are provisioned.
   const BRIDGE_DOMAINS = [
-    'youtube.com',
-    'bellyfull.net', 'allrecipes.com', 'foodnetwork.com', 'epicurious.com',
-    'bbcgoodfood.com', 'thekitchn.com', 'seriouseats.com', 'recipetineats.com',
-    'smittenkitchen.com', 'budgetbytes.com', 'pinchofyum.com',
-    'sallysbakingaddiction.com', 'minimalistbaker.com', 'thewoksoflife.com',
-    'americastestkitchen.com', 'cooking.nytimes.com', 'weelicious.com',
-    'therecipecritic.com', 'acozykitchen.com', 'twopeasandtheirpod.com',
-    'halfbakedharvest.com', 'pcgamer.com'
+    'youtube.com'
   ];
   const bridgeHostname = String(window.location?.hostname || '').toLowerCase().replace(/\.$/, '');
-  const isBridgeDomain = bridgeHostname === 'yahoo.com' || bridgeHostname === 'www.yahoo.com' || BRIDGE_DOMAINS.some(domain =>
+  const isBridgeDomain = BRIDGE_DOMAINS.some(domain =>
     bridgeHostname === domain || bridgeHostname.endsWith('.' + domain)
   );
 

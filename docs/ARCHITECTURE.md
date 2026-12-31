@@ -19,7 +19,7 @@ Paths below are relative to `extension/`. Use this map to connect a feature to i
 | Settings and lifecycle | `background/background.js` registers lifecycle handlers; `background/configCoordinator.js` serializes settings mutations; `background/configState.js` validates configuration; `core/messageRouter.js` validates message senders. | [Lifecycle boundaries](#service-worker-lifecycle-boundaries), [configuration](INSTALL.md#configuration) |
 | Network policy and subscriptions | `background/dnrState.js` serializes DNR updates; `background/defaultDynamicRules.js` supplies compatibility and URL-cleanup rules; `subscriptions/manager.js`, `parser.js`, `dnr.js`, and `budget.js` fetch, compile, and allocate subscription rules. | [Filter lists](FILTER_LISTS.md) |
 | Spotify | `background/spotifyRules.js` produces independently gated ad-media redirects and podcast exceptions; `media/noop-1s.mp4` is the packaged redirect target. Playback data and JavaScript built-ins are unchanged. | [Spotify protection](SPOTIFY.md) |
-| Page cleanup and media | `content/content.js` applies cosmetics and De-AMP behavior; `content/zapper.js` creates local selectors; `content/protection.js` and `interceptor.js` coordinate the trusted configuration bridge; `yt_handler.js` and `recipes.js` handle matched platforms. | [Page execution flow](#page-execution-flow), [YouTube](YOUTUBE.md), [features](FEATURES.md) |
+| Page cleanup and media | `content/content.js` applies cosmetics and De-AMP behavior; `content/zapper.js` creates local selectors; `content/protection.js` and `interceptor.js` coordinate the trusted configuration bridge on YouTube; `yt_handler.js` handles YouTube. | [Page execution flow](#page-execution-flow), [YouTube](YOUTUBE.md), [features](FEATURES.md) |
 | Scriptlets and fingerprinting | `scriptlets/engine.js` manages registrations; `lib.js` holds bundled implementations; `userResources.js` processes user-selected code; `fingerprintRandomization.js` implements optional page-side fingerprint changes. | [Advanced User Scriptlets](ADVANCED_USER_SCRIPTLETS.md) |
 | Proxy and browser controls | `background/proxy.js` builds PAC routes and handles authentication; `webrtc.js` and `browserPrivacy.js` apply browser controls and report their state. | [Media Proxy Router](MEDIA_PROXY_ROUTER.md), [privacy features](FEATURES.md) |
 | Statistics and diagnostics | `background/stats.js` aggregates protection events; `requestLog.js` keeps a separate bounded DNR match log; `health.js` inspects runtime state; `diagnostics.js` records sanitized failures. | [Statistics & Health](STATISTICS.md) |
@@ -44,16 +44,11 @@ graph TD
     LOAD --> CONTENT["content.js<br/>all URLs, isolated world"]:::ext
     CONTENT -->|"cosmetic CSS + DOM cleanup"| PAGE
 
-    LOAD --> BRIDGEHOST{"YouTube or supported<br/>recipe host?"}:::actor
+    LOAD --> BRIDGEHOST{"YouTube?"}:::actor
     BRIDGEHOST -->|"yes"| PROTECTION["protection.js<br/>isolated-world config authority"]:::ext
     PROTECTION -->|"authenticated MessagePort"| INTERCEPTOR["interceptor.js<br/>MAIN-world validated snapshot"]:::main
-    INTERCEPTOR --> MEDIA{"YouTube?"}:::actor
-    MEDIA -->|"yes"| HANDLERS["yt_handler.js<br/>strip YouTube JSON or accelerate ads"]:::main
+    INTERCEPTOR --> HANDLERS["yt_handler.js<br/>strip YouTube JSON or accelerate ads"]:::main
     HANDLERS --> PAGE
-
-    INTERCEPTOR --> RECIPES{"Supported recipe/blog host?"}:::actor
-    RECIPES -->|"active and not whitelisted"| RECIPE["recipes.js<br/>reversible layout protection + containment"]:::main
-    RECIPE --> PAGE
 
     LOAD --> SCRIPTLETS["Registered scriptlets / optional FPR<br/>MAIN world, matched by rule"]:::main
     SCRIPTLETS --> PAGE
@@ -169,19 +164,13 @@ Public bridge events are notification-only: handlers re-read the validated snaps
 
 This specialized platform layer intercepts raw JSON responses from the YouTube API and surgically removes ad metadata, such as `adPlacements` and `playerAds`, before the player reads them. Stripping operates independently of acceleration: it can be used alone, or acceleration can remain enabled as a fallback for an ad that survives payload cleanup. Session state is closure-owned, so host-page scripts cannot directly write it; pages can observe visible player behavior and can read the exposed bridge configuration.
 
-### Layer 6: Recipe & Blog Protection (recipes.js)
+### Layer 6: Recipe, Blog & PC Gamer Protection (`rules_recipes.json` + `chroma-lib.txt`)
 
-This defense-in-depth layer is optimized for high-clutter recipe and lifestyle blogs, including CafeMedia/Raptive and Dotdash Meredith sites.
+Recipe/lifestyle blogs (CafeMedia/Raptive, Dotdash Meredith, Mediavine, WBD) and PC Gamer are protected without static MAIN-world content scripts:
 
-It implements:
-
-- **Style Protection**: Prevents aggressive anti-adblock scripts from stripping `<style>` and `<link>` elements, preserving the site's layout.
-- **Recipe Content Preservation**: Uses semantic and container-based exclusion so ingredients and instructions are not accidentally hidden by cosmetic filters.
-- **Anti-Adblock Containment**: Neutralizes known anti-adblock recovery payloads in script handlers and redirects, and suppresses intrusive alert/confirm dialogs.
-- **Scroll Lock Recovery**: Dynamically detects and reverses scroll locks such as `overflow: hidden` and body-hiding tactics used by ad-block walls.
-- **Site-Specific Rules**: Includes cosmetic overrides for major platforms like AllRecipes, Food Network, NYT Cooking, and Serious Eats.
-
-Recipe behavior loads inert and activates only after the trusted bridge reports master protection active and the current site not whitelisted. A disable or whitelist change in an already-open tab disconnects observers, cancels scheduled sweeps, removes Chroma-owned styles, restores Chroma-hidden inline styles when still unchanged, and deactivates API patches. API properties are restored only while Chroma's wrapper still owns the slot, so later page-owned replacements are preserved. Re-enabling does not accumulate wrappers, observers, or stylesheets.
+- **Static DNR Rules (`extension/rules/rules_recipes.json`)**: Blocks known ad and anti-adblock loader domains (`raptive.com`, `adthrive.com`, `mediavine.com`, `browseteriyaki.com`, `html-load.com`, `content-loader.com`, `error-report.com`, etc.) at the network layer.
+- **Scoped Scriptlets (`extension/subscriptions/chroma-lib.txt`)**: Runs `userScripts`-registered protections (`protect-stylesheets`, `prevent-innerhtml-clear`, `release-scroll-lock`, `set-cookie`, `rmnt`, `acs`, `remove-attr` `asap`, `set-constant`) only on matched hosts.
+- **Isolated-World Cosmetics (`extension/subscriptions/chroma-lib.txt`)**: Hides ad, sticky-video, and newsletter-modal slots via `content.js` without hiding `body.adthrive-*` classes or recipe cards.
 
 ### Layer 7: Dynamic Ad Acceleration (yt_handler.js)
 

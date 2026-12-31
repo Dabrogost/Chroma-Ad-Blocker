@@ -1636,6 +1636,1282 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('Rumble rules prune embedJS/feed RAC ads, block rac/creatives, and hide empty RAC banner slots', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const blockRacCreatives = parsedList.networkRules.find(
+      rule => rule.condition?.urlFilter === '||hugh.cdn.rumble.cloud/rac/creatives/'
+    );
+    assert.ok(blockRacCreatives, 'must block ||hugh.cdn.rumble.cloud/rac/creatives/');
+    assert.strictEqual(blockRacCreatives.action?.type, 'block');
+    assert.deepStrictEqual(plain(blockRacCreatives.condition?.initiatorDomains), ['rumble.com']);
+
+    for (const safePattern of [
+      'hugh.cdn.rumble.cloud/video/',
+      'hugh.cdn.rumble.cloud/live/',
+      'hugh.cdn.rumble.cloud/s/',
+      'rumble.com/live-hls-dvr/',
+      'rumble.com/hls-vod/',
+      'global.ketchcdn.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('rumble.com'))
+        ),
+        `must not block ${safePattern} on rumble.com`
+      );
+    }
+
+    const cosmeticSelectors = parsedList.cosmeticRules
+      .filter(rule => rule.domains?.includes('rumble.com') && !rule.isException)
+      .map(rule => rule.selector);
+    for (const sel of [
+      '[data-zone-id].js-rac-desktop-container',
+      '[data-zone-id].js-rac-tablet-container',
+      '[data-zone-id].js-rac-mobile-container',
+      'rum-rac-ad'
+    ]) {
+      assert.ok(cosmeticSelectors.includes(sel), `must hide ${sel} on rumble.com`);
+    }
+
+    const vodEmbedPayload = {
+      live: 0,
+      duration: 38,
+      u: { mp4: { url: 'https://hugh.cdn.rumble.cloud/video/test.mp4' } },
+      a: {
+        timeout: -1,
+        u: '3',
+        aden: [1, 0, 1],
+        ov: false,
+        ads: [{ timecode: 0, waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] }],
+        pause_ads_params: { zone: 469 }
+      }
+    };
+    const expectedVodEmbedPruned = {
+      live: 0,
+      duration: 38,
+      u: { mp4: { url: 'https://hugh.cdn.rumble.cloud/video/test.mp4' } },
+      a: { timeout: -1, u: '3', aden: [1, 0, 1], ov: false }
+    };
+
+    const liveEmbedPayload = {
+      live: 2,
+      livestream_has_dvr: true,
+      u: { hls: { url: 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8' } },
+      a: {
+        timeout: -1,
+        u: '3',
+        ads: [{ timecode: 0 }],
+        ls_midroll: { waterfall: [{ url: 'https://a.ads.rmbl.ws/video?a=15' }] },
+        pause_ads_params: { zone: 469 }
+      }
+    };
+    const expectedLiveEmbedPruned = {
+      live: 2,
+      livestream_has_dvr: true,
+      u: { hls: { url: 'https://rumble.com/live-hls-dvr/AlDZUYoMucQ/playlist.m3u8' } },
+      a: { timeout: -1, u: '3' }
+    };
+
+    const homepageClaimPayload = {
+      user: { logged_in: false },
+      data: {
+        kind: 'mixed_content',
+        items: [
+          { id: 1, title: 'Organic Video' },
+          { id: 2, title: 'Null Boosted', boosted: null },
+          {
+            id: 3,
+            title: 'Boosted Ad',
+            boosted: {
+              type: 1,
+              impression: 'https://d4.ads.rmbl.ws/i?tid=1',
+              asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/0e/ca/49776/3a/176470.jpg'
+            }
+          }
+        ]
+      }
+    };
+    const expectedHomepageClaimPruned = {
+      user: { logged_in: false },
+      data: {
+        kind: 'mixed_content',
+        items: [
+          { id: 1, title: 'Organic Video' },
+          { id: 2, title: 'Null Boosted', boosted: null }
+        ]
+      }
+    };
+
+    const autoplayPayload = {
+      data: {
+        videos: [
+          { id: 10, boosted: { type: 1, impression: 'https://d4.ads.rmbl.ws/i?tid=2' } },
+          { id: 11, title: 'Related Organic' }
+        ]
+      }
+    };
+    const expectedAutoplayPruned = {
+      data: {
+        videos: [{ id: 11, title: 'Related Organic' }]
+      }
+    };
+
+    const homepageLayoutPayload = {
+      data: {
+        sections: [
+          {
+            id: 'mixed_content',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 101, title: 'Organic Section Item' },
+              { id: 102, title: 'Null Boosted Section Item', boosted: null },
+              {
+                id: 103,
+                title: 'Inline Boosted Ad',
+                boosted: {
+                  type: 1,
+                  impression: 'https://d4.ads.rmbl.ws/i?tid=10',
+                  asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/73/0b/50571/40/176474.jpg'
+                }
+              }
+            ]
+          },
+          { id: 'ad_block', kind: 'ad_block', params: { desktop_zone_id: 40, mobile_zone_id: 41 } },
+          {
+            id: 'mixed_content:2',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 201, title: 'Second Organic Item' },
+              {
+                id: 202,
+                title: 'Second Inline Boosted Ad',
+                boosted: {
+                  type: 1,
+                  impression: 'https://d4.ads.rmbl.ws/i?tid=11',
+                  asset: 'https://hugh.cdn.rumble.cloud/rac/creatives/2f/2d/50118/74/176364.jpg'
+                }
+              }
+            ]
+          },
+          { id: 'shorts_videos', kind: 'shorts', params: null, items: [] }
+        ]
+      }
+    };
+    const expectedHomepageLayoutPruned = {
+      data: {
+        sections: [
+          {
+            id: 'mixed_content',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 101, title: 'Organic Section Item' },
+              { id: 102, title: 'Null Boosted Section Item', boosted: null }
+            ]
+          },
+          {
+            id: 'mixed_content:2',
+            kind: 'mixed_content',
+            params: null,
+            items: [
+              { id: 201, title: 'Second Organic Item' }
+            ]
+          },
+          { id: 'shorts_videos', kind: 'shorts', params: null, items: [] }
+        ]
+      }
+    };
+
+    for (const host of ['rumble.com', 'www.rumble.com', 'notrumble.com', 'rumble.com.example']) {
+      const shouldPrune = host === 'rumble.com' || host === 'www.rumble.com';
+      class MockResponse {
+        constructor(data) { this._data = data; }
+        async json() { return JSON.parse(JSON.stringify(this._data)); }
+      }
+      const { sandbox } = page(host, { Response: MockResponse });
+
+      for (const [label, before, after] of [
+        ['embedJS VOD', vodEmbedPayload, expectedVodEmbedPruned],
+        ['embedJS Live', liveEmbedPayload, expectedLiveEmbedPruned],
+        ['homepage/claim', homepageClaimPayload, expectedHomepageClaimPruned],
+        ['video.autoplay', autoplayPayload, expectedAutoplayPruned],
+        ['homepage/layout', homepageLayoutPayload, expectedHomepageLayoutPruned]
+      ]) {
+        sandbox.input = JSON.stringify(before);
+        assert.deepStrictEqual(
+          plain(vm.runInContext('JSON.parse(input)', sandbox)),
+          shouldPrune ? after : before,
+          `${host} JSON.parse ${label}`
+        );
+
+        sandbox.rawPayload = before;
+        const viaResponse = await vm.runInContext('new Response(rawPayload).json()', sandbox);
+        assert.deepStrictEqual(
+          plain(viaResponse),
+          shouldPrune ? after : before,
+          `${host} Response.json ${label}`
+        );
+      }
+    }
+  });
+
+  await t.test('PBS rules hide SponsorshipUnit slots and strip in-flow ad class without touching credits, SSR units, or player hosts', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const hideRule = parsedList.cosmeticRules.find(rule =>
+      rule.selector === '[data-sentry-component="SponsorshipUnit"]' &&
+      rule.domains?.includes('pbs.org') &&
+      !rule.isException
+    );
+    assert.ok(hideRule, 'must hide [data-sentry-component="SponsorshipUnit"] on pbs.org');
+
+    const removeAttrRule = parsedList.scriptletRules.find(rule =>
+      rule.scriptlet === 'remove-attr' &&
+      rule.domains?.includes('pbs.org')
+    );
+    assert.ok(removeAttrRule, 'must include remove-attr scriptlet on pbs.org');
+    assert.deepStrictEqual(
+      plain(removeAttrRule.args),
+      ['class', '[data-sentry-component="SponsorshipUnit"][class*="sponsorship_unit__in_flow"]']
+    );
+
+    assert.ok(
+      !parsedList.scriptletRules.some(rule =>
+        rule.scriptlet === 'google-ima' &&
+        (rule.domains?.includes('pbs.org') || rule.domains?.includes('player.pbs.org'))
+      ),
+      'must not add google-ima stub on pbs.org or player.pbs.org'
+    );
+
+    for (const safeHost of [
+      'player.pbs.org',
+      'vjs.zencdn.net',
+      'ga.pbs-video.pbs.org',
+      'lls.pbs.org',
+      'proxy.drm.pbs.org',
+      'urs.pbs.org'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('pbs.org'))
+        ),
+        `must not block ${safeHost} on pbs.org`
+      );
+    }
+
+    const makeEl = (attrs) => {
+      const map = new Map(Object.entries(attrs));
+      return {
+        hasAttribute(name) { return map.has(name); },
+        getAttribute(name) { return map.has(name) ? map.get(name) : null; },
+        setAttribute(name, val) { map.set(name, String(val)); },
+        removeAttribute(name) { map.delete(name); }
+      };
+    };
+
+    const matchesTarget = (el, sel) => {
+      if (sel !== '[data-sentry-component="SponsorshipUnit"][class*="sponsorship_unit__in_flow"]') return false;
+      return el.getAttribute('data-sentry-component') === 'SponsorshipUnit' &&
+        String(el.getAttribute('class') || '').includes('sponsorship_unit__in_flow');
+    };
+
+    for (const host of ['pbs.org', 'www.pbs.org', 'notpbs.org', 'pbs.org.example']) {
+      const shouldProtect = host === 'pbs.org' || host === 'www.pbs.org';
+      const inFlowUnit = makeEl({
+        'data-sentry-component': 'SponsorshipUnit',
+        class: 'fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__in_flow'
+      });
+      const lateInFlowUnit = makeEl({
+        'data-sentry-component': 'SponsorshipUnit',
+        class: 'fSHMQW_sponsorship_unit'
+      });
+      const ssrBillboardUnit = makeEl({
+        'data-sentry-component': 'SponsorshipUnit',
+        class: 'fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__full_width'
+      });
+      const credits = makeEl({
+        'data-sentry-component': 'SponsorshipText',
+        class: 'sUywgG_sponsorship_text visible_above_sm'
+      });
+      const helpRow = makeEl({
+        class: 'f-EKcW_sponsorship_video_help_row sponsorship_row__top'
+      });
+      const allEls = [inFlowUnit, lateInFlowUnit, ssrBillboardUnit, credits, helpRow];
+
+      const observers = [];
+      const rafQueue = [];
+      const doc = {
+        documentElement: { nodeType: 1 },
+        querySelectorAll(sel) { return allEls.filter(el => matchesTarget(el, sel)); }
+      };
+      class MockObserver {
+        constructor(cb) { this.cb = cb; observers.push(this); }
+        observe() {}
+        disconnect() {}
+      }
+
+      page(host, {
+        document: doc,
+        MutationObserver: MockObserver,
+        requestAnimationFrame(cb) { rafQueue.push(cb); }
+      });
+
+      assert.strictEqual(inFlowUnit.hasAttribute('class'), !shouldProtect, `${host} initial in-flow unit`);
+      assert.strictEqual(lateInFlowUnit.hasAttribute('class'), true, `${host} pre-hydration unit untouched`);
+      assert.strictEqual(ssrBillboardUnit.hasAttribute('class'), true, `${host} SSR billboard unit untouched`);
+      assert.strictEqual(credits.hasAttribute('class'), true, `${host} SponsorshipText untouched`);
+      assert.strictEqual(helpRow.hasAttribute('class'), true, `${host} help row untouched`);
+
+      // Simulate post-hydration addition of *_sponsorship_unit__in_flow
+      lateInFlowUnit.setAttribute('class', 'fSHMQW_sponsorship_unit fSHMQW_sponsorship_unit__in_flow');
+      for (const obs of observers) obs.cb();
+      while (rafQueue.length > 0) rafQueue.shift()();
+
+      assert.strictEqual(lateInFlowUnit.hasAttribute('class'), !shouldProtect, `${host} late in-flow unit`);
+      assert.strictEqual(ssrBillboardUnit.hasAttribute('class'), true, `${host} SSR billboard still untouched`);
+      assert.strictEqual(credits.hasAttribute('class'), true, `${host} SponsorshipText still untouched`);
+      assert.strictEqual(helpRow.hasAttribute('class'), true, `${host} help row still untouched`);
+    }
+  });
+
+  await t.test('ChatGPT rules disable Bazaar ad Statsig gates without touching SSE/suppress_ads probes or core endpoints', async () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const scriptletRule = parsedList.scriptletRules.find(rule =>
+      rule.scriptlet === 'chatgpt-no-ads' &&
+      rule.domains?.includes('chatgpt.com')
+    );
+    assert.ok(scriptletRule, 'must include chatgpt-no-ads scriptlet on chatgpt.com');
+
+    for (const expectedFilter of [
+      '||chatgpt.com/backend-api/bazaar/',
+      '||chatgpt.com/backend-api/conversations/*/message_supplements',
+      '||chatgpt.com/backend-api/ads-manager/sidebar/'
+    ]) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('chatgpt.com') &&
+        r.condition?.resourceTypes?.includes('xmlhttprequest')
+      );
+      assert.ok(rule, `must block ${expectedFilter} XHR on chatgpt.com`);
+    }
+
+    for (const safeUrl of [
+      '/backend-api/f/conversation',
+      '/backend-api/settings/user',
+      '/backend-api/me',
+      'images.openai.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeUrl) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('chatgpt.com'))
+        ),
+        `must not block ${safeUrl} on chatgpt.com`
+      );
+    }
+
+    const buildColumnsPayload = () => JSON.stringify([
+      'statsig-columns-v1',
+      { time: 1798613718838, has_updates: true, hash_used: 'djb2' },
+      [[
+        1,
+        ['id_type', 'rule_id', 'secondary_exposures', 'version', 'value'],
+        ['1357702419', '665873859', '912212197', '1250100759', '1968468115', '999999999'],
+        ['userID', 'userID', 'userID', 'userID', 'userID', 'userID'],
+        ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'],
+        [[], [], [], [], [], []],
+        [3, 122, 10, 17, 5, 1],
+        [true, true, true, true, true, true]
+      ]],
+      [],
+      [[
+        1,
+        ['explicit_parameters', 'id_type', 'is_device_based', 'rule_id', 'secondary_exposures', 'undelegated_secondary_exposures', 'version', 'value'],
+        ['1402002035', '1648954249'],
+        [[], []],
+        ['ads_segment_id', 'userID'],
+        [false, false],
+        ['default', 'default'],
+        [[], []],
+        [[], []],
+        [63, 42],
+        [
+          {
+            enabled: true,
+            conversation_ads_hydration_enabled: true,
+            enable_image_gen_render_while_streaming: true,
+            multi_ad_navigation_enabled: true
+          },
+          {
+            suppress_ads: false,
+            suppress_upsell: false
+          }
+        ]
+      ]]
+    ]);
+
+    const bootstrapRaw = JSON.stringify({
+      statsigPayloadEncoding: 'columns-v1',
+      statsigPayload: buildColumnsPayload()
+    });
+    const columnsRaw = buildColumnsPayload();
+    const standardStatsigRaw = JSON.stringify({
+      feature_gates: {
+        '1357702419': { value: true },
+        '665873859': { value: true },
+        '912212197': { value: true },
+        '1250100759': { value: true },
+        '1968468115': { value: true },
+        '999999999': { value: true }
+      },
+      layer_configs: {
+        '1402002035': {
+          value: {
+            enabled: true,
+            conversation_ads_hydration_enabled: true,
+            enable_image_gen_render_while_streaming: true,
+            multi_ad_navigation_enabled: true
+          }
+        },
+        '1648954249': {
+          value: { suppress_ads: false }
+        }
+      }
+    });
+    const sseAdRaw = JSON.stringify({
+      type: 'ads',
+      placement_name: 'conversational_bottom',
+      visibility: { status: 'allowed' },
+      content: { ads_request_id: 'req-1', carousel_cards: [{ ad_data_token: 'tok-1' }] }
+    });
+
+    for (const host of ['chatgpt.com', 'www.chatgpt.com', 'notchatgpt.com', 'chatgpt.com.example']) {
+      const shouldDisable = host === 'chatgpt.com' || host === 'www.chatgpt.com';
+      const expectedAdFlag = !shouldDisable;
+
+      const { sandbox } = page(host, {
+        Response: class MockResponse {
+          constructor(body) { this._body = body; }
+          json() { return Promise.resolve(JSON.parse(this._body)); }
+        }
+      });
+
+      const result = vm.runInContext(`(async () => {
+        // Test 1: client-bootstrap + columns-v1 + reviver structuredClone bypass
+        const boot = JSON.parse(${JSON.stringify(bootstrapRaw)});
+        let captured;
+        JSON.parse(boot.statsigPayload, (k, v) => {
+          if (k === '') captured = JSON.parse(JSON.stringify(v));
+          return v;
+        });
+
+        // Test 2: direct JSON.parse(columnsV1Str, reviver)
+        let directCaptured;
+        JSON.parse(${JSON.stringify(columnsRaw)}, (k, v) => {
+          if (k === '') directCaptured = JSON.parse(JSON.stringify(v));
+          return v;
+        });
+
+        // Test 3: standard Statsig JSON via JSON.parse (with & without reviver) and Response.prototype.json
+        const stdNoReviver = JSON.parse(${JSON.stringify(standardStatsigRaw)});
+        let stdReviverCaptured;
+        JSON.parse(${JSON.stringify(standardStatsigRaw)}, (k, v) => {
+          if (k === '') stdReviverCaptured = JSON.parse(JSON.stringify(v));
+          return v;
+        });
+        const stdResp = await new Response(${JSON.stringify(standardStatsigRaw)}).json();
+
+        // Test 4: A5YA.c SSE reviver bypass MUST stay completely untouched
+        let extractedSse;
+        const dummy = {};
+        const sseRet = JSON.parse(${JSON.stringify(sseAdRaw)}, function(k, v) {
+          return k === '' && v && typeof v === 'object' && v.type === 'ads' ? (extractedSse = v, dummy) : v;
+        });
+        const sseObj = extractedSse ?? sseRet;
+
+        const gateValues = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+        const layerMap = (tbl) => Object.fromEntries(tbl[2].map((id, i) => [id, tbl[3 + tbl[1].indexOf('value')][i]]));
+
+        return {
+          bootGates: gateValues(captured[2][0]),
+          bootLayers: layerMap(captured[4][0]),
+          directGates: gateValues(directCaptured[2][0]),
+          directLayers: layerMap(directCaptured[4][0]),
+          stdNoReviver,
+          stdReviverCaptured,
+          stdResp,
+          sseObj
+        };
+      })()`, sandbox);
+
+      const resolved = await result;
+      for (const gateId of ['1357702419', '665873859', '912212197', '1250100759', '1968468115']) {
+        assert.strictEqual(resolved.bootGates[gateId], expectedAdFlag, `${host} boot gate ${gateId}`);
+        assert.strictEqual(resolved.directGates[gateId], expectedAdFlag, `${host} direct gate ${gateId}`);
+        assert.strictEqual(resolved.stdNoReviver.feature_gates[gateId].value, expectedAdFlag, `${host} stdNoReviver gate ${gateId}`);
+        assert.strictEqual(resolved.stdReviverCaptured.feature_gates[gateId].value, expectedAdFlag, `${host} stdReviver gate ${gateId}`);
+        assert.strictEqual(resolved.stdResp.feature_gates[gateId].value, expectedAdFlag, `${host} stdResp gate ${gateId}`);
+      }
+
+      assert.strictEqual(resolved.bootGates['999999999'], true, `${host} boot non-ad gate`);
+      assert.strictEqual(resolved.directGates['999999999'], true, `${host} direct non-ad gate`);
+      assert.strictEqual(resolved.stdNoReviver.feature_gates['999999999'].value, true, `${host} stdNoReviver non-ad gate`);
+      assert.strictEqual(resolved.stdResp.feature_gates['999999999'].value, true, `${host} stdResp non-ad gate`);
+
+      for (const flag of ['enabled', 'conversation_ads_hydration_enabled', 'enable_image_gen_render_while_streaming']) {
+        assert.strictEqual(resolved.bootLayers['1402002035'][flag], expectedAdFlag, `${host} boot layer ${flag}`);
+        assert.strictEqual(resolved.directLayers['1402002035'][flag], expectedAdFlag, `${host} direct layer ${flag}`);
+        assert.strictEqual(resolved.stdNoReviver.layer_configs['1402002035'].value[flag], expectedAdFlag, `${host} stdNoReviver layer ${flag}`);
+        assert.strictEqual(resolved.stdReviverCaptured.layer_configs['1402002035'].value[flag], expectedAdFlag, `${host} stdReviver layer ${flag}`);
+        assert.strictEqual(resolved.stdResp.layer_configs['1402002035'].value[flag], expectedAdFlag, `${host} stdResp layer ${flag}`);
+      }
+
+      assert.strictEqual(resolved.bootLayers['1402002035'].multi_ad_navigation_enabled, true, `${host} boot multi_ad_navigation_enabled`);
+      assert.strictEqual(resolved.bootLayers['1648954249'].suppress_ads, false, `${host} boot suppress_ads untouched`);
+      assert.strictEqual(resolved.stdNoReviver.layer_configs['1648954249'].value.suppress_ads, false, `${host} std suppress_ads untouched`);
+
+      assert.strictEqual(resolved.sseObj.visibility.status, 'allowed', `${host} SSE visibility.status untouched`);
+      assert.strictEqual(resolved.sseObj.content.carousel_cards.length, 1, `${host} SSE carousel_cards untouched`);
+    }
+  });
+
+  await t.test('SoundCloud rules block first-party audio-ads and promoted XHRs and hide display ad slots without touching streaming endpoints', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    for (const expectedFilter of [
+      '||api-v2.soundcloud.com/audio-ads',
+      '||api-v2.soundcloud.com/promoted/'
+    ]) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('soundcloud.com') &&
+        r.condition?.resourceTypes?.includes('xmlhttprequest')
+      );
+      assert.ok(rule, `must block ${expectedFilter} XHR on soundcloud.com`);
+    }
+
+    for (const selector of ['.bannerAd', '#div-gpt-ad-interstitial']) {
+      const hideRule = parsedList.cosmeticRules.find(rule =>
+        rule.selector === selector &&
+        rule.domains?.includes('soundcloud.com') &&
+        !rule.isException
+      );
+      assert.ok(hideRule, `must hide ${selector} on soundcloud.com`);
+    }
+
+    for (const safePattern of [
+      '/media/',
+      '/tracks',
+      '/playlists',
+      '/me/suggested/users/who_to_follow',
+      'playback.media-streaming.soundcloud.cloud',
+      'i1.sndcdn.com',
+      'wave.sndcdn.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safePattern) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('soundcloud.com'))
+        ),
+        `must not block ${safePattern} on soundcloud.com`
+      );
+    }
+  });
+
+  await t.test('OP.GG rules block opgg.beer ad stack and hide ad slots without touching Next.js or stats CDNs', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const beerRule = parsedList.networkRules.find(r =>
+      r.action?.type === 'block' &&
+      r.condition?.urlFilter === '||opgg.beer^' &&
+      r.condition?.initiatorDomains?.includes('op.gg')
+    );
+    assert.ok(beerRule, 'must block ||opgg.beer^ on op.gg');
+
+    for (const selector of ['[data-opgg-ad-slot]', '[data-reviq-sticky-ad]']) {
+      const hideRule = parsedList.cosmeticRules.find(rule =>
+        rule.selector === selector &&
+        rule.domains?.includes('op.gg') &&
+        !rule.isException
+      );
+      assert.ok(hideRule, `must hide ${selector} on op.gg`);
+    }
+
+    for (const safeHost of [
+      'c-lol-web.op.gg',
+      's-opgg-kit.op.gg',
+      's-stats-platform-cdn.op.gg',
+      's-qwer.op.gg',
+      'opgg-static.akamaized.net',
+      'meta-static.op.gg',
+      'opgg.rybbit.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('op.gg'))
+        ),
+        `must not block ${safeHost} on op.gg`
+      );
+    }
+  });
+
+  await t.test('U.GG rules neutralize Ad-Shield and Freestar inline recovery without breaking ordinary scripts or core hosts', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const uggScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('u.gg'));
+    assert.strictEqual(uggScriptlets.length, 5, 'must have 5 u.gg scriptlet rules');
+    assert.ok(uggScriptlets.some(r => r.scriptlet === 'rmnt' && r.args[0] === 'script' && r.args[1].includes('Collectors')));
+    assert.ok(uggScriptlets.some(r => r.scriptlet === 'rmnt' && r.args[0] === 'script' && r.args[1].includes('fs\\.adb')));
+    for (const prop of ['btoa', 'document.createElement', 'atob']) {
+      assert.ok(uggScriptlets.some(r => r.scriptlet === 'acs' && r.args[0] === prop), `must include acs trap for ${prop}`);
+    }
+
+    for (const expectedFilter of [
+      '||html-load.cc^',
+      '||bestborder.biz^',
+      '||quietmaple.info^',
+      '||quietmaple.mobi^',
+      '||modesthill.info^',
+      '||config.config-factory.com^',
+      '||config.content-settings.com^',
+      '||config.site-config.com^',
+      '||config.frfigures.com^',
+      '||site-config.com/v2/abr'
+    ]) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('u.gg')
+      );
+      assert.ok(rule, `must block ${expectedFilter} on u.gg`);
+    }
+
+    for (const selector of ['[data-ad-unit^="u-gg_"]', '[data-house-ad]', '.fs-sticky-footer', '#oop-flex', '[data-primis-wrapper]']) {
+      assert.ok(
+        parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('u.gg') && !r.isException),
+        `must hide ${selector} on u.gg`
+      );
+    }
+
+    for (const safeHost of ['static-bigbrain.u.gg', 'static.bigbrain.gg', 'stats2.u.gg', 'wp-prod.bigbrain.gg', 'auth.u.gg', 'u.gg/api']) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('u.gg'))
+        ),
+        `must not block ${safeHost} on u.gg`
+      );
+    }
+
+    for (const host of ['u.gg', 'www.u.gg', 'notu.gg', 'u.gg.example']) {
+      const shouldAbort = host === 'u.gg' || host === 'www.u.gg';
+      const currentScript = { src: '', textContent: '' };
+      const { sandbox } = page(host, {
+        btoa: (s) => Buffer.from(String(s)).toString('base64'),
+        atob: (s) => Buffer.from(String(s), 'base64').toString('utf8'),
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: {
+          documentElement: { nodeType: 1 },
+          readyState: 'loading',
+          currentScript,
+          createElement: (tag) => ({ tagName: String(tag).toUpperCase() }),
+          createTreeWalker: () => ({ nextNode: () => null }),
+          querySelectorAll: () => [],
+          addEventListener() {}
+        }
+      });
+
+      const runInline = (code, body) => {
+        currentScript.textContent = code;
+        try {
+          body();
+          return true;
+        } catch (err) {
+          if (err && err.name === 'ReferenceError') return false;
+          throw err;
+        }
+      };
+
+      const adShieldCode = 'const Collectors={HTMLIFrameElement_contentWindow:()=>1}; const k="__sa_"+window.btoa(location.href); window.__as_ready_resolve=[]; atob("aHRtbC1sb2FkLmNj");';
+      const adShieldCompleted = runInline(adShieldCode, () => {
+        sandbox.btoa('https://u.gg/');
+        sandbox.__as_ready_resolve = [];
+        sandbox.atob('aHRtbC1sb2FkLmNj');
+      });
+      assert.strictEqual(adShieldCompleted, !shouldAbort, `${host} Ad-Shield inline script`);
+      assert.strictEqual(Array.isArray(sandbox.__as_ready_resolve), !shouldAbort, `${host} __as_ready_resolve`);
+
+      const freestarCode = 'localStorage.setItem("fs.adb","1"); document.createElement("style"); fetch("https://config.site-config.com/u-gg.json");';
+      const freestarCompleted = runInline(freestarCode, () => {
+        sandbox.document.createElement('style');
+      });
+      assert.strictEqual(freestarCompleted, !shouldAbort, `${host} Freestar recovery inline script`);
+
+      const ordinaryCode = 'window.__REACTN_PRELOADED_STATE__ = {}; window.btoa("ok"); document.createElement("div"); window.atob("b2s=");';
+      const ordinaryCompleted = runInline(ordinaryCode, () => {
+        sandbox.__REACTN_PRELOADED_STATE__ = {};
+        assert.strictEqual(sandbox.btoa('ok'), 'b2s=');
+        assert.strictEqual(sandbox.document.createElement('div').tagName, 'DIV');
+        assert.strictEqual(sandbox.atob('b2s='), 'ok');
+      });
+      assert.strictEqual(ordinaryCompleted, true, `${host} ordinary SSR/app script must succeed`);
+    }
+  });
+
+  await t.test('removeAttr asap mode strips onload/onerror synchronously inside MutationObserver without rAF', () => {
+    let observerCb = null;
+    let observedTarget = null;
+    let rafCalls = 0;
+    const attrs = new Map([['onload', 'window.bad()'], ['onerror', 'window.bad()']]);
+    const el = {
+      tagName: 'SCRIPT',
+      nodeType: 1,
+      onload: () => {},
+      onerror: () => {},
+      hasAttribute: (k) => attrs.has(k),
+      removeAttribute: (k) => { attrs.delete(k); }
+    };
+    const elements = [];
+    const doc = {
+      documentElement: { nodeType: 1 },
+      querySelectorAll: (sel) => sel.includes('html-load.com') ? elements : []
+    };
+    const sandbox = {
+      document: doc,
+      window: {
+        requestAnimationFrame: () => { rafCalls++; return 1; }
+      },
+      MutationObserver: class {
+        constructor(cb) { observerCb = cb; }
+        observe(target) { observedTarget = target; }
+        disconnect() {}
+      },
+      setTimeout,
+      console
+    };
+    sandbox.window.document = doc;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(`${libCode}\nremoveAttr(['onload onerror', 'script[src*="html-load.com"]', 'asap']);`, sandbox);
+
+    assert.strictEqual(observedTarget, doc, 'asap mode must observe document directly');
+    assert.strictEqual(typeof observerCb, 'function');
+    elements.push(el);
+    observerCb([]);
+    assert.strictEqual(attrs.size, 0, 'asap mode must remove attributes synchronously on mutation');
+    assert.strictEqual(el.onload, null, 'asap mode must clear el.onload property');
+    assert.strictEqual(el.onerror, null, 'asap mode must clear el.onerror property');
+    assert.strictEqual(rafCalls, 0, 'asap mode must not defer via requestAnimationFrame');
+  });
+
+  await t.test('rmnt stay mode clears dynamically inserted matching scripts before native appendChild/insertBefore runs', () => {
+    const inserted = [];
+    class MockNode {
+      appendChild(node) { inserted.push(['appendChild', node.textContent]); return node; }
+      insertBefore(node) { inserted.push(['insertBefore', node.textContent]); return node; }
+    }
+    class MockElement extends MockNode {
+      append(...nodes) { for (const n of nodes) inserted.push(['append', n.textContent]); }
+      prepend(...nodes) { for (const n of nodes) inserted.push(['prepend', n.textContent]); }
+    }
+    const sandbox = {
+      Node: MockNode,
+      Element: MockElement,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+      document: {
+        currentScript: null,
+        readyState: 'loading',
+        createTreeWalker: () => ({ nextNode: () => null }),
+        addEventListener() {},
+        removeEventListener() {}
+      },
+      console
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(`${libCode}\nremoveNodeText(['script', '/\\\\(async\\\\(\\\\)\\\\=>\\\\{[\\\\s\\\\S]{0,400}new\\\\(0,/', 'stay', '1']);`, sandbox);
+
+    const host = new MockElement();
+    const bad1 = { nodeType: 1, nodeName: 'SCRIPT', textContent: '(async()=>{new(0,window.Function)("x")()})()' };
+    const bad2 = { nodeType: 1, nodeName: 'SCRIPT', textContent: '((e,h)=>{(async()=>{n=h.X,new(0,h.X)("x")})()})()' };
+    const bad3 = { nodeType: 1, nodeName: 'SCRIPT', textContent: '(async()=>{new(0,window.Function)("append")()})()' };
+    const good = { nodeType: 1, nodeName: 'SCRIPT', textContent: 'window.__ok = true;' };
+    host.appendChild(bad1);
+    host.insertBefore(bad2, null);
+    host.append(bad3, good);
+
+    assert.deepStrictEqual(inserted, [
+      ['appendChild', ''],
+      ['insertBefore', ''],
+      ['append', ''],
+      ['append', 'window.__ok = true;']
+    ]);
+  });
+
+  await t.test('PC Gamer rules strip Ad-Shield handlers, clear Tag 2 inline evaluator, disable Bordeaux, and preserve futurecdn content', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const pcgScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('pcgamer.com'));
+    assert.strictEqual(pcgScriptlets.length, 6, 'must have 6 pcgamer.com scriptlet rules');
+    assert.ok(pcgScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[src*="html-load.com"]' &&
+      r.args[2] === 'asap'
+    ));
+    assert.ok(pcgScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[data-sdk][data-cfasync="false"][nowprocket]' &&
+      r.args[2] === 'asap'
+    ));
+    const rmntRule = pcgScriptlets.find(r => r.scriptlet === 'rmnt' && r.args[0] === 'script');
+    assert.ok(rmntRule, 'must include rmnt rule for PC Gamer Tag 2');
+    assert.strictEqual(rmntRule.args[2], 'stay', 'PC Gamer rmnt must use stay mode');
+    assert.strictEqual(rmntRule.args[3], '1', 'PC Gamer rmnt must pass stay=1');
+    assert.ok(pcgScriptlets.some(r => r.scriptlet === 'set-constant' && r.args[0] === 'disableBordeaux' && r.args[1] === 'true'));
+    assert.ok(pcgScriptlets.some(r => r.scriptlet === 'prevent-innerhtml-clear'));
+    assert.ok(pcgScriptlets.some(r => r.scriptlet === 'release-scroll-lock'));
+    assert.ok(!pcgScriptlets.some(r => r.scriptlet === 'acs' && r.args[0] === 'eval'),
+      'must not use acs on eval for PC Gamer Tag 2 (async rejection falls through to redirect)');
+
+    for (const expectedFilter of ['||d3ltremmfnj4zh.cloudfront.net^', '||bordeaux.futurecdn.net^', '||champagne.futurecdn.net^']) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('pcgamer.com')
+      ), `must block ${expectedFilter} on pcgamer.com`);
+    }
+
+    for (const safeHost of ['cdn.mos.cms.futurecdn.net', 'vanilla.futurecdn.net', 'cdn.viafoura.net', 'cdn.jwplayer.com', 'hawky.pcgamer.com']) {
+      assert.ok(!parsedList.networkRules.some(r =>
+        String(r.condition?.urlFilter || '').includes(safeHost) &&
+        (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('pcgamer.com'))
+      ), `must not block ${safeHost} on pcgamer.com`);
+    }
+
+    for (const selector of ['.bordeaux-slot', '.bordeaux-generated-spacer', '.sponsored-post', '.sponsored-post--placeholder', '.jw-flag-floating', '#ad-unit-1', '#ad-unit-2']) {
+      assert.ok(parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('pcgamer.com') && !r.isException),
+        `must hide ${selector} on pcgamer.com`);
+    }
+
+    const match = rmntRule.args[1].match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
+    assert.ok(match, 'PC Gamer rmnt pattern must be a valid regex literal');
+    const rmntRe = new RegExp(match[1], match[2]);
+    const tag2Sample = '((e,t,r)=>{var a=(y,n)=>{return y};(async()=>{n=r.k[a(r.r)],new(0,r.k[a(t.b)])(r.t,n(a(t.R)))})(),Y||(r.k.location.href="https://report.error-report.com/modal")})({})';
+    const ordinarySample = 'window.__PCG_INIT__ = { route: "news" }; (async () => { const res = await fetch("/api/nav"); return res.json(); })();';
+    assert.ok(rmntRe.test(tag2Sample), 'PC Gamer rmnt regex must match Tag 2 obfuscated evaluator');
+    assert.ok(!rmntRe.test(ordinarySample), 'PC Gamer rmnt regex must not match ordinary async scripts');
+
+    class MockElement {
+      get innerHTML() { return this._html || ''; }
+      set innerHTML(v) { this._html = v; }
+      remove() {}
+      replaceChildren() {}
+    }
+    const { sandbox } = page('www.pcgamer.com', {
+      Element: MockElement,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      MutationObserver: class { observe() {} disconnect() {} },
+      document: {
+        documentElement: { nodeType: 1, style: { overflow: '', overflowY: '', removeProperty() {} } },
+        readyState: 'loading',
+        currentScript: null,
+        createTreeWalker: () => ({ nextNode: () => null }),
+        querySelectorAll: () => [],
+        addEventListener() {}
+      }
+    });
+    assert.strictEqual(sandbox.disableBordeaux, true, 'disableBordeaux constant must be true on www.pcgamer.com');
+  });
+
+  await t.test('Fandom rules clear Ad-Shield v3 proxy bootstrapper, strip Tag 2 handlers, block Odyssey/Morpheus/recovery, and preserve wiki assets', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const fandomScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('fandom.com'));
+    assert.strictEqual(fandomScriptlets.length, 5, 'must have 5 fandom.com scriptlet rules');
+    const rmntRule = fandomScriptlets.find(r => r.scriptlet === 'rmnt' && r.args[0] === 'script');
+    assert.ok(rmntRule, 'must include rmnt rule for Fandom Ad-Shield Tag 1');
+    assert.strictEqual(rmntRule.args[2], 'stay', 'Fandom rmnt must use stay mode');
+    assert.strictEqual(rmntRule.args[3], '1', 'Fandom rmnt must pass stay=1');
+    assert.ok(fandomScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[data-sdk][data-cfasync="false"][nowprocket]' &&
+      r.args[2] === 'asap'
+    ));
+    assert.ok(fandomScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[src*="html-load.com"]' &&
+      r.args[2] === 'asap'
+    ));
+    assert.ok(fandomScriptlets.some(r => r.scriptlet === 'prevent-innerhtml-clear'));
+    assert.ok(fandomScriptlets.some(r => r.scriptlet === 'release-scroll-lock'));
+    assert.ok(!fandomScriptlets.some(r => r.scriptlet === 'acs'),
+      'must not use acs on fandom.com (Ad-Shield Tag 1 catch falls through to error-report modal)');
+
+    for (const expectedFilter of [
+      '||usefullilac.com^',
+      '||html-load.com^',
+      '||content-loader.com^',
+      '||wikia.nocookie.net/fandom-ae-assets/odyssey/',
+      '||wikia.nocookie.net/fandom-ae-assets/intentiq/',
+      '||wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/',
+      '||ats-wrapper.privacymanager.io^',
+      '||cdn.hadronid.net^',
+      '||static.anonm.io^',
+      '||sli.fandom.com^',
+      '||cds.connatix.com^'
+    ]) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('fandom.com')
+      ), `must block ${expectedFilter} on fandom.com`);
+    }
+
+    for (const safeHost of [
+      'static.wikia.nocookie.net/fandom-ae-assets/fonts/',
+      'scriptlr.wikia.nocookie.net',
+      'auth.fandom.com',
+      'services.fandom.com',
+      'cdn.cookielaw.org',
+      'dev.fandom.com'
+    ]) {
+      assert.ok(!parsedList.networkRules.some(r =>
+        String(r.condition?.urlFilter || '').includes(safeHost) &&
+        (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('fandom.com'))
+      ), `must not block ${safeHost} on fandom.com`);
+    }
+
+    for (const selector of [
+      '.top_leaderboard-odyssey-wrapper',
+      '.fandom-ad-wrapper',
+      '.fandom-ad-placeholder',
+      '.fandom-ad-sticky-container',
+      '.fandom-ad-label',
+      '#rail-boxad-wrapper',
+      'fandom-ad',
+      'fandom-video-ad'
+    ]) {
+      assert.ok(parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('fandom.com') && !r.isException),
+        `must hide ${selector} on fandom.com`);
+    }
+
+    const match = rmntRule.args[1].match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
+    assert.ok(match, 'Fandom rmnt pattern must be a valid regex literal');
+    const rmntRe = new RegExp(match[1], match[2]);
+    const tag1Sample = '(()=>{var e="_1tfc3nk0itwqdy1ugt9t4";var i={HTMLIFrameElement_contentWindow:()=>Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,"contentWindow")};var E="html-load.com";let t="https://report.error-report.com/modal?error="+E;window.adshield&&!window.adshield.isAdBlockerDetected;})()';
+    const mwSample = 'document.documentElement.className="client-js";RLCONF={"wgPageName":"House_of_the_Dragon","wgTitle":"House of the Dragon"};';
+    assert.ok(rmntRe.test(tag1Sample), 'Fandom rmnt regex must match Ad-Shield v3 Tag 1');
+    assert.ok(!rmntRe.test(mwSample), 'Fandom rmnt regex must not match MediaWiki RLCONF script');
+
+    for (const host of ['gameofthrones.fandom.com', 'fandom.com.example']) {
+      const shouldRun = host === 'gameofthrones.fandom.com';
+      const makeScript = (text, attrs = {}) => {
+        const attrMap = { ...attrs };
+        const handlers = { onload: attrs.onload ?? null, onerror: attrs.onerror ?? null };
+        const el = {
+          nodeType: 1,
+          tagName: 'SCRIPT',
+          nodeName: 'SCRIPT',
+          textContent: text,
+          get onload() { return handlers.onload; },
+          set onload(v) { handlers.onload = v; },
+          get onerror() { return handlers.onerror; },
+          set onerror(v) { handlers.onerror = v; },
+          hasAttribute: name => Object.prototype.hasOwnProperty.call(attrMap, name),
+          getAttribute: name => attrMap[name] ?? null,
+          removeAttribute: name => { delete attrMap[name]; },
+          matches(selector) {
+            if (selector === 'script[data-sdk][data-cfasync="false"][nowprocket]') {
+              return el.hasAttribute('data-sdk') && el.getAttribute('data-cfasync') === 'false' && el.hasAttribute('nowprocket');
+            }
+            if (selector === 'script[src*="html-load.com"]') {
+              return String(el.getAttribute('src') || '').includes('html-load.com');
+            }
+            return selector === 'script';
+          }
+        };
+        return el;
+      };
+      const tag1 = makeScript(tag1Sample, { 'data-cfasync': 'false', nowprocket: '' });
+      const tag2 = makeScript('', {
+        'data-sdk': 'wp-ls/di-v3-hb3b-1798552936260',
+        'data-cfasync': 'false',
+        nowprocket: '',
+        onload: 'OdKJhPWuuzaBE(event)',
+        onerror: 'OdKJhPWuuzaBE(event)'
+      });
+      const wikiScript = makeScript(mwSample);
+      const nodes = [tag1, tag2, wikiScript];
+      const doc = {
+        documentElement: { nodeType: 1, style: { overflow: '', overflowY: '', removeProperty() {} } },
+        readyState: 'loading',
+        currentScript: null,
+        createTreeWalker: () => {
+          let i = 0;
+          return { nextNode: () => nodes[i++] || null };
+        },
+        querySelectorAll: selector => nodes.filter(n => n.matches(selector)),
+        addEventListener() {}
+      };
+      class MockElement {
+        get innerHTML() { return this._html || ''; }
+        set innerHTML(v) { this._html = v; }
+        remove() {}
+        replaceChildren() {}
+      }
+      page(host, {
+        Element: MockElement,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: doc
+      });
+      assert.strictEqual(tag1.textContent, shouldRun ? '' : tag1Sample, `Tag 1 text on ${host}`);
+      assert.strictEqual(tag2.hasAttribute('onload'), !shouldRun, `Tag 2 onload on ${host}`);
+      assert.strictEqual(tag2.hasAttribute('onerror'), !shouldRun, `Tag 2 onerror on ${host}`);
+      assert.strictEqual(wikiScript.textContent, mwSample, `MediaWiki RLCONF intact on ${host}`);
+    }
+  });
+
+  await t.test('setAttr sets safe attributes immediately and on mutations while rejecting dangerous attributes', () => {
+    const libCode = fs.readFileSync(path.join(__dirname, '../extension/scriptlets/lib.js'), 'utf8')
+      .replace(/^export /gm, '');
+    const attrMap = new Map([['data-ads-disabled', '0']]);
+    const el = {
+      getAttribute: k => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => { attrMap.set(k, String(v)); }
+    };
+    let observerCb = null;
+    const observed = [];
+    const sandbox = {
+      document: {
+        querySelectorAll: sel => (sel === '.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]' ? [el] : [])
+      },
+      MutationObserver: class {
+        constructor(cb) { observerCb = cb; }
+        observe(target, opts) { observed.push({ target, opts }); }
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(`${libCode}
+      setAttr(['.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]', 'data-ads-disabled', '1']);
+      for (const bad of ['onload', 'onerror', 'ONCLICK', 'src', 'srcdoc', 'href', 'xlink:href', 'action', 'formaction', 'integrity', 'nonce', 'style']) {
+        setAttr(['.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]', bad, 'bad-value']);
+      }
+    `, sandbox);
+
+    assert.strictEqual(el.getAttribute('data-ads-disabled'), '1', 'must set safe attribute immediately');
+    assert.strictEqual(observed.length, 1, 'must only attach observer for safe attribute');
+    assert.strictEqual(observed[0].target, sandbox.document);
+    assert.deepEqual(observed[0].opts.attributeFilter, ['data-ads-disabled']);
+    for (const bad of ['onload', 'onerror', 'ONCLICK', 'src', 'srcdoc', 'href', 'xlink:href', 'action', 'formaction', 'integrity', 'nonce', 'style']) {
+      assert.strictEqual(el.getAttribute(bad), null, `must reject dangerous attribute ${bad}`);
+    }
+
+    attrMap.set('data-ads-disabled', '0');
+    observerCb();
+    assert.strictEqual(el.getAttribute('data-ads-disabled'), '1', 'must re-apply on MutationObserver callback');
+  });
+
+  await t.test('GameSpot rules set data-ads-disabled="1" on JW blocks, block Odyssey/IntentIQ/Morpheus, hide display wrappers, and preserve JW Player/YouTube', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const gsScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('gamespot.com'));
+    assert.strictEqual(gsScriptlets.length, 1, 'must have 1 gamespot.com scriptlet rule');
+    const setAttrRule = gsScriptlets[0];
+    assert.strictEqual(setAttrRule.scriptlet, 'set-attr');
+    assert.deepEqual(plain(setAttrRule.args), [
+      '.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]',
+      'data-ads-disabled',
+      '1'
+    ]);
+
+    for (const expectedFilter of [
+      '||wikia.nocookie.net/fandom-ae-assets/odyssey/',
+      '||wikia.nocookie.net/fandom-ae-assets/intentiq/',
+      '||wikia.nocookie.net/fandom-ae-assets/morpheus/video-engine/'
+    ]) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('gamespot.com')
+      ), `must block ${expectedFilter} on gamespot.com`);
+    }
+
+    for (const safeHost of ['cdn.jwplayer.com', 'ssl.p.jwpcdn.com', 'videos-cloudfront-usp.jwpsrv.com', 'assets-jpcust.jwpsrv.com', 'youtube.com', 'cdn.cookielaw.org', 'www.gamespot.com']) {
+      assert.ok(!parsedList.networkRules.some(r =>
+        String(r.condition?.urlFilter || '').includes(safeHost) &&
+        (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('gamespot.com'))
+      ), `must not block ${safeHost} on gamespot.com`);
+    }
+
+    for (const selector of [
+      '.fandom-ad-wrapper',
+      '.fandom-ad-placeholder',
+      '.fandom-ad-sticky-container',
+      '.fandom-ad-label',
+      'fandom-ad',
+      'fandom-video-ad'
+    ]) {
+      assert.ok(parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('gamespot.com') && !r.isException),
+        `must hide ${selector} on gamespot.com`);
+    }
+
+    for (const host of ['www.gamespot.com', 'gamespot.com.example']) {
+      const shouldSet = host === 'www.gamespot.com';
+      const makeEmbed = (playerType) => {
+        const attrs = { 'data-player-type': playerType, 'data-ads-disabled': '0' };
+        return {
+          getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+          setAttribute: (k, v) => { attrs[k] = String(v); }
+        };
+      };
+      const jwEl = makeEmbed('jw');
+      const ytEl = makeEmbed('youtube');
+      page(host, {
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: {
+          querySelectorAll: sel => (sel === '.wp-block-gamespot-blocks-video-embed[data-player-type="jw"]' ? [jwEl] : [])
+        }
+      });
+      assert.strictEqual(jwEl.getAttribute('data-ads-disabled'), shouldSet ? '1' : '0', `JW block on ${host}`);
+      assert.strictEqual(ytEl.getAttribute('data-ads-disabled'), '0', `YouTube block untouched on ${host}`);
+    }
+  });
+
+  await t.test('Recipe rules migrate all 21 domains cleanly without hiding body.adthrive-* or recipe cards', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const allRecipeDomains = [
+      'bellyfull.net', 'allrecipes.com', 'foodnetwork.com', 'epicurious.com',
+      'bbcgoodfood.com', 'thekitchn.com', 'seriouseats.com', 'recipetineats.com',
+      'smittenkitchen.com', 'budgetbytes.com', 'pinchofyum.com',
+      'sallysbakingaddiction.com', 'minimalistbaker.com', 'thewoksoflife.com',
+      'americastestkitchen.com', 'cooking.nytimes.com', 'weelicious.com',
+      'therecipecritic.com', 'acozykitchen.com', 'twopeasandtheirpod.com',
+      'halfbakedharvest.com'
+    ];
+    for (const domain of allRecipeDomains) {
+      for (const name of ['protect-stylesheets', 'prevent-innerhtml-clear', 'release-scroll-lock', 'set-cookie', 'rmnt', 'acs']) {
+        assert.ok(parsedList.scriptletRules.some(r => r.scriptlet === name && r.domains?.includes(domain)),
+          `expected ${name} scriptlet rule on ${domain}`);
+      }
+      const adthriveRule = parsedList.cosmeticRules.find(r =>
+        r.domains?.includes(domain) && r.selector === '.adthrive:not(html):not(body)' && !r.isException);
+      assert.ok(adthriveRule, `expected :not(html):not(body) guard on .adthrive for ${domain}`);
+    }
+
+    const recipeCosmetics = parsedList.cosmeticRules.filter(r =>
+      r.domains?.some(d => allRecipeDomains.includes(d)) && !r.isException);
+    for (const badSelector of [
+      '[class*="sponsored"]',
+      '[id^="ad-"]',
+      '[data-testid="paywall"]',
+      '[class*="paywall"]'
+    ]) {
+      assert.ok(!recipeCosmetics.some(r => r.selector === badSelector),
+        `recipe cosmetics must not include overly broad/paywall selector ${badSelector}`);
+    }
+
+    for (const expectedFilter of ['||rapt-c-0.net^', '||rapt-c-1.net^', '||pbs-raptive-us.ay.delivery^', '||bd.raptivecdn.com^']) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('bellyfull.net') &&
+        r.condition?.initiatorDomains?.includes('sallysbakingaddiction.com')
+      );
+      assert.ok(rule, `must block ${expectedFilter} on Raptive recipe domains`);
+    }
+
+    const arScriptlets = parsedList.scriptletRules.filter(r => r.domains?.includes('allrecipes.com'));
+    assert.ok(arScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[src*="html-load.com"]' &&
+      r.args[2] === 'asap'
+    ), 'allrecipes.com must strip onload/onerror on html-load.com scripts asap');
+    assert.ok(arScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[data-sdk][data-cfasync="false"][nowprocket]' &&
+      r.args[2] === 'asap'
+    ), 'allrecipes.com must strip onload/onerror on data-sdk Ad-Shield scripts asap');
+    assert.ok(arScriptlets.some(r =>
+      r.scriptlet === 'rmnt' &&
+      r.args[0] === 'script' &&
+      r.args[1].includes('new\\(0,') &&
+      r.args[2] === 'stay' &&
+      r.args[3] === '1'
+    ), 'allrecipes.com must include rmnt stay,1 for dynamic Ad-Shield Tag 2 scripts');
+    for (const expectedFilter of ['||df0wuqg8e68zm.cloudfront.net^', '||excitedcanoe.com^']) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('allrecipes.com') &&
+        r.condition?.initiatorDomains?.includes('seriouseats.com')
+      ), `must block ${expectedFilter} on Dotdash Meredith recipe domains`);
+    }
+
+    for (const host of ['bellyfull.net', 'sallysbakingaddiction.com']) {
+      const currentScript = { src: '', textContent: '' };
+      class MockNode { removeChild(c) { return c; } }
+      class MockElement extends MockNode {
+        get innerHTML() { return this._html || ''; }
+        set innerHTML(v) { this._html = v; }
+        remove() {}
+        replaceChildren() {}
+      }
+      const { sandbox } = page(host, {
+        Node: MockNode,
+        Element: MockElement,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: {
+          documentElement: { nodeType: 1, style: { overflow: '', overflowY: '', removeProperty() {} } },
+          readyState: 'loading',
+          currentScript,
+          cookie: '',
+          createElement: (tag) => ({ tagName: String(tag).toUpperCase() }),
+          createTreeWalker: () => ({ nextNode: () => null }),
+          querySelectorAll: () => [],
+          addEventListener() {}
+        }
+      });
+      assert.strictEqual(sandbox.document.cookie, '__adblocker=false; path=/', `${host} must set __adblocker=false cookie`);
+      currentScript.textContent = 'function addLightScripts() { const e = document.createElement("script"); e.src = "https://html-load.com/bundle.js"; }';
+      assert.throws(() => sandbox.document.createElement('script'), /ReferenceError|not defined|aborted/i,
+        `${host} must abort Raptive addLightScripts loader`);
+      currentScript.textContent = 'function renderRecipeCard() { return document.createElement("div"); }';
+      assert.strictEqual(sandbox.document.createElement('div').tagName, 'DIV',
+        `${host} ordinary recipe script must succeed`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -3428,6 +4704,7 @@ test('persistent observer scriptlets', async (t) => {
       ['hideUpward', ['.ad-slot', 'div']],
       ['removeClass', ['noscroll']],
       ['removeAttr', ['disabled']],
+      ['setAttr', ['div', 'data-test', '1']],
       ['replaceNodeText', ['#text', 'a', 'b']]
     ]) {
       const win = makeWindow();
@@ -3443,7 +4720,7 @@ test('persistent observer scriptlets', async (t) => {
       runScriptlet(name, args, win);
     }
 
-    assert.strictEqual(observedTargets.length, 6);
+    assert.strictEqual(observedTargets.length, 7);
     assert.ok(observedTargets.every(entry => entry.target === doc));
   });
 });
@@ -4531,7 +5808,7 @@ test('scriptlet engine master lifecycle', async (t) => {
     await harness.sandbox.initScriptletEngine();
     assert.deepStrictEqual(
       harness.registeredContentScripts.map(script => script.id).sort(),
-      ['chroma_fpr', 'chroma_quiet_console', 'chroma_yahoo_recipe']
+      ['chroma_fpr', 'chroma_quiet_console']
     );
 
     storageState.config = { enabled: false, fingerprintRandomization: true, quietConsole: true };
@@ -4552,7 +5829,7 @@ test('scriptlet engine master lifecycle', async (t) => {
     assert.deepStrictEqual(harness.registered.map(script => script.id), ['scriptlet_1', 'user_scriptlet_1']);
     assert.deepStrictEqual(
       harness.registeredContentScripts.map(script => script.id).sort(),
-      ['chroma_fpr', 'chroma_quiet_console', 'chroma_yahoo_recipe']
+      ['chroma_fpr', 'chroma_quiet_console']
     );
   });
 
@@ -4603,37 +5880,51 @@ test('scriptlet engine master lifecycle', async (t) => {
 
     assert.deepStrictEqual(
       harness.registeredContentScripts.map(script => script.id),
-      ['chroma_yahoo_recipe']
+      []
     );
   });
 });
 
-test('Yahoo recipe registration follows master and whitelist state without enabling Yahoo subdomains', async () => {
+test('initScriptletEngine removes any legacy chroma_yahoo_recipe registration and never re-registers it', async () => {
+  const waitForSync = () => new Promise(resolve => setImmediate(resolve));
   const storage = { config: { enabled: true }, whitelist: [] };
   const harness = loadScriptletEngine(storage);
+  harness.registeredContentScripts.push({
+    id: 'chroma_yahoo_recipe',
+    js: ['content/recipes.js'],
+    matches: ['*://yahoo.com/*', '*://www.yahoo.com/*'],
+    world: 'MAIN',
+    runAt: 'document_start',
+    persistAcrossSessions: true
+  });
+
   await harness.sandbox.initScriptletEngine();
-  const recipe = () => harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe');
-  assert.deepStrictEqual(plain(recipe().matches), ['*://yahoo.com/*', '*://www.yahoo.com/*']);
-  assert.deepStrictEqual(plain(recipe().js), ['content/recipes.js']);
-  assert.strictEqual(recipe().world, 'MAIN');
-  assert.strictEqual(recipe().runAt, 'document_start');
-  assert.strictEqual(recipe().persistAcrossSessions, true);
+  assert.strictEqual(
+    harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe'),
+    undefined,
+    'legacy chroma_yahoo_recipe must be unregistered on init'
+  );
 
   storage.whitelist = ['yahoo.com'];
   harness.getChangeListener()({ whitelist: { oldValue: [], newValue: storage.whitelist } }, 'local');
-  await harness.sandbox.syncYahooRecipe();
-  assert.deepStrictEqual(plain(recipe().excludeMatches), ['*://yahoo.com/*', '*://*.yahoo.com/*']);
+  await waitForSync();
+  assert.strictEqual(
+    harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe'),
+    undefined,
+    'whitelist change must not re-register chroma_yahoo_recipe'
+  );
 
   storage.config = { enabled: false };
   harness.getChangeListener()({ config: { oldValue: { enabled: true }, newValue: storage.config } }, 'local');
-  await harness.sandbox.syncYahooRecipe();
-  assert.strictEqual(recipe(), undefined);
-
+  await waitForSync();
   storage.config = { enabled: true };
-  storage.whitelist = [];
-  await harness.sandbox.initScriptletEngine();
-  assert.ok(recipe());
-  assert.deepStrictEqual(plain(recipe().excludeMatches), []);
+  harness.getChangeListener()({ config: { oldValue: { enabled: false }, newValue: storage.config } }, 'local');
+  await waitForSync();
+  assert.strictEqual(
+    harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe'),
+    undefined,
+    're-enabling master protection must not re-register chroma_yahoo_recipe'
+  );
 });
 
 test('scriptlet engine userScripts API availability', async (t) => {
