@@ -2230,6 +2230,45 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('OP.GG rules block opgg.beer ad stack and hide ad slots without touching Next.js or stats CDNs', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const beerRule = parsedList.networkRules.find(r =>
+      r.action?.type === 'block' &&
+      r.condition?.urlFilter === '||opgg.beer^' &&
+      r.condition?.initiatorDomains?.includes('op.gg')
+    );
+    assert.ok(beerRule, 'must block ||opgg.beer^ on op.gg');
+
+    for (const selector of ['[data-opgg-ad-slot]', '[data-reviq-sticky-ad]']) {
+      const hideRule = parsedList.cosmeticRules.find(rule =>
+        rule.selector === selector &&
+        rule.domains?.includes('op.gg') &&
+        !rule.isException
+      );
+      assert.ok(hideRule, `must hide ${selector} on op.gg`);
+    }
+
+    for (const safeHost of [
+      'c-lol-web.op.gg',
+      's-opgg-kit.op.gg',
+      's-stats-platform-cdn.op.gg',
+      's-qwer.op.gg',
+      'opgg-static.akamaized.net',
+      'meta-static.op.gg',
+      'opgg.rybbit.com'
+    ]) {
+      assert.ok(
+        !parsedList.networkRules.some(r =>
+          String(r.condition?.urlFilter || '').includes(safeHost) &&
+          (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('op.gg'))
+        ),
+        `must not block ${safeHost} on op.gg`
+      );
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',

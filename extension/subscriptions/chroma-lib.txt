@@ -269,3 +269,13 @@ chatgpt.com##+js(chatgpt-no-ads)
 ||api-v2.soundcloud.com/promoted/$xhr,domain=soundcloud.com
 soundcloud.com##.bannerAd
 soundcloud.com###div-gpt-ad-interstitial
+
+! OP.GG: block OPGG Beer ad orchestrator (js.opgg.beer, css.opgg.beer,
+! e.opgg.beer — loads GAM/Prebid/Reviq/AnyClip/Aniview/VidCrunch/Venatus/
+! Truvid providers and enforces min-height placeholders) and collapse
+! empty [data-opgg-ad-slot] and [data-reviq-sticky-ad] containers without
+! touching c-lol-web.op.gg, s-opgg-kit.op.gg, s-stats-platform-cdn.op.gg,
+! or opgg.rybbit.com feature flags.
+||opgg.beer^$domain=op.gg
+op.gg##[data-opgg-ad-slot]
+op.gg##[data-reviq-sticky-ad]

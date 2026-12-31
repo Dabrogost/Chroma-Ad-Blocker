@@ -1538,6 +1538,53 @@ async function soundcloudFixture(browser, hostname, expectProtected = false) {
   }
 }
 
+async function opggFixture(browser, hostname, expectProtected = false) {
+  const cdp = browser.cdp;
+  const page = await createPage(cdp, 'about:blank');
+  const html = `<!doctype html><html><head></head><body>
+    <div id="opgg-page-takeover-slot" data-opgg-ad-slot="home-billboard" style="min-width:970px;min-height:250px"><div>AD</div></div>
+    <div id="left-rail-slot" data-opgg-ad-slot="left-rail-1" style="min-width:300px;min-height:250px"></div>
+    <div id="sticky-bar" data-reviq-sticky-ad="">Sticky Ad</div>
+    <div id="home-content" data-home-content="true"><p>Summoner Search</p></div>
+    <script>
+      window.__opggReadDom = () => {
+        const isHidden = (el) => !el || getComputedStyle(el).display === 'none' || getComputedStyle(el).visibility === 'hidden';
+        return {
+          billboardHidden: isHidden(document.getElementById('opgg-page-takeover-slot')),
+          railHidden: isHidden(document.getElementById('left-rail-slot')),
+          stickyHidden: isHidden(document.getElementById('sticky-bar')),
+          homeContentHidden: isHidden(document.getElementById('home-content'))
+        };
+      };
+    </script>
+  </body></html>`;
+  const removeListener = cdp.on('Fetch.requestPaused', event => {
+    cdp.send('Fetch.fulfillRequest', {
+      requestId: event.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64')
+    }, page.sessionId).catch(() => {});
+  }, page.sessionId);
+  try {
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] }, page.sessionId);
+    await cdp.send('Page.navigate', { url: `https://${hostname}/chroma-opgg-fixture` }, page.sessionId);
+    await waitFor(() => evaluate(cdp, page.sessionId, 'typeof window.__opggReadDom === "function"'), 'opgg fixture ready');
+    if (expectProtected) {
+      await waitFor(
+        () => evaluate(cdp, page.sessionId, '(() => { const s = window.__opggReadDom(); return s.billboardHidden && s.railHidden && s.stickyHidden; })()'),
+        'opgg ad slots hidden'
+      );
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return await evaluate(cdp, page.sessionId, 'window.__opggReadDom()');
+  } finally {
+    removeListener();
+    await closeTarget(cdp, page.targetId);
+  }
+}
+
 async function cnnFixture(browser, hostname) {
   const cdp = browser.cdp;
   const page = await createPage(cdp, 'about:blank');
@@ -2993,6 +3040,57 @@ test('bundled site rules in Chrome', async (t) => {
 
     const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
       url: 'https://api-v2.soundcloud.com/audio-ads?track_id=1166149507', type: 'xmlhttprequest',
+      initiator: 'https://example.com', tabId: -1
+    })`);
+    assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
+  });
+
+  await t.test('OP.GG blocks opgg.beer ad stack, hides opgg/reviq ad slots, and preserves Next.js and stats CDNs', async () => {
+    const protectedDom = await opggFixture(browser, 'op.gg', true);
+    assert.deepEqual(protectedDom, {
+      billboardHidden: true,
+      railHidden: true,
+      stickyHidden: true,
+      homeContentHidden: false
+    }, 'op.gg');
+
+    const controlDom = await opggFixture(browser, 'op.gg.example', false);
+    assert.deepEqual(controlDom, {
+      billboardHidden: false,
+      railHidden: false,
+      stickyHidden: false,
+      homeContentHidden: false
+    }, 'op.gg.example');
+
+    for (const [url, type] of [
+      ['https://js.opgg.beer/', 'script'],
+      ['https://js.opgg.beer/gam-D09fQPpx-04c3f6aa-BS71sr3b.js', 'script'],
+      ['https://js.opgg.beer/libs/pb-1030-tpbn63.js', 'script'],
+      ['https://css.opgg.beer/', 'stylesheet'],
+      ['https://e.opgg.beer/event', 'xmlhttprequest']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://op.gg', tabId: -1
+      })`);
+      assert.ok(outcome.matchedRules.length > 0, `expected block rule match for ${url} from https://op.gg`);
+    }
+
+    for (const [url, type] of [
+      ['https://c-lol-web.op.gg/app-router/releases/test/_next/static/chunks/app/layout.js', 'script'],
+      ['https://s-opgg-kit.op.gg/gnb/config/images/home-banner/test.webp', 'image'],
+      ['https://s-stats-platform-cdn.op.gg/data/champions.json', 'xmlhttprequest'],
+      ['https://opgg-static.akamaized.net/images/teamLogo/test.png', 'image']
+    ]) {
+      const outcome = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+        url: ${JSON.stringify(url)}, type: ${JSON.stringify(type)},
+        initiator: 'https://op.gg', tabId: -1
+      })`);
+      assert.equal(outcome.matchedRules.length, 0, `expected zero matched rules for ${url} from https://op.gg`);
+    }
+
+    const crossOrigin = await evaluate(browser.cdp, browser.workerSession, `chrome.declarativeNetRequest.testMatchOutcome({
+      url: 'https://js.opgg.beer/', type: 'script',
       initiator: 'https://example.com', tabId: -1
     })`);
     assert.equal(crossOrigin.matchedRules.length, 0, 'expected zero matched rules from unrelated initiator https://example.com');
