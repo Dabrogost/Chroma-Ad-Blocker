@@ -73,9 +73,81 @@ kora.st,nexa.st,playfa.st,vertex.st,virazo.sx,watchfa.st##.delayed-popup-ads-lay
 matchli.st###adClickLayer
 ! Fake full-HD play button above the actual stream provider links.
 crack-streams.st,footy4u.st##a[href^="https://knowacaliforniafarmer.com/"]
-bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(protect-stylesheets)
-bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(prevent-innerhtml-clear)
-bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com##+js(release-scroll-lock)
+! Recipe & food blogs: stylesheet/innerHTML/scroll-lock protection, Raptive / Ad-Shield
+! anti-adblock neutralization, scoped Raptive network blocks, and isolated-world
+! cosmetic cleanup (always guarding :not(html):not(body) so body.adthrive-* classes
+! are never hidden).
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(protect-stylesheets)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(prevent-innerhtml-clear)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(release-scroll-lock)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(set-cookie, __adblocker, false)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(rmnt, script, /addLightScripts|data-abr-mode|ads\.rapt-c-/)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(acs, document.createElement, /addLightScripts|html-load\.com|ads\.rapt-c-/)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(remove-attr, onload onerror, script[src*="html-load.com"], asap)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(remove-attr, onload onerror, script[data-sdk][data-cfasync="false"][nowprocket], asap)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##+js(rmnt, script, /\(async\(\)=>\{[\s\S]{0,400}new\(0,/, stay, 1)
+||df0wuqg8e68zm.cloudfront.net^$domain=allrecipes.com|seriouseats.com
+||excitedcanoe.com^$domain=allrecipes.com|seriouseats.com
+||rapt-c-0.net^$domain=bellyfull.net|sallysbakingaddiction.com|weelicious.com|therecipecritic.com|acozykitchen.com|twopeasandtheirpod.com|halfbakedharvest.com|budgetbytes.com|pinchofyum.com|minimalistbaker.com|thewoksoflife.com|recipetineats.com|smittenkitchen.com
+||rapt-c-1.net^$domain=bellyfull.net|sallysbakingaddiction.com|weelicious.com|therecipecritic.com|acozykitchen.com|twopeasandtheirpod.com|halfbakedharvest.com|budgetbytes.com|pinchofyum.com|minimalistbaker.com|thewoksoflife.com|recipetineats.com|smittenkitchen.com
+||pbs-raptive-us.ay.delivery^$domain=bellyfull.net|sallysbakingaddiction.com|weelicious.com|therecipecritic.com|acozykitchen.com|twopeasandtheirpod.com|halfbakedharvest.com|budgetbytes.com|pinchofyum.com|minimalistbaker.com|thewoksoflife.com|recipetineats.com|smittenkitchen.com
+||bd.raptivecdn.com^$domain=bellyfull.net|sallysbakingaddiction.com|weelicious.com|therecipecritic.com|acozykitchen.com|twopeasandtheirpod.com|halfbakedharvest.com|budgetbytes.com|pinchofyum.com|minimalistbaker.com|thewoksoflife.com|recipetineats.com|smittenkitchen.com
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.adthrive:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.adthrive-ad:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.adthrive-ad-cls:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.adthrive-sticky-container:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[id^="AdThrive_"]
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[id^="adthrive-"]
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.raptive-player-container
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.mv-ad-box
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[class^="mv-ad-"]:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[class*=" mv-ad-"]:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[id^="mediavine-"]
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.jwplayer.jw-flag-floating
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.jw-flag-floating
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[class*="sticky-video"]:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[class*="floating-video"]:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##[class*="video-sticky"]:not(html):not(body)
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.vjs-floating
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.video-player-sticky
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.newsletter-modal
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.newsletter-popup
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.email-signup-modal
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.optinmonster
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.convertful-container
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.mc4wp-form-modal
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.fc-ab-root
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.adblock-notice
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com###adblock-notice
+bellyfull.net,allrecipes.com,foodnetwork.com,epicurious.com,bbcgoodfood.com,thekitchn.com,seriouseats.com,recipetineats.com,smittenkitchen.com,budgetbytes.com,pinchofyum.com,sallysbakingaddiction.com,minimalistbaker.com,thewoksoflife.com,americastestkitchen.com,cooking.nytimes.com,weelicious.com,therecipecritic.com,acozykitchen.com,twopeasandtheirpod.com,halfbakedharvest.com##.a2a_floating_style
+bellyfull.net,weelicious.com##[id*="browseteriyaki"]
+bellyfull.net,weelicious.com##.grow-iframe-container
+bellyfull.net,weelicious.com###grow-signup
+bellyfull.net##[data-richload]
+bellyfull.net##[data-lockup]
+foodnetwork.com##[class*="VideoRail"]
+foodnetwork.com##[data-module="video-rail"]
+foodnetwork.com##[class*="StickyVideo"]
+foodnetwork.com##.ad-slot
+allrecipes.com##.mntl-sc-block-adslot
+allrecipes.com##.mm-ads-gpt-adunit
+allrecipes.com##.mm-ads-native__adunit
+allrecipes.com##.mm-ads-gpt-dynamic-adunit
+allrecipes.com##.infinite-ad-unit-container
+allrecipes.com##[class*="recirc-video"]
+allrecipes.com##[class*="inline-video-carousel"]
+epicurious.com##[class*="persistent-aside"]
+epicurious.com##[data-testid*="Ad"]
+bbcgoodfood.com##[class*="ad-slot"]
+bbcgoodfood.com##[data-component="Ad"]
+seriouseats.com##[id^="mntl-"][id*="ad"]
+seriouseats.com##[class*="mntl-"][class*="-sc-"][class*="ad"]
+recipetineats.com##.code-block[class*="ad"]
+recipetineats.com##[id^="ezoic-pub-ad-placeholder"]
+pinchofyum.com##[id^="ezoic-"]
+pinchofyum.com##[class*="ezoic"]
+sallysbakingaddiction.com##[id^="mv-creation-"][id$="-jtr"]
+cooking.nytimes.com##[data-testid*="promo"]
 
 ! Plex: prune VOD VMAP ad descriptors from playQueues responses so the player
 ! skips IMA ad breaks and does not trigger the ad-blocker gate when ima3.js
@@ -308,3 +380,27 @@ u.gg##[data-house-ad]
 u.gg##.fs-sticky-footer
 u.gg###oop-flex
 u.gg##[data-primis-wrapper]
+
+! PC Gamer: strip Ad-Shield onload/onerror recovery attributes immediately
+! before DNR-blocked html-load.com fires onerror, clear the sibling obfuscated
+! inline evaluator with rmnt before execution (avoiding acs on eval, which would
+! reject its async IIFE and fall through to the error-report.com redirect),
+! disable Future Publishing's Bordeaux ad loader, and hide Bordeaux/sponsored
+! slots without blocking cdn.mos.cms.futurecdn.net, vanilla.futurecdn.net,
+! cdn.viafoura.net, cdn.jwplayer.com, or hawky.pcgamer.com.
+pcgamer.com##+js(remove-attr, onload onerror, script[src*="html-load.com"], asap)
+pcgamer.com##+js(remove-attr, onload onerror, script[data-sdk][data-cfasync="false"][nowprocket], asap)
+pcgamer.com##+js(rmnt, script, /\(async\(\)=>\{[\s\S]{0,400}new\(0,/, stay, 1)
+pcgamer.com##+js(set-constant, disableBordeaux, true)
+pcgamer.com##+js(prevent-innerhtml-clear)
+pcgamer.com##+js(release-scroll-lock)
+||d3ltremmfnj4zh.cloudfront.net^$domain=pcgamer.com
+||bordeaux.futurecdn.net^$domain=pcgamer.com
+||champagne.futurecdn.net^$domain=pcgamer.com
+pcgamer.com##.bordeaux-slot
+pcgamer.com##.bordeaux-generated-spacer
+pcgamer.com##.sponsored-post
+pcgamer.com##.sponsored-post--placeholder
+pcgamer.com##.jw-flag-floating
+pcgamer.com###ad-unit-1
+pcgamer.com###ad-unit-2

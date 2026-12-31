@@ -889,10 +889,13 @@ export function removeClass(args) {
  * Removes attribute(s) from matching elements and watches for re-addition.
  * args[0]: space-separated list of attribute names (e.g. 'style data-ad')
  * args[1]: (optional) CSS selector to scope removal. Defaults to '[<attr>]' for each attr.
+ * args[2]: (optional) 'asap' to observe document directly and run synchronously
+ *          inside the MutationObserver callback instead of deferring to rAF.
  */
 export function removeAttr(args) {
   const attrStr = args[0];
   const selector = args[1];
+  const asap = args[2] === 'asap';
   if (!attrStr) return;
 
   const attrs = attrStr.split(/\s+/).filter(Boolean);
@@ -904,13 +907,27 @@ export function removeAttr(args) {
     try {
       document.querySelectorAll(sel).forEach(el => {
         for (let i = 0; i < attrs.length; i++) {
-          if (el.hasAttribute(attrs[i])) el.removeAttribute(attrs[i]);
+          const attr = attrs[i];
+          if (el.hasAttribute(attr)) el.removeAttribute(attr);
+          if (/^on[a-z]+$/i.test(attr)) {
+            try { el[attr.toLowerCase()] = null; } catch (_) {}
+          }
         }
       });
     } catch (e) {}
   };
 
   remove();
+
+  if (asap) {
+    new MutationObserver(remove).observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: attrs
+    });
+    return;
+  }
 
   let pending = false;
   const scheduleRemove = () => {
@@ -1018,8 +1035,54 @@ export function removeNodeText(args) {
   observer.observe(document, { childList: true, characterData: true, subtree: true });
   visit(document);
 
+  let stay = false;
   for (let i = 2; i < args.length; i += 2) {
-    if (args[i] === 'stay' && args[i + 1] === '1') return;
+    if (args[i] === 'stay' && args[i + 1] === '1') stay = true;
+  }
+  if (stay) {
+    if (tag === 'script') {
+      const clearBeforeInsert = node => {
+        if (!node || typeof node !== 'object') return;
+        if (node.nodeType === 11) visit(node);
+        else clear(node);
+      };
+      const wrapInsert = (proto, name, inspectArgs) => {
+        if (!proto) return;
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        const orig = desc && typeof desc.value === 'function' ? desc.value : proto[name];
+        if (typeof orig !== 'function' || (desc && desc.configurable === false && desc.writable === false)) return;
+        const wrapped = function() {
+          try { inspectArgs(arguments); } catch (_) {}
+          return orig.apply(this, arguments);
+        };
+        try { Object.defineProperty(wrapped, 'name', { value: orig.name || name, configurable: true }); } catch (_) {}
+        if (typeof orig.length === 'number') {
+          try { Object.defineProperty(wrapped, 'length', { value: orig.length, configurable: true }); } catch (_) {}
+        }
+        try { wrapped.toString = () => orig.toString(); } catch (_) {}
+        try {
+          Object.defineProperty(proto, name, {
+            value: wrapped,
+            configurable: desc ? desc.configurable : true,
+            writable: desc ? desc.writable : true,
+            enumerable: desc ? desc.enumerable : true
+          });
+        } catch (_) {}
+      };
+      if (typeof Node === 'function' && Node.prototype) {
+        wrapInsert(Node.prototype, 'appendChild', a => clearBeforeInsert(a[0]));
+        wrapInsert(Node.prototype, 'insertBefore', a => clearBeforeInsert(a[0]));
+      }
+      if (typeof Element === 'function' && Element.prototype) {
+        wrapInsert(Element.prototype, 'append', a => {
+          for (let i = 0; i < a.length; i++) clearBeforeInsert(a[i]);
+        });
+        wrapInsert(Element.prototype, 'prepend', a => {
+          for (let i = 0; i < a.length; i++) clearBeforeInsert(a[i]);
+        });
+      }
+    }
+    return;
   }
   const stop = () => {
     if (document.readyState === 'loading') return;

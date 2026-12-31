@@ -2374,6 +2374,285 @@ test('bundled anti-detection rules', async (t) => {
     }
   });
 
+  await t.test('removeAttr asap mode strips onload/onerror synchronously inside MutationObserver without rAF', () => {
+    let observerCb = null;
+    let observedTarget = null;
+    let rafCalls = 0;
+    const attrs = new Map([['onload', 'window.bad()'], ['onerror', 'window.bad()']]);
+    const el = {
+      tagName: 'SCRIPT',
+      nodeType: 1,
+      onload: () => {},
+      onerror: () => {},
+      hasAttribute: (k) => attrs.has(k),
+      removeAttribute: (k) => { attrs.delete(k); }
+    };
+    const elements = [];
+    const doc = {
+      documentElement: { nodeType: 1 },
+      querySelectorAll: (sel) => sel.includes('html-load.com') ? elements : []
+    };
+    const sandbox = {
+      document: doc,
+      window: {
+        requestAnimationFrame: () => { rafCalls++; return 1; }
+      },
+      MutationObserver: class {
+        constructor(cb) { observerCb = cb; }
+        observe(target) { observedTarget = target; }
+        disconnect() {}
+      },
+      setTimeout,
+      console
+    };
+    sandbox.window.document = doc;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(`${libCode}\nremoveAttr(['onload onerror', 'script[src*="html-load.com"]', 'asap']);`, sandbox);
+
+    assert.strictEqual(observedTarget, doc, 'asap mode must observe document directly');
+    assert.strictEqual(typeof observerCb, 'function');
+    elements.push(el);
+    observerCb([]);
+    assert.strictEqual(attrs.size, 0, 'asap mode must remove attributes synchronously on mutation');
+    assert.strictEqual(el.onload, null, 'asap mode must clear el.onload property');
+    assert.strictEqual(el.onerror, null, 'asap mode must clear el.onerror property');
+    assert.strictEqual(rafCalls, 0, 'asap mode must not defer via requestAnimationFrame');
+  });
+
+  await t.test('rmnt stay mode clears dynamically inserted matching scripts before native appendChild/insertBefore runs', () => {
+    const inserted = [];
+    class MockNode {
+      appendChild(node) { inserted.push(['appendChild', node.textContent]); return node; }
+      insertBefore(node) { inserted.push(['insertBefore', node.textContent]); return node; }
+    }
+    class MockElement extends MockNode {
+      append(...nodes) { for (const n of nodes) inserted.push(['append', n.textContent]); }
+      prepend(...nodes) { for (const n of nodes) inserted.push(['prepend', n.textContent]); }
+    }
+    const sandbox = {
+      Node: MockNode,
+      Element: MockElement,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+      document: {
+        currentScript: null,
+        readyState: 'loading',
+        createTreeWalker: () => ({ nextNode: () => null }),
+        addEventListener() {},
+        removeEventListener() {}
+      },
+      console
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(`${libCode}\nremoveNodeText(['script', '/\\\\(async\\\\(\\\\)\\\\=>\\\\{[\\\\s\\\\S]{0,400}new\\\\(0,/', 'stay', '1']);`, sandbox);
+
+    const host = new MockElement();
+    const bad1 = { nodeType: 1, nodeName: 'SCRIPT', textContent: '(async()=>{new(0,window.Function)("x")()})()' };
+    const bad2 = { nodeType: 1, nodeName: 'SCRIPT', textContent: '((e,h)=>{(async()=>{n=h.X,new(0,h.X)("x")})()})()' };
+    const bad3 = { nodeType: 1, nodeName: 'SCRIPT', textContent: '(async()=>{new(0,window.Function)("append")()})()' };
+    const good = { nodeType: 1, nodeName: 'SCRIPT', textContent: 'window.__ok = true;' };
+    host.appendChild(bad1);
+    host.insertBefore(bad2, null);
+    host.append(bad3, good);
+
+    assert.deepStrictEqual(inserted, [
+      ['appendChild', ''],
+      ['insertBefore', ''],
+      ['append', ''],
+      ['append', 'window.__ok = true;']
+    ]);
+  });
+
+  await t.test('PC Gamer rules strip Ad-Shield handlers, clear Tag 2 inline evaluator, disable Bordeaux, and preserve futurecdn content', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const pcgScriptlets = parsedList.scriptletRules.filter(rule => rule.domains?.includes('pcgamer.com'));
+    assert.strictEqual(pcgScriptlets.length, 6, 'must have 6 pcgamer.com scriptlet rules');
+    assert.ok(pcgScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[src*="html-load.com"]' &&
+      r.args[2] === 'asap'
+    ));
+    assert.ok(pcgScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[data-sdk][data-cfasync="false"][nowprocket]' &&
+      r.args[2] === 'asap'
+    ));
+    const rmntRule = pcgScriptlets.find(r => r.scriptlet === 'rmnt' && r.args[0] === 'script');
+    assert.ok(rmntRule, 'must include rmnt rule for PC Gamer Tag 2');
+    assert.strictEqual(rmntRule.args[2], 'stay', 'PC Gamer rmnt must use stay mode');
+    assert.strictEqual(rmntRule.args[3], '1', 'PC Gamer rmnt must pass stay=1');
+    assert.ok(pcgScriptlets.some(r => r.scriptlet === 'set-constant' && r.args[0] === 'disableBordeaux' && r.args[1] === 'true'));
+    assert.ok(pcgScriptlets.some(r => r.scriptlet === 'prevent-innerhtml-clear'));
+    assert.ok(pcgScriptlets.some(r => r.scriptlet === 'release-scroll-lock'));
+    assert.ok(!pcgScriptlets.some(r => r.scriptlet === 'acs' && r.args[0] === 'eval'),
+      'must not use acs on eval for PC Gamer Tag 2 (async rejection falls through to redirect)');
+
+    for (const expectedFilter of ['||d3ltremmfnj4zh.cloudfront.net^', '||bordeaux.futurecdn.net^', '||champagne.futurecdn.net^']) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('pcgamer.com')
+      ), `must block ${expectedFilter} on pcgamer.com`);
+    }
+
+    for (const safeHost of ['cdn.mos.cms.futurecdn.net', 'vanilla.futurecdn.net', 'cdn.viafoura.net', 'cdn.jwplayer.com', 'hawky.pcgamer.com']) {
+      assert.ok(!parsedList.networkRules.some(r =>
+        String(r.condition?.urlFilter || '').includes(safeHost) &&
+        (!r.condition?.initiatorDomains || r.condition.initiatorDomains.includes('pcgamer.com'))
+      ), `must not block ${safeHost} on pcgamer.com`);
+    }
+
+    for (const selector of ['.bordeaux-slot', '.bordeaux-generated-spacer', '.sponsored-post', '.sponsored-post--placeholder', '.jw-flag-floating', '#ad-unit-1', '#ad-unit-2']) {
+      assert.ok(parsedList.cosmeticRules.some(r => r.selector === selector && r.domains?.includes('pcgamer.com') && !r.isException),
+        `must hide ${selector} on pcgamer.com`);
+    }
+
+    const match = rmntRule.args[1].match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
+    assert.ok(match, 'PC Gamer rmnt pattern must be a valid regex literal');
+    const rmntRe = new RegExp(match[1], match[2]);
+    const tag2Sample = '((e,t,r)=>{var a=(y,n)=>{return y};(async()=>{n=r.k[a(r.r)],new(0,r.k[a(t.b)])(r.t,n(a(t.R)))})(),Y||(r.k.location.href="https://report.error-report.com/modal")})({})';
+    const ordinarySample = 'window.__PCG_INIT__ = { route: "news" }; (async () => { const res = await fetch("/api/nav"); return res.json(); })();';
+    assert.ok(rmntRe.test(tag2Sample), 'PC Gamer rmnt regex must match Tag 2 obfuscated evaluator');
+    assert.ok(!rmntRe.test(ordinarySample), 'PC Gamer rmnt regex must not match ordinary async scripts');
+
+    class MockElement {
+      get innerHTML() { return this._html || ''; }
+      set innerHTML(v) { this._html = v; }
+      remove() {}
+      replaceChildren() {}
+    }
+    const { sandbox } = page('www.pcgamer.com', {
+      Element: MockElement,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      MutationObserver: class { observe() {} disconnect() {} },
+      document: {
+        documentElement: { nodeType: 1, style: { overflow: '', overflowY: '', removeProperty() {} } },
+        readyState: 'loading',
+        currentScript: null,
+        createTreeWalker: () => ({ nextNode: () => null }),
+        querySelectorAll: () => [],
+        addEventListener() {}
+      }
+    });
+    assert.strictEqual(sandbox.disableBordeaux, true, 'disableBordeaux constant must be true on www.pcgamer.com');
+  });
+
+  await t.test('Recipe rules migrate all 21 domains cleanly without hiding body.adthrive-* or recipe cards', () => {
+    const parsedList = parser.parseList(fs.readFileSync(
+      path.join(__dirname, '../extension/subscriptions/chroma-lib.txt'), 'utf8'));
+
+    const allRecipeDomains = [
+      'bellyfull.net', 'allrecipes.com', 'foodnetwork.com', 'epicurious.com',
+      'bbcgoodfood.com', 'thekitchn.com', 'seriouseats.com', 'recipetineats.com',
+      'smittenkitchen.com', 'budgetbytes.com', 'pinchofyum.com',
+      'sallysbakingaddiction.com', 'minimalistbaker.com', 'thewoksoflife.com',
+      'americastestkitchen.com', 'cooking.nytimes.com', 'weelicious.com',
+      'therecipecritic.com', 'acozykitchen.com', 'twopeasandtheirpod.com',
+      'halfbakedharvest.com'
+    ];
+    for (const domain of allRecipeDomains) {
+      for (const name of ['protect-stylesheets', 'prevent-innerhtml-clear', 'release-scroll-lock', 'set-cookie', 'rmnt', 'acs']) {
+        assert.ok(parsedList.scriptletRules.some(r => r.scriptlet === name && r.domains?.includes(domain)),
+          `expected ${name} scriptlet rule on ${domain}`);
+      }
+      const adthriveRule = parsedList.cosmeticRules.find(r =>
+        r.domains?.includes(domain) && r.selector === '.adthrive:not(html):not(body)' && !r.isException);
+      assert.ok(adthriveRule, `expected :not(html):not(body) guard on .adthrive for ${domain}`);
+    }
+
+    const recipeCosmetics = parsedList.cosmeticRules.filter(r =>
+      r.domains?.some(d => allRecipeDomains.includes(d)) && !r.isException);
+    for (const badSelector of [
+      '[class*="sponsored"]',
+      '[id^="ad-"]',
+      '[data-testid="paywall"]',
+      '[class*="paywall"]'
+    ]) {
+      assert.ok(!recipeCosmetics.some(r => r.selector === badSelector),
+        `recipe cosmetics must not include overly broad/paywall selector ${badSelector}`);
+    }
+
+    for (const expectedFilter of ['||rapt-c-0.net^', '||rapt-c-1.net^', '||pbs-raptive-us.ay.delivery^', '||bd.raptivecdn.com^']) {
+      const rule = parsedList.networkRules.find(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('bellyfull.net') &&
+        r.condition?.initiatorDomains?.includes('sallysbakingaddiction.com')
+      );
+      assert.ok(rule, `must block ${expectedFilter} on Raptive recipe domains`);
+    }
+
+    const arScriptlets = parsedList.scriptletRules.filter(r => r.domains?.includes('allrecipes.com'));
+    assert.ok(arScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[src*="html-load.com"]' &&
+      r.args[2] === 'asap'
+    ), 'allrecipes.com must strip onload/onerror on html-load.com scripts asap');
+    assert.ok(arScriptlets.some(r =>
+      r.scriptlet === 'remove-attr' &&
+      r.args[0] === 'onload onerror' &&
+      r.args[1] === 'script[data-sdk][data-cfasync="false"][nowprocket]' &&
+      r.args[2] === 'asap'
+    ), 'allrecipes.com must strip onload/onerror on data-sdk Ad-Shield scripts asap');
+    assert.ok(arScriptlets.some(r =>
+      r.scriptlet === 'rmnt' &&
+      r.args[0] === 'script' &&
+      r.args[1].includes('new\\(0,') &&
+      r.args[2] === 'stay' &&
+      r.args[3] === '1'
+    ), 'allrecipes.com must include rmnt stay,1 for dynamic Ad-Shield Tag 2 scripts');
+    for (const expectedFilter of ['||df0wuqg8e68zm.cloudfront.net^', '||excitedcanoe.com^']) {
+      assert.ok(parsedList.networkRules.some(r =>
+        r.action?.type === 'block' &&
+        r.condition?.urlFilter === expectedFilter &&
+        r.condition?.initiatorDomains?.includes('allrecipes.com') &&
+        r.condition?.initiatorDomains?.includes('seriouseats.com')
+      ), `must block ${expectedFilter} on Dotdash Meredith recipe domains`);
+    }
+
+    for (const host of ['bellyfull.net', 'sallysbakingaddiction.com']) {
+      const currentScript = { src: '', textContent: '' };
+      class MockNode { removeChild(c) { return c; } }
+      class MockElement extends MockNode {
+        get innerHTML() { return this._html || ''; }
+        set innerHTML(v) { this._html = v; }
+        remove() {}
+        replaceChildren() {}
+      }
+      const { sandbox } = page(host, {
+        Node: MockNode,
+        Element: MockElement,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class { observe() {} disconnect() {} },
+        document: {
+          documentElement: { nodeType: 1, style: { overflow: '', overflowY: '', removeProperty() {} } },
+          readyState: 'loading',
+          currentScript,
+          cookie: '',
+          createElement: (tag) => ({ tagName: String(tag).toUpperCase() }),
+          createTreeWalker: () => ({ nextNode: () => null }),
+          querySelectorAll: () => [],
+          addEventListener() {}
+        }
+      });
+      assert.strictEqual(sandbox.document.cookie, '__adblocker=false; path=/', `${host} must set __adblocker=false cookie`);
+      currentScript.textContent = 'function addLightScripts() { const e = document.createElement("script"); e.src = "https://html-load.com/bundle.js"; }';
+      assert.throws(() => sandbox.document.createElement('script'), /ReferenceError|not defined|aborted/i,
+        `${host} must abort Raptive addLightScripts loader`);
+      currentScript.textContent = 'function renderRecipeCard() { return document.createElement("div"); }';
+      assert.strictEqual(sandbox.document.createElement('div').tagName, 'DIV',
+        `${host} ordinary recipe script must succeed`);
+    }
+  });
+
   await t.test('streaming mirrors and embedded players block popunders, aclib, and iframe window.open', () => {
     for (const host of [
       'totalsportekl.is',
@@ -5269,7 +5548,7 @@ test('scriptlet engine master lifecycle', async (t) => {
     await harness.sandbox.initScriptletEngine();
     assert.deepStrictEqual(
       harness.registeredContentScripts.map(script => script.id).sort(),
-      ['chroma_fpr', 'chroma_quiet_console', 'chroma_yahoo_recipe']
+      ['chroma_fpr', 'chroma_quiet_console']
     );
 
     storageState.config = { enabled: false, fingerprintRandomization: true, quietConsole: true };
@@ -5290,7 +5569,7 @@ test('scriptlet engine master lifecycle', async (t) => {
     assert.deepStrictEqual(harness.registered.map(script => script.id), ['scriptlet_1', 'user_scriptlet_1']);
     assert.deepStrictEqual(
       harness.registeredContentScripts.map(script => script.id).sort(),
-      ['chroma_fpr', 'chroma_quiet_console', 'chroma_yahoo_recipe']
+      ['chroma_fpr', 'chroma_quiet_console']
     );
   });
 
@@ -5341,37 +5620,51 @@ test('scriptlet engine master lifecycle', async (t) => {
 
     assert.deepStrictEqual(
       harness.registeredContentScripts.map(script => script.id),
-      ['chroma_yahoo_recipe']
+      []
     );
   });
 });
 
-test('Yahoo recipe registration follows master and whitelist state without enabling Yahoo subdomains', async () => {
+test('initScriptletEngine removes any legacy chroma_yahoo_recipe registration and never re-registers it', async () => {
+  const waitForSync = () => new Promise(resolve => setImmediate(resolve));
   const storage = { config: { enabled: true }, whitelist: [] };
   const harness = loadScriptletEngine(storage);
+  harness.registeredContentScripts.push({
+    id: 'chroma_yahoo_recipe',
+    js: ['content/recipes.js'],
+    matches: ['*://yahoo.com/*', '*://www.yahoo.com/*'],
+    world: 'MAIN',
+    runAt: 'document_start',
+    persistAcrossSessions: true
+  });
+
   await harness.sandbox.initScriptletEngine();
-  const recipe = () => harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe');
-  assert.deepStrictEqual(plain(recipe().matches), ['*://yahoo.com/*', '*://www.yahoo.com/*']);
-  assert.deepStrictEqual(plain(recipe().js), ['content/recipes.js']);
-  assert.strictEqual(recipe().world, 'MAIN');
-  assert.strictEqual(recipe().runAt, 'document_start');
-  assert.strictEqual(recipe().persistAcrossSessions, true);
+  assert.strictEqual(
+    harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe'),
+    undefined,
+    'legacy chroma_yahoo_recipe must be unregistered on init'
+  );
 
   storage.whitelist = ['yahoo.com'];
   harness.getChangeListener()({ whitelist: { oldValue: [], newValue: storage.whitelist } }, 'local');
-  await harness.sandbox.syncYahooRecipe();
-  assert.deepStrictEqual(plain(recipe().excludeMatches), ['*://yahoo.com/*', '*://*.yahoo.com/*']);
+  await waitForSync();
+  assert.strictEqual(
+    harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe'),
+    undefined,
+    'whitelist change must not re-register chroma_yahoo_recipe'
+  );
 
   storage.config = { enabled: false };
   harness.getChangeListener()({ config: { oldValue: { enabled: true }, newValue: storage.config } }, 'local');
-  await harness.sandbox.syncYahooRecipe();
-  assert.strictEqual(recipe(), undefined);
-
+  await waitForSync();
   storage.config = { enabled: true };
-  storage.whitelist = [];
-  await harness.sandbox.initScriptletEngine();
-  assert.ok(recipe());
-  assert.deepStrictEqual(plain(recipe().excludeMatches), []);
+  harness.getChangeListener()({ config: { oldValue: { enabled: false }, newValue: storage.config } }, 'local');
+  await waitForSync();
+  assert.strictEqual(
+    harness.registeredContentScripts.find(script => script.id === 'chroma_yahoo_recipe'),
+    undefined,
+    're-enabling master protection must not re-register chroma_yahoo_recipe'
+  );
 });
 
 test('scriptlet engine userScripts API availability', async (t) => {
