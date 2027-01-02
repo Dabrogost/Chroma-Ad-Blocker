@@ -333,6 +333,39 @@ test('loaded extension E2E smoke', async (t) => {
     assert.strictEqual(sent.params, 'eAFgAQ');
   });
 
+  await t.test('YouTube ad accelerator registers dynamically in ISOLATED world only when enabled', async (t) => {
+    const original = await evaluate(browser.cdp, browser.workerSession, 'chrome.storage.local.get("config")');
+    const settings = await openExtensionPage(browser.cdp, browser.extensionId, 'ui/settings.html');
+    t.after(async () => {
+      try { await sendRuntimeMessage(browser.cdp, settings.sessionId, { type: 'CONFIG_SET', config: original.config }); }
+      finally { await closeTarget(browser.cdp, settings); }
+    });
+    const getAccel = () => evaluate(browser.cdp, browser.workerSession,
+      "chrome.scripting.getRegisteredContentScripts({ids:['chroma_yt_accelerator']})");
+
+    assert.deepStrictEqual(await getAccel(), [], 'chroma_yt_accelerator must not be registered by default');
+
+    const enableRes = await sendRuntimeMessage(browser.cdp, settings.sessionId, {
+      type: 'CONFIG_SET',
+      config: { enabled: true, acceleration: true }
+    });
+    assert.strictEqual(enableRes.ok, true);
+    const registered = await waitFor(async () => {
+      const scripts = await getAccel();
+      return scripts.length === 1 ? scripts : null;
+    }, 'chroma_yt_accelerator registration');
+    assert.deepStrictEqual(registered[0].js, ['content/yt_accelerator.js']);
+    assert.strictEqual(registered[0].world, 'ISOLATED');
+    assert.strictEqual(registered[0].runAt, 'document_start');
+
+    const disableRes = await sendRuntimeMessage(browser.cdp, settings.sessionId, {
+      type: 'CONFIG_SET',
+      config: { acceleration: false }
+    });
+    assert.strictEqual(disableRes.ok, true);
+    await waitFor(async () => (await getAccel()).length === 0, 'chroma_yt_accelerator unregistration');
+  });
+
   await t.test('legacy Yahoo recipe is not registered and non-YouTube hosts do not receive the MAIN bridge', async (t) => {
     const legacy = await evaluate(browser.cdp, browser.workerSession,
       "chrome.scripting.getRegisteredContentScripts({ids:['chroma_yahoo_recipe']})");

@@ -828,25 +828,46 @@ test('Ad field stripping', async (t) => {
     assert.deepStrictEqual(h.calls, []);
   });
 
-  // ── shouldAccelerate ──
-  await t.test('shouldAccelerate — false when acceleration is off', (st) => {
-    const sandbox = createStrippingSandbox({ acceleration: false, stripping: false });
-    assert.strictEqual(sandbox.shouldAccelerate(), false);
-  });
+  await t.test('beacon suppression allows active accelerated ads and uses late bridge querySelector', () => {
+    let adShowing = false;
+    let bridgeQueries = 0;
+    const openedUrls = [];
+    const sentUrls = [];
+    const sandbox = createStrippingSandbox(
+      { enabled: true, stripping: true, acceleration: true },
+      undefined,
+      'www.youtube.com',
+      (s) => {
+        s.XMLHttpRequest = class {
+          open(method, url) { this._testUrl = url; openedUrls.push(url); }
+          send() { sentUrls.push(this._testUrl); }
+          addEventListener() {}
+        };
+        s.document.querySelector = (sel) => (adShowing && sel.includes('.ad-showing') ? {} : null);
+      }
+    );
 
-  await t.test('shouldAccelerate — true when acceleration on and stripping off', (st) => {
-    const sandbox = createStrippingSandbox({ acceleration: true, stripping: false });
-    assert.strictEqual(sandbox.shouldAccelerate(), true);
-  });
+    const xhr = new sandbox.XMLHttpRequest();
+    xhr.open('GET', 'https://www.youtube.com/ptracking?idle=1');
+    xhr.send();
+    assert.strictEqual(sentUrls.length, 0, 'suppressed outside active ad playback');
 
-  await t.test('shouldAccelerate — true when both acceleration and stripping are on', (st) => {
-    const sandbox = createStrippingSandbox({ acceleration: true, stripping: true });
-    assert.strictEqual(sandbox.shouldAccelerate(), true);
-  });
+    adShowing = true;
+    xhr.open('GET', 'https://www.youtube.com/pcs/activeview?ad=1');
+    xhr.send();
+    assert.deepStrictEqual(sentUrls, ['https://www.youtube.com/pcs/activeview?ad=1']);
 
-  await t.test('shouldAccelerate — false when stripping on and acceleration off', (st) => {
-    const sandbox = createStrippingSandbox({ acceleration: false, stripping: true });
-    assert.strictEqual(sandbox.shouldAccelerate(), false);
+    sandbox.window.__CHROMA_INTERNAL__ = {
+      api: {
+        querySelector: () => { bridgeQueries++; return null; },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        addDocEventListener: (e, cb) => sandbox.document.addEventListener(e, cb)
+      },
+      config: { enabled: true, stripping: true, acceleration: true, accelerationSpeed: 8 }
+    };
+    xhr.open('GET', 'https://www.youtube.com/ptracking?late=1');
+    assert.ok(bridgeQueries > 0, 'beacon suppression should resolve late bridge querySelector');
   });
 
   // ── JSON.parse interceptor respects stripping flag ──
@@ -1165,469 +1186,111 @@ test('Ad field stripping', async (t) => {
   });
 });
 
-// ─── YOUTUBE AD ACCELERATION ─────
-test('YouTube ad acceleration', async (t) => {
-  const createSandbox = (setupDoc, configOverrides = {}, setupSandbox = null) => {
+// ─── SECURE BRIDGE INITIALIZATION FLOW ─────
+test('Secure Bridge Initialization Flow', async (t) => {
+  const createBridgeSandbox = () => {
     const sandbox = {
-      chrome: {
-        runtime: {
-          sendMessage: () => Promise.resolve(),
-          onMessage: { addListener: () => {} }
-        },
-        storage: {
-          local: {
-            get: () => Promise.resolve({}),
-            set: () => Promise.resolve()
-          }
-        }
-      },
-      notifyBackground: () => Promise.resolve({ ok: true }),
-      MSG: {
-        CONFIG_GET: 'CONFIG_GET',
-        CONFIG_SET: 'CONFIG_SET',
-        CONFIG_UPDATE: 'CONFIG_UPDATE',
-        STATS_RESET: 'STATS_RESET'
-      },
       document: {
         readyState: 'complete',
-        createElement: (tag) => createMockElement(tag),
-        getElementById: () => null,
+        createElement: tag => createMockElement(tag),
         querySelector: () => null,
         querySelectorAll: () => [],
-        head: createMockElement('head'),
-        body: createMockElement('body'),
-        documentElement: createMockElement('html'),
+        getElementById: () => null,
+        getElementsByClassName: () => [],
         _listeners: {},
-        addEventListener: function(evt, cb) {
-          if (!this._listeners[evt]) this._listeners[evt] = [];
-          this._listeners[evt].push(cb);
-        },
+        addEventListener(evt, cb) { (this._listeners[evt] = this._listeners[evt] || []).push(cb); },
         removeEventListener: () => {},
-        dispatchEvent: function(e) {
-          if (this._listeners[e.type]) this._listeners[e.type].forEach(cb => cb(e));
-        },
-        getElementsByClassName: () => []
+        dispatchEvent(e) { (this._listeners[e.type] || []).forEach(cb => cb(e)); }
       },
-      setInterval: () => {},
-      clearInterval: () => {},
-      setTimeout: (fn) => fn(),
-      requestAnimationFrame: () => {},
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-      console: console,
-      Object: Object,
-      Array: Array,
-      Number: Number,
-      String: String,
-      Boolean: Boolean,
-      Math: Math,
-      Date: Date,
-      Promise: Promise,
-      Error: Error,
-      window: { 
+      window: {
         location: { hostname: 'www.youtube.com' },
-        addEventListener: function() {},
-        removeEventListener: function() {},
-        requestAnimationFrame: (cb) => cb(),
-        // Visibility Calculation Dimensions: Standard 1080p targets.
-        innerHeight: 1000,
-        innerWidth: 1000,
-        setTimeout: function(fn, t) { return setTimeout(fn, t); },
-        setInterval: function(fn, t) { return setInterval(fn, t); },
-        clearInterval: function(i) { return clearInterval(i); },
-        MutationObserver: class {
-          observe() {}
-          disconnect() {}
-        }
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setTimeout: fn => fn(),
+        setInterval: () => 1,
+        clearInterval: () => {}
       },
       location: { hostname: 'www.youtube.com' },
-      XMLHttpRequest: class {
-        open() {}
-        send() {}
-      },
-      __CHROMA_INTERNAL_TEST_STRICT__: true,
+      XMLHttpRequest: class { open() {} send() {} },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout: fn => fn(),
+      console, Object, Array, Number, String, Boolean, Math, Date, Promise, Error,
+      __CHROMA_INTERNAL_TEST_STRICT__: true
     };
-
     sandbox.globalThis = sandbox;
-
-    // Mock browser-native CSSStyleSheet API for adoptedStyleSheets-based session management
-    sandbox.CSSStyleSheet = class {
-      constructor() { this._css = ''; }
-      replaceSync(css) { this._css = css; }
-    };
-    sandbox.document.adoptedStyleSheets = [];
-    if (setupDoc) setupDoc(sandbox.document);
-
-    // VULN-03 Hardening: Sandbox bridge mocking.
     sandbox.window.__CHROMA_INTERNAL__ = {
       api: {
-        querySelector: (s) => sandbox.document.querySelector(s),
-        getElementById: (id) => sandbox.document.getElementById(id),
-        createElement: (t) => sandbox.document.createElement(t),
-        addEventListener: (e, f, o) => sandbox.window.addEventListener(e, f, o),
-        removeEventListener: (e, f, o) => sandbox.window.removeEventListener(e, f, o),
-        setTimeout: (f, t) => sandbox.setTimeout(f, t),
-        setInterval: (f, t) => sandbox.setInterval(f, t),
-        clearInterval: (i) => sandbox.clearInterval(i),
-        dispatchEvent: (e) => sandbox.document.dispatchEvent(e),
-        addDocEventListener: (e, f, o) => sandbox.document.addEventListener(e, f),
-        removeDocEventListener: (e, f, o) => sandbox.document.removeEventListener(e, f),
-        MutationObserver: sandbox.window.MutationObserver
+        querySelector: s => sandbox.document.querySelector(s),
+        setInterval: (f, ms) => sandbox.setInterval(f, ms),
+        clearInterval: id => sandbox.clearInterval(id),
+        addDocEventListener: (e, f) => sandbox.document.addEventListener(e, f)
       },
-      config: { enabled: true, acceleration: true, accelerationSpeed: 8, ...configOverrides }
+      config: null
     };
-
-    if (setupSandbox) setupSandbox(sandbox);
-
     vm.createContext(sandbox);
     vm.runInContext(youtubeJsCode, sandbox);
     return sandbox;
   };
 
-  await t.test('initAdOverlay functionality', async (st) => {
-    let createdElements = [];
-    const sandbox = createSandbox((doc) => {
-      const origCreate = doc.createElement;
-      doc.createElement = (tag) => {
-        const el = origCreate(tag);
-        createdElements.push(el);
-        return el;
-      };
-    });
-
-    sandbox.initAdOverlay();
-    
-    // DOM Detection: Validating host creation with shadow root.
-    const host = createdElements.find(el => el.tagName === 'DIV' && el.shadowRoot);
-    assert.ok(host, 'adOverlayHost should be created with a shadow root');
-    assert.strictEqual(host.shadowRoot.mode, 'closed');
-    
-    // Check elements inside shadow root
-    const shadowChildren = host.shadowRoot.childrenArray;
-    assert.ok(shadowChildren.find(el => el.tagName === 'STYLE'), 'Should have style in shadow root');
-    
-    const screen = shadowChildren.find(el => el.className === 'chroma-screen');
-    assert.ok(screen, 'Should have chroma-screen wrapper');
-    
-    const screenChildren = screen.childrenArray;
-    assert.ok(screenChildren.find(el => el.className === 'chroma-spinner'), 'Should have spinner in screen');
-    assert.ok(screenChildren.find(el => el.className === 'chroma-title'), 'Should have title in screen');
-    assert.ok(screenChildren.find(el => el.className === 'chroma-subtitle'), 'Should have subtitle in screen');
-    assert.ok(screenChildren.find(el => el.className === 'chroma-progress-container'), 'Should have progress container in screen');
+  await t.test('yt_handler no longer owns or exports ad acceleration functions', () => {
+    const sandbox = createBridgeSandbox();
+    assert.strictEqual(sandbox.shouldAccelerate, undefined);
+    assert.strictEqual(sandbox.initAdOverlay, undefined);
+    assert.strictEqual(sandbox.handleAdAcceleration, undefined);
   });
 
-  await t.test('handleAdAcceleration trigger', async (st) => {
-    const mockVideo = createMockElement('video');
-    const sandbox = createSandbox((doc) => {
-      doc.querySelector = (sel) => {
-        if (sel.includes('.ad-showing')) return createMockElement('div');
-        if (sel.includes('video')) return mockVideo;
-        return null;
-      };
-      doc.getElementsByClassName = (cls) => {
-        if (cls === 'ad-showing') return [createMockElement()];
-        return [];
-      }
+  await t.test('starts inert and ignores forged public config/init details', async () => {
+    const sandbox = createBridgeSandbox();
+
+    assert.strictEqual(sandbox.CONFIG.enabled, false);
+    assert.strictEqual(sandbox.CONFIG.stripping, false);
+    sandbox.document.dispatchEvent({
+      type: '__EXT_INIT__',
+      detail: { active: true, stripping: true, acceleration: true }
+    });
+    sandbox.document.dispatchEvent({
+      type: '__CHROMA_CONFIG_UPDATE__',
+      detail: { enabled: true, stripping: true, acceleration: true }
     });
 
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(sandbox.__CHROMA_STATE_BRIDGE__.chromaAdSessionActive, true);
-    // Acceleration Speed Cap: Maximum browser playback rate.
-    assert.strictEqual(mockVideo.playbackRate, 8);
-    assert.strictEqual(mockVideo.muted, true);
+    assert.strictEqual(sandbox.CONFIG.enabled, false);
+    assert.strictEqual(sandbox.CONFIG.stripping, false);
+    assert.strictEqual(sandbox.CONFIG.acceleration, false);
   });
 
-  await t.test('accepts the same positive fractional speed as background config validation', () => {
-    const mockVideo = createMockElement('video');
-    const sandbox = createSandbox((doc) => {
-      doc.querySelector = (sel) => sel.includes('video') ? mockVideo : null;
-      doc.getElementsByClassName = (cls) => cls === 'ad-showing' ? [createMockElement()] : [];
-    }, { accelerationSpeed: 0.5 });
-
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(mockVideo.playbackRate, 0.5);
-  });
-
-  await t.test('disabling acceleration restores Chroma-owned video state only', () => {
-    const mockVideo = createMockElement('video');
-    const sandbox = createSandbox((doc) => {
-      doc.querySelector = (sel) => sel.includes('video') ? mockVideo : null;
-      doc.getElementsByClassName = (cls) => cls === 'ad-showing' ? [createMockElement()] : [];
-    });
-
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(mockVideo.playbackRate, 8);
-    assert.strictEqual(mockVideo.muted, true);
-
+  await t.test('a protected bridge snapshot activates on a detail-free notification', async () => {
+    const sandbox = createBridgeSandbox();
     sandbox.window.__CHROMA_INTERNAL__.config = {
       enabled: true,
-      stripping: true,
-      acceleration: false,
-      accelerationSpeed: 8
+      stripping: false,
+      acceleration: true,
+      accelerationSpeed: 12
     };
     sandbox.window.__CHROMA_INTERNAL__.revision = 1;
     sandbox.document.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
-    assert.strictEqual(mockVideo.playbackRate, 1);
-    assert.strictEqual(mockVideo.muted, false);
 
-    sandbox.window.__CHROMA_INTERNAL__.config.acceleration = true;
+    assert.strictEqual(sandbox.CONFIG.enabled, true);
+    assert.strictEqual(sandbox.CONFIG.stripping, false);
+    assert.strictEqual(sandbox.CONFIG.acceleration, true);
+    assert.strictEqual(sandbox.CONFIG.accelerationSpeed, 12);
+
+    sandbox.window.__CHROMA_INTERNAL__.config = {
+      enabled: false,
+      stripping: false,
+      acceleration: false,
+      accelerationSpeed: 12
+    };
     sandbox.window.__CHROMA_INTERNAL__.revision = 2;
     sandbox.document.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
-    sandbox.handleAdAcceleration();
-    mockVideo.playbackRate = 2;
+    assert.strictEqual(sandbox.CONFIG.enabled, false);
+    assert.strictEqual(sandbox.CONFIG.acceleration, false);
 
-    sandbox.window.__CHROMA_INTERNAL__.config.acceleration = false;
-    sandbox.window.__CHROMA_INTERNAL__.revision = 3;
-    sandbox.document.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
-    assert.strictEqual(mockVideo.playbackRate, 2, 'cleanup must preserve a later page-owned rate');
-  });
-
-  await t.test('unmute when main content starts during debounce', async (st) => {
-    const mockVideo = createMockElement('video');
-    mockVideo.readyState = 4;
-    mockVideo.paused = false;
-    mockVideo.currentTime = 1;
-    
-    const sandbox = createSandbox((doc) => {
-      doc.querySelector = (sel) => {
-        if (sel.includes('.ad-showing')) return null;
-        if (sel.includes('.video-ads')) return null;
-        if (sel.includes('.ytp-ad-module')) return null;
-        if (sel.includes('.ytp-ad-simple-ad-badge')) return null;
-        
-        if (sel.includes('#movie_player') || sel.includes('.html5-main-video') || sel === 'video') return mockVideo;
-        return null;
-      };
-      doc.getElementsByClassName = (cls) => {
-        if (cls === 'ad-showing') return [];
-        return [];
-      }
+    sandbox.document.dispatchEvent({
+      type: '__CHROMA_CONFIG_UPDATE__',
+      detail: { enabled: true, acceleration: true }
     });
-
-
-    // Prime the session by running an ad-active cycle first (sets WeakMap state internally)
-    const adMock = createMockElement('div');
-    sandbox.document.querySelector = (sel) => {
-      if (sel.includes('.ad-showing')) return adMock;
-      if (sel.includes('video')) return mockVideo;
-      return null;
-    };
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(sandbox.__CHROMA_STATE_BRIDGE__.chromaAdSessionActive, true, 'Session should be active after ad detection');
-    assert.strictEqual(mockVideo.muted, true, 'Video should be muted during ad');
-
-    // Now switch to no-ad state with main video ready
-    sandbox.document.querySelector = (sel) => {
-      if (sel.includes('.ad-showing')) return null;
-      if (sel.includes('.video-ads')) return null;
-      if (sel.includes('.ytp-ad-module')) return null;
-      if (sel.includes('.ytp-ad-simple-ad-badge')) return null;
-      if (sel.includes('#movie_player') || sel.includes('.html5-main-video') || sel === 'video') return mockVideo;
-      return null;
-    };
-
-    // Debounce Override: Immediate unmute on main content detection.
-    sandbox.handleAdAcceleration();
-    
-    assert.strictEqual(sandbox.__CHROMA_STATE_BRIDGE__.chromaAdSessionActive, false, 'Session should be deactivated when main content is ready');
-    assert.strictEqual(mockVideo.muted, false, 'Video should be unmuted');
-  });
-
-  await t.test('preserves user-muted state across ad end and acceleration disable', () => {
-    const mockVideo = createMockElement('video');
-    mockVideo.muted = true;
-    mockVideo.volume = 0.7;
-    mockVideo.readyState = 4;
-    let adShowing = true;
-
-    const sandbox = createSandbox((doc) => {
-      doc.querySelector = (sel) => {
-        if (sel.includes('.ad-showing')) return adShowing ? createMockElement('div') : null;
-        if (sel.includes('.video-ads') || sel.includes('.ytp-ad-module') || sel.includes('.ytp-ad-simple-ad-badge')) {
-          return adShowing ? mockVideo : null;
-        }
-        if (sel.includes('#movie_player') || sel.includes('.html5-main-video') || sel === 'video') return mockVideo;
-        return null;
-      };
-      doc.getElementsByClassName = (cls) => (cls === 'ad-showing' && adShowing ? [createMockElement()] : []);
-    });
-
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(mockVideo.muted, true);
-
-    adShowing = false;
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(mockVideo.muted, true, 'ending ad must not unmute a pre-muted video');
-    assert.strictEqual(mockVideo.volume, 0.7);
-
-    // Also check mid-ad acceleration disable cleanup on a pre-muted video
-    adShowing = true;
-    sandbox.handleAdAcceleration();
-    sandbox.window.__CHROMA_INTERNAL__.config.acceleration = false;
-    sandbox.window.__CHROMA_INTERNAL__.revision = 1;
-    sandbox.document.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
-    assert.strictEqual(mockVideo.muted, true, 'disabling acceleration mid-ad must preserve pre-muted state');
-  });
-
-  await t.test('YouTube navigation does not start polling when acceleration is off', async () => {
-    const sandbox = createSandbox(null, { acceleration: false });
-    let intervalsStarted = 0;
-    sandbox.setInterval = () => {
-      intervalsStarted++;
-      return intervalsStarted;
-    };
-
-    sandbox.document.dispatchEvent({ type: 'yt-navigate-finish' });
-    sandbox.document.dispatchEvent({ type: 'yt-page-data-updated' });
-
-    assert.strictEqual(intervalsStarted, 0, 'Navigation should not start the accelerator timer while acceleration is disabled');
-  });
-
-  await t.test('YouTube navigation mid-ad clears active overlay and session stylesheet without a destination video', () => {
-    const mockPlayer = createMockElement('div');
-    mockPlayer.className = 'html5-video-player ad-showing';
-    const mockVideo = createMockElement('video');
-    mockVideo.closest = (sel) => (sel === '.html5-video-player' ? mockPlayer : null);
-    let hasVideo = true;
-    const createdElements = [];
-
-    const sandbox = createSandbox((doc) => {
-      const origCreate = doc.createElement;
-      doc.createElement = (tag) => {
-        const el = origCreate(tag);
-        createdElements.push(el);
-        return el;
-      };
-      doc.querySelector = (sel) => {
-        if (!hasVideo && (sel.includes('video') || sel.includes('ad-showing'))) return null;
-        if (sel.includes('.ad-showing') || sel.includes('.html5-video-player')) return mockPlayer;
-        if (sel.includes('video')) return hasVideo ? mockVideo : null;
-        return null;
-      };
-      doc.getElementsByClassName = (cls) => (cls === 'ad-showing' && hasVideo ? [mockPlayer] : []);
-    });
-
-    sandbox.handleAdAcceleration();
-    const overlayHost = createdElements.find(el => el.tagName === 'DIV' && el.shadowRoot);
-    assert.ok(overlayHost, 'adOverlayHost should exist during active ad');
-    assert.strictEqual(overlayHost.classList.contains('active'), true);
-    assert.strictEqual(sandbox.document.adoptedStyleSheets.length, 1);
-    assert.strictEqual(sandbox.__CHROMA_STATE_BRIDGE__.chromaAdSessionActive, true);
-
-    hasVideo = false;
-    sandbox.document.dispatchEvent({ type: 'yt-navigate-finish' });
-    assert.strictEqual(sandbox.__CHROMA_STATE_BRIDGE__.chromaAdSessionActive, false);
-    assert.strictEqual(overlayHost.classList.contains('active'), false);
-    assert.strictEqual(sandbox.document.adoptedStyleSheets.length, 0);
-
-    sandbox.handleAdAcceleration();
-    assert.strictEqual(overlayHost.classList.contains('active'), false);
-    assert.strictEqual(sandbox.document.adoptedStyleSheets.length, 0);
-  });
-
-  await t.test('initial load does not start handshake polling when acceleration is already known off', async () => {
-    let intervalsStarted = 0;
-    createSandbox(null, { acceleration: false }, (sandbox) => {
-      sandbox.setInterval = () => {
-        intervalsStarted++;
-        return intervalsStarted;
-      };
-    });
-
-    assert.strictEqual(intervalsStarted, 0, 'Known disabled acceleration should not start any accelerator initialization interval');
-  });
-
-  await t.test('late bridge upgrades future DOM queries to pristine API', async () => {
-    let bridgeQueries = 0;
-    const sandbox = createSandbox(null, { acceleration: false }, (sandbox) => {
-      delete sandbox.window.__CHROMA_INTERNAL__;
-    });
-
-    sandbox.window.__CHROMA_INTERNAL__ = {
-      api: {
-        querySelector: () => { bridgeQueries++; return null; },
-        querySelectorAll: () => [],
-        getElementsByClassName: () => [],
-        createElement: (tag) => sandbox.document.createElement(tag),
-        setInterval: (fn, delay) => sandbox.setInterval(fn, delay),
-        clearInterval: (id) => sandbox.clearInterval(id),
-        requestAnimationFrame: (fn) => sandbox.requestAnimationFrame(fn),
-        addDocEventListener: (evt, cb, opts) => sandbox.document.addEventListener(evt, cb, opts),
-        createCssStyleSheet: () => new sandbox.CSSStyleSheet(),
-        getAdoptedStyleSheets: () => sandbox.document.adoptedStyleSheets,
-        setAdoptedStyleSheets: (sheets) => { sandbox.document.adoptedStyleSheets = sheets; }
-      },
-      config: { enabled: true, acceleration: true, stripping: true, accelerationSpeed: 8 }
-    };
-    sandbox.CONFIG.enabled = true;
-    sandbox.CONFIG.acceleration = true;
-
-    sandbox.handleAdAcceleration();
-
-    assert.ok(bridgeQueries > 0, 'handler should resolve the bridge after load, not stay pinned to fallback APIs');
-  });
-
-  await t.test('Secure Bridge Initialization Flow', async (st) => {
-    await st.test('starts inert and ignores forged public config/init details', async () => {
-      const sandbox = createSandbox(null, {}, (candidate) => {
-        candidate.window.__CHROMA_INTERNAL__.config = null;
-        candidate.setInterval = () => 1;
-      });
-
-      assert.strictEqual(sandbox.CONFIG.enabled, false);
-      assert.strictEqual(sandbox.CONFIG.stripping, false);
-      sandbox.document.dispatchEvent({
-        type: '__EXT_INIT__',
-        detail: { active: true, stripping: true, acceleration: true }
-      });
-      sandbox.document.dispatchEvent({
-        type: '__CHROMA_CONFIG_UPDATE__',
-        detail: { enabled: true, stripping: true, acceleration: true }
-      });
-
-      assert.strictEqual(sandbox.CONFIG.enabled, false);
-      assert.strictEqual(sandbox.CONFIG.stripping, false);
-      assert.strictEqual(sandbox.CONFIG.acceleration, false);
-    });
-
-    await st.test('a protected bridge snapshot activates on a detail-free notification', async () => {
-      const sandbox = createSandbox(null, {}, (candidate) => {
-        candidate.window.__CHROMA_INTERNAL__.config = null;
-        candidate.setInterval = () => 1;
-      });
-      sandbox.window.__CHROMA_INTERNAL__.config = {
-        enabled: true,
-        stripping: false,
-        acceleration: true,
-        accelerationSpeed: 12
-      };
-      sandbox.window.__CHROMA_INTERNAL__.revision = 1;
-      sandbox.document.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
-
-      assert.strictEqual(sandbox.CONFIG.enabled, true);
-      assert.strictEqual(sandbox.CONFIG.stripping, false);
-      assert.strictEqual(sandbox.CONFIG.acceleration, true);
-      assert.strictEqual(sandbox.CONFIG.accelerationSpeed, 12);
-
-      sandbox.window.__CHROMA_INTERNAL__.config = {
-        enabled: false,
-        stripping: false,
-        acceleration: false,
-        accelerationSpeed: 12
-      };
-      sandbox.window.__CHROMA_INTERNAL__.revision = 2;
-      sandbox.document.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
-      assert.strictEqual(sandbox.CONFIG.enabled, false);
-      assert.strictEqual(sandbox.CONFIG.acceleration, false);
-
-      sandbox.document.dispatchEvent({
-        type: '__CHROMA_CONFIG_UPDATE__',
-        detail: { enabled: true, acceleration: true }
-      });
-      assert.strictEqual(sandbox.CONFIG.enabled, false, 'same-revision forged signals are ignored');
-    });
+    assert.strictEqual(sandbox.CONFIG.enabled, false, 'same-revision forged signals are ignored');
   });
 });
 
@@ -1656,4 +1319,964 @@ test('YouTube media path is registered in manifest without Prime bridge/handler'
   assert.strictEqual(entries[youtubeIndex].world, 'MAIN');
   assert.strictEqual(entries[youtubeIndex].run_at, 'document_start');
   assert.strictEqual(entries[youtubeIndex].all_frames, true);
+});
+
+// ─── 3-TIER SERVER-SIDE /WATCH OVERRIDE ─────
+test('3-tier server-side /watch override', async (t) => {
+  const { gzipSync } = require('node:zlib');
+
+  const flushMicrotasks = () => new Promise(resolve => setTimeout(resolve, 15));
+
+  const makeYtcfg = () => ({
+    data_: {},
+    d() { return this.data_; },
+    set(...args) {
+      if (args.length > 1) this.data_[args[0]] = args[1];
+      else Object.assign(this.data_, args[0]);
+    }
+  });
+
+  const createOverrideHarness = ({
+    href = 'https://www.youtube.com/watch?v=_lvztttSpS8',
+    hostname = 'www.youtube.com',
+    pathname = '/watch',
+    cookie = '',
+    config = { enabled: true, stripping: true, acceleration: false, accelerationSpeed: 8 },
+    strictExports = true,
+    mintHtml = '{"encryptedHostFlags":"MINTED_EHF_1","VISITOR_DATA":"MINTED_VD_1"}',
+    playerHandler = null,
+    setupDoc = null
+  } = {}) => {
+    const calls = [];
+    const timers = [];
+    let mintCount = 0;
+
+    const mockFetch = async (input, init) => {
+      const isReq = input instanceof Request;
+      const url = isReq ? input.url : String(input);
+      const method = (init?.method || (isReq ? input.method : 'GET')).toUpperCase();
+      const headers = new Headers(init?.headers ?? (isReq ? input.headers : undefined));
+      let bodyText = null;
+      let bodyRaw = null;
+      if (init?.body != null) {
+        if (typeof init.body === 'string') bodyText = init.body;
+        else bodyRaw = init.body;
+      } else if (isReq && method !== 'GET') {
+        bodyRaw = await input.clone().arrayBuffer();
+      }
+      calls.push({ url, method, headers: Object.fromEntries(headers.entries()), bodyText, bodyRaw });
+
+      if (url.includes('/embed/jNQXAC9IVRw?eb=1')) {
+        mintCount++;
+        const html = typeof mintHtml === 'function' ? mintHtml(mintCount, headers) : mintHtml;
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      if (playerHandler) {
+        return playerHandler({ url, method, headers, bodyText, bodyRaw, calls });
+      }
+      return new Response(JSON.stringify({ playabilityStatus: { status: 'OK' } }), { status: 200 });
+    };
+
+    const loc = { href, hostname, pathname };
+    const doc = {
+      readyState: 'complete',
+      cookie,
+      createElement: () => createMockElement('div'),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: () => null,
+      getElementsByClassName: () => [],
+      head: createMockElement('head'),
+      body: createMockElement('body'),
+      documentElement: createMockElement('html'),
+      adoptedStyleSheets: [],
+      _listeners: {},
+      addEventListener(e, cb) { (this._listeners[e] = this._listeners[e] || []).push(cb); },
+      removeEventListener() {},
+      dispatchEvent(e) { (this._listeners[e.type] || []).forEach(cb => cb(e)); }
+    };
+    if (setupDoc) setupDoc(doc);
+
+    const win = {
+      location: loc,
+      document: doc,
+      fetch: mockFetch,
+      crypto: globalThis.crypto,
+      addEventListener() {},
+      removeEventListener() {},
+      innerHeight: 1000,
+      innerWidth: 1000,
+      setTimeout: (fn, ms) => {
+        const timer = { fn, ms, cancelled: false };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeout: timer => { if (timer) timer.cancelled = true; },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      MutationObserver: class { observe() {} disconnect() {} }
+    };
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      location: loc,
+      console: { debug() {}, log() {}, warn() {}, error() {} },
+      URL,
+      Headers,
+      Request,
+      Response,
+      Blob,
+      TextEncoder,
+      TextDecoder,
+      DecompressionStream,
+      CompressionStream,
+      ReadableStream,
+      Uint8Array,
+      ArrayBuffer,
+      Map,
+      Set,
+      WeakMap,
+      WeakSet,
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Promise,
+      Error,
+      Symbol,
+      Proxy,
+      JSON: { parse: JSON.parse, stringify: JSON.stringify },
+      crypto: globalThis.crypto,
+      CSSStyleSheet: class { replaceSync() {} },
+      CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
+      MutationObserver: class { observe() {} disconnect() {} },
+      XMLHttpRequest: class { open() {} send() {} addEventListener() {} },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout: win.setTimeout,
+      clearTimeout: win.clearTimeout,
+      requestAnimationFrame: () => {}
+    };
+    if (strictExports) sandbox.__CHROMA_INTERNAL_TEST_STRICT__ = true;
+    sandbox.globalThis = sandbox;
+    sandbox._nativeFetch = mockFetch;
+    sandbox._nativeJSONParse = sandbox.JSON.parse;
+
+    win.__CHROMA_INTERNAL__ = {
+      api: {
+        querySelector: s => doc.querySelector(s),
+        querySelectorAll: s => doc.querySelectorAll(s),
+        getElementsByClassName: s => doc.getElementsByClassName(s),
+        createElement: t => doc.createElement(t),
+        setInterval: () => 1,
+        clearInterval: () => {},
+        requestAnimationFrame: () => {},
+        addDocEventListener: (e, cb) => doc.addEventListener(e, cb),
+        removeDocEventListener: () => {},
+        createCssStyleSheet: () => new sandbox.CSSStyleSheet(),
+        getAdoptedStyleSheets: () => doc.adoptedStyleSheets,
+        setAdoptedStyleSheets: sheets => { doc.adoptedStyleSheets = sheets; }
+      },
+      config: { ...config },
+      revision: 0
+    };
+
+    vm.createContext(sandbox);
+    vm.runInContext(youtubeJsCode, sandbox);
+    return {
+      sandbox,
+      win,
+      doc,
+      calls,
+      timers,
+      getMintCount: () => mintCount,
+      runRetry: () => timers.filter(tm => tm.ms === 1000 && !tm.cancelled).splice(0).forEach(tm => { tm.cancelled = true; tm.fn(); })
+    };
+  };
+
+  await t.test('clean-room and stealth invariants hold without leaking __embedBlockerStats', () => {
+    assert.strictEqual(youtubeJsCode.includes('trustedTypes.createPolicy'), false);
+    assert.strictEqual(youtubeJsCode.includes('window.__embedBlockerStats'), false);
+    assert.strictEqual(/\.open\s*\([^)]*,\s*false\s*\)/.test(youtubeJsCode), false);
+
+    const h = createOverrideHarness({ strictExports: false });
+    assert.strictEqual(h.win.__embedBlockerStats, undefined);
+    const meta = vm.runInContext(`({
+      tag: Object.prototype.toString.call(window.fetch),
+      name: window.fetch.name,
+      toStr: Function.prototype.toString.call(window.fetch)
+    })`, h.sandbox);
+    assert.strictEqual(meta.tag, '[object Function]');
+    assert.strictEqual(meta.name, 'fetch');
+    assert.strictEqual(meta.toStr, 'function fetch() { [native code] }');
+  });
+
+  await t.test('Tier-1 pre-warms EHF once via ytcfg and reuses it across gzipped SPA player calls preserving adBreakHeartbeatParams', async () => {
+    const h = createOverrideHarness({
+      playerHandler: () => new Response(JSON.stringify({
+        playabilityStatus: { status: 'OK' },
+        adBreakHeartbeatParams: 'KEEP_HB_PARAMS',
+        streamingData: { serverAbrStreamingUrl: 'https://clean-embed' }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    });
+
+    h.win.ytcfg = makeYtcfg();
+    h.win.ytcfg.set({
+      VISITOR_DATA: 'WATCH_VD_123',
+      INNERTUBE_CLIENT_VERSION: '2.20261222.00.00',
+      STS: 20802
+    });
+    await flushMicrotasks();
+    assert.strictEqual(h.getMintCount(), 1);
+    assert.strictEqual(h.calls[0].headers['x-goog-visitor-id'], 'WATCH_VD_123');
+
+    for (const vid of ['_lvztttSpS8', 'qo9NYpDJkSo']) {
+      const payload = {
+        videoId: vid,
+        serviceIntegrityDimensions: { poToken: 'LIVE_PO==' },
+        context: { client: { clientName: 'WEB', clientVersion: '2.20261222.00.00', visitorData: 'WATCH_VD_123' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      };
+      const res = await h.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Encoding': 'gzip',
+          'X-YouTube-Client-Name': '1',
+          'x-goog-eom-visitor-id': 'EOM_STALE'
+        },
+        body: new Uint8Array(gzipSync(JSON.stringify(payload)))
+      });
+      const data = await res.json();
+      assert.strictEqual(data.adBreakHeartbeatParams, 'KEEP_HB_PARAMS');
+      assert.strictEqual(data.streamingData.serverAbrStreamingUrl, 'https://clean-embed');
+    }
+
+    assert.strictEqual(h.getMintCount(), 1);
+    assert.strictEqual(h.calls.length, 3);
+    for (const call of h.calls.slice(1)) {
+      assert.strictEqual(call.headers['x-youtube-client-name'], '56');
+      assert.strictEqual(call.headers['x-goog-visitor-id'], 'WATCH_VD_123');
+      assert.strictEqual(call.headers['x-goog-eom-visitor-id'], undefined);
+      assert.strictEqual(call.headers['content-encoding'], undefined);
+      const sent = JSON.parse(call.bodyText);
+      assert.strictEqual(sent.context.client.clientName, 'WEB_EMBEDDED_PLAYER');
+      assert.strictEqual(sent.context.client.clientScreen, 'EMBED');
+      assert.strictEqual(sent.context.thirdParty.embedUrl, 'https://www.youtube-nocookie.com/');
+      assert.strictEqual(sent.playbackContext.contentPlaybackContext.encryptedHostFlags, 'MINTED_EHF_1');
+      assert.strictEqual(sent.serviceIntegrityDimensions.poToken, 'LIVE_PO==');
+    }
+    assert.strictEqual(h.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.spaEmbedHits, 2);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: 'qo9NYpDJkSo', tier: 'embed' });
+  });
+
+  await t.test('Tier-1 retries once with freshly minted EHF when cached EHF returns ERROR', async () => {
+    const h = createOverrideHarness({
+      mintHtml: count => `{"encryptedHostFlags":"EHF_${count}","VISITOR_DATA":"VD_1"}`,
+      playerHandler: ({ bodyText }) => {
+        const ehf = JSON.parse(bodyText).playbackContext?.contentPlaybackContext?.encryptedHostFlags;
+        if (ehf === 'EHF_1') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'ERROR' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'OK' }, usedEhf: ehf }), { status: 200 });
+      }
+    });
+
+    h.win.ytcfg = makeYtcfg();
+    h.win.ytcfg.set({ VISITOR_DATA: 'VD_1' });
+    await flushMicrotasks();
+
+    const res = await h.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'qo9NYpDJkSo',
+        context: { client: { clientName: 'WEB', visitorData: 'VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    const data = await res.json();
+    assert.strictEqual(data.usedEhf, 'EHF_2');
+    assert.strictEqual(h.getMintCount(), 2);
+    assert.strictEqual(h.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.spaEhfRetries, 1);
+  });
+
+  await t.test('Tier-1 get_watch splices ad-free playerResponse, preserves heartbeat & tracking, strips sidebar ads and encoding headers', async () => {
+    const h = createOverrideHarness({
+      playerHandler: ({ url, headers }) => {
+        if (url.includes('/get_watch')) {
+          return new Response(JSON.stringify([
+            {
+              responseType: 'PLAYER',
+              playerResponse: {
+                responseContext: { mainAppWebResponseContext: { trackingParam: 'GW_TP' } },
+                trackingParams: 'GW_TPS',
+                playabilityStatus: { status: 'OK' },
+                videoDetails: { videoId: 'vYut1Vl9C7k', title: 'SNL' },
+                microformat: { playerMicroformatRenderer: { kept: true } },
+                playerConfig: { daiConfig: { enableServerStitchedDai: true } },
+                adPlacements: [{ a: 1 }],
+                playerAds: [{ p: 1 }],
+                adSlots: [{ s: 1 }]
+              }
+            },
+            {
+              responseType: 'WATCH_NEXT',
+              watchNextResponse: {
+                contents: [
+                  { adSlotRenderer: {} },
+                  { compactVideoRenderer: { videoId: 'keep-sidebar' } }
+                ]
+              }
+            }
+          ]), {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=UTF-8', 'content-encoding': 'br', 'content-length': '999' }
+          });
+        }
+        assert.strictEqual(headers.get('x-youtube-client-name'), '56');
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          adBreakHeartbeatParams: 'EMBED_HB',
+          streamingData: { serverAbrStreamingUrl: 'https://clean-gw' },
+          playerConfig: {
+            embeddedPlayerConfig: { embeddedPlayerMode: 'DEFAULT' },
+            mediaCommonConfig: { ucfg: 'EMBED_UCFG' }
+          }
+        }), { status: 200 });
+      }
+    });
+
+    const res = await h.win.fetch('https://www.youtube.com/youtubei/v1/get_watch?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'Content-Encoding': 'gzip', 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: new Uint8Array(gzipSync(JSON.stringify({
+        context: { client: { clientName: 'WEB', clientVersion: '2.20261222.00.00', visitorData: 'MINTED_VD_1' } },
+        playerRequest: {
+          videoId: 'vYut1Vl9C7k',
+          playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+        }
+      })))
+    });
+
+    assert.strictEqual(res.headers.get('content-encoding'), null);
+    assert.strictEqual(res.headers.get('content-length'), null);
+    const items = await res.json();
+    assert.strictEqual(items[0].playerResponse.adPlacements, undefined);
+    assert.strictEqual(items[0].playerResponse.playerAds, undefined);
+    assert.strictEqual(items[0].playerResponse.adSlots, undefined);
+    assert.strictEqual(items[0].playerResponse.adBreakHeartbeatParams, 'EMBED_HB');
+    assert.strictEqual(items[0].playerResponse.responseContext.mainAppWebResponseContext.trackingParam, 'GW_TP');
+    assert.strictEqual(items[0].playerResponse.trackingParams, 'GW_TPS');
+    assert.strictEqual(items[0].playerResponse.playerConfig.daiConfig, undefined);
+    assert.strictEqual(items[0].playerResponse.playerConfig.embeddedPlayerConfig, undefined);
+    assert.strictEqual(items[0].playerResponse.playerConfig.mediaCommonConfig.ucfg, 'EMBED_UCFG');
+    assert.strictEqual(items[0].playerResponse.streamingData.serverAbrStreamingUrl, 'https://clean-gw');
+    assert.deepStrictEqual(items[1].watchNextResponse.contents, [{ compactVideoRenderer: { videoId: 'keep-sidebar' } }]);
+    assert.strictEqual(h.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.getWatchEmbedHits, 1);
+  });
+
+  await t.test('general YT_API_PATHS fetch stripping deletes content-encoding and content-length headers', async () => {
+    const h = createOverrideHarness({
+      playerHandler: () => new Response(JSON.stringify({
+        adPlacements: [{ a: 1 }],
+        contents: [{ promotedSparklesTextSearchRenderer: {} }, { videoRenderer: { videoId: 'ok' } }]
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '1234' }
+      })
+    });
+
+    const res = await h.win.fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', { method: 'GET' });
+    assert.strictEqual(res.headers.get('content-encoding'), null);
+    assert.strictEqual(res.headers.get('content-length'), null);
+    const data = await res.json();
+    assert.strictEqual(data.adPlacements, undefined);
+    assert.strictEqual(data.contents.length, 1);
+  });
+
+  await t.test('direct /watch hard load Case A and Case B swap via Application.create and loadVideoByPlayerVars', async () => {
+    // Case A: resolved before create()
+    const caseA = createOverrideHarness({
+      playerHandler: () => new Response(JSON.stringify({
+        playabilityStatus: { status: 'OK' },
+        adBreakHeartbeatParams: 'INIT_HB',
+        streamingData: { serverAbrStreamingUrl: 'https://initial-embed' }
+      }), { status: 200 })
+    });
+    caseA.win.ytInitialPlayerResponse = {
+      responseContext: { mainAppWebResponseContext: { trackingParam: 'WATCH_TP' } },
+      trackingParams: 'TPS',
+      playabilityStatus: { status: 'OK' },
+      videoDetails: { videoId: '_lvztttSpS8' },
+      adPlacements: [{ a: 1 }]
+    };
+    await flushMicrotasks();
+
+    let receivedA = null;
+    caseA.win.yt = { player: { Application: { create(_c, cfg) { receivedA = cfg; return {}; } } } };
+    caseA.win.yt.player.Application.create({}, { args: { raw_player_response: caseA.win.ytInitialPlayerResponse } }, {});
+    assert.strictEqual(receivedA.args.raw_player_response.adPlacements, undefined);
+    assert.strictEqual(receivedA.args.raw_player_response.adBreakHeartbeatParams, 'INIT_HB');
+    assert.strictEqual(receivedA.args.raw_player_response.responseContext.mainAppWebResponseContext.trackingParam, 'WATCH_TP');
+    assert.strictEqual(receivedA.args.raw_player_response.streamingData.serverAbrStreamingUrl, 'https://initial-embed');
+    assert.strictEqual(caseA.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.initialEmbedHits, 1);
+
+    // Case B: still pending at create()
+    let resolveEmbed;
+    const gate = new Promise(r => { resolveEmbed = r; });
+    const caseB = createOverrideHarness({
+      playerHandler: async () => {
+        await gate;
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://deferred-embed' }
+        }), { status: 200 });
+      }
+    });
+    caseB.win.ytInitialPlayerResponse = {
+      videoDetails: { videoId: '_lvztttSpS8' },
+      adPlacements: [{ a: 1 }],
+      playerAds: [{ p: 1 }]
+    };
+    let createdB = null;
+    let loadedB = null;
+    caseB.win.yt = {
+      player: {
+        Application: {
+          create(_c, cfg) {
+            createdB = cfg;
+            return { loadVideoByPlayerVars(args) { loadedB = args; } };
+          }
+        }
+      }
+    };
+    caseB.win.yt.player.Application.create({}, { args: { raw_player_response: caseB.win.ytInitialPlayerResponse } }, {});
+    assert.strictEqual(createdB.args.autoplay, '0');
+    assert.strictEqual(createdB.args.raw_player_response.adPlacements, undefined);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(caseB.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '_lvztttSpS8', tier: 'pending' });
+
+    resolveEmbed();
+    await flushMicrotasks();
+    assert.strictEqual(loadedB.raw_player_response.streamingData.serverAbrStreamingUrl, 'https://deferred-embed');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(caseB.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '_lvztttSpS8', tier: 'embed' });
+  });
+
+  await t.test('Case-B pending initial override ignores stale resolution after yt-navigate-start', async () => {
+    let resolveEmbed;
+    const gate = new Promise(r => { resolveEmbed = r; });
+    const h = createOverrideHarness({
+      playerHandler: async () => {
+        await gate;
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://stale-embed' }
+        }), { status: 200 });
+      }
+    });
+    h.win.ytInitialPlayerResponse = {
+      videoDetails: { videoId: 'staleVid1' },
+      adPlacements: [{ a: 1 }]
+    };
+    let loaded = null;
+    h.win.yt = {
+      player: {
+        Application: {
+          create() {
+            return { loadVideoByPlayerVars(args) { loaded = args; } };
+          }
+        }
+      }
+    };
+    h.win.yt.player.Application.create({}, { args: { raw_player_response: h.win.ytInitialPlayerResponse } }, {});
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: 'staleVid1', tier: 'pending' });
+
+    h.doc.dispatchEvent({ type: 'yt-navigate-start' });
+    resolveEmbed();
+    await flushMicrotasks();
+
+    assert.strictEqual(loaded, null, 'stale Case-B override must not call loadVideoByPlayerVars after navigation');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '', tier: 'web' });
+  });
+
+  await t.test('Tier-1 HTTP 500 HTML on get_watch and SPA player falls through to Tier-2 when signed in or Tier-3 when logged out', async () => {
+    // get_watch signed in: 56 -> 500 HTML, falls through to 62
+    const gwSignedIn = createOverrideHarness({
+      cookie: 'SAPISID=GW_TEST',
+      playerHandler: ({ url, headers }) => {
+        if (url.includes('/get_watch')) {
+          return new Response(JSON.stringify([{
+            playerResponse: {
+              responseContext: { mainAppWebResponseContext: { trackingParam: 'TP' } },
+              videoDetails: { videoId: 'http500Vid' },
+              adPlacements: [{ a: 1 }]
+            }
+          }]), { status: 200 });
+        }
+        if (headers.get('x-youtube-client-name') === '56') {
+          return new Response('<html>500 Error</html>', { status: 500, headers: { 'content-type': 'text/html' } });
+        }
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://creator-after-500' }
+        }), { status: 200 });
+      }
+    });
+    const gwItems = await (await gwSignedIn.win.fetch('https://www.youtube.com/youtubei/v1/get_watch?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playerRequest: { videoId: 'http500Vid', playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } } }
+      })
+    })).json();
+    assert.strictEqual(gwItems[0].playerResponse.streamingData.serverAbrStreamingUrl, 'https://creator-after-500');
+    assert.strictEqual(gwSignedIn.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.getWatchCreatorHits, 1);
+
+    // SPA /player signed in: 56 -> 500 HTML, falls through to 62
+    const spaSignedIn = createOverrideHarness({
+      cookie: 'SAPISID=SPA_TEST',
+      playerHandler: ({ headers }) => {
+        if (headers.get('x-youtube-client-name') === '56') {
+          return new Response('<html>500 Error</html>', { status: 500, headers: { 'content-type': 'text/html' } });
+        }
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://spa-creator-after-500' }
+        }), { status: 200 });
+      }
+    });
+    const spaRes = await spaSignedIn.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'http500Vid',
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    assert.strictEqual(spaRes.status, 200);
+    assert.strictEqual((await spaRes.json()).streamingData.serverAbrStreamingUrl, 'https://spa-creator-after-500');
+    assert.strictEqual(spaSignedIn.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.spaCreatorHits, 1);
+
+    // SPA /player logged out: 56 -> 500 HTML, never returns 500, falls through to WEB (1)
+    const spaLoggedOut = createOverrideHarness({
+      cookie: '',
+      playerHandler: ({ headers }) => {
+        if (headers.get('x-youtube-client-name') === '56') {
+          return new Response('<html>500 Error</html>', { status: 500, headers: { 'content-type': 'text/html' } });
+        }
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          adPlacements: [{ a: 1 }],
+          streamingData: { serverAbrStreamingUrl: 'https://web-after-500' }
+        }), { status: 200 });
+      }
+    });
+    const loRes = await spaLoggedOut.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'http500Vid',
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    assert.strictEqual(loRes.status, 200);
+    const loData = await loRes.json();
+    assert.strictEqual(loData.adPlacements, undefined);
+    assert.strictEqual(loData.streamingData.serverAbrStreamingUrl, 'https://web-after-500');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(spaLoggedOut.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: 'http500Vid', tier: 'web' });
+  });
+
+  await t.test('yt-navigate-start preserves activeStreamTier for matching videoId and resets otherwise', async () => {
+    const h = createOverrideHarness({
+      playerHandler: () => new Response(JSON.stringify({
+        playabilityStatus: { status: 'OK' },
+        streamingData: { serverAbrStreamingUrl: 'https://embed-stream' }
+      }), { status: 200 })
+    });
+    await h.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'keepVid1',
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: 'keepVid1', tier: 'embed' });
+
+    h.doc.dispatchEvent({
+      type: 'yt-navigate-start',
+      detail: { endpoint: { watchEndpoint: { videoId: 'keepVid1' } } }
+    });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: 'keepVid1', tier: 'embed' });
+
+    h.doc.dispatchEvent({
+      type: 'yt-navigate-start',
+      detail: { endpoint: { watchEndpoint: { videoId: 'otherVid2' } } }
+    });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '', tier: 'web' });
+
+    await h.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'keepVid1',
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    h.doc.dispatchEvent({ type: 'yt-navigate-start' });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(h.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '', tier: 'web' });
+  });
+
+  await t.test('Shorts /youtubei/v1/player requests pass through untouched across pathname, currentUrl, and originalUrl', async () => {
+    const cases = [
+      { href: 'https://www.youtube.com/shorts/5JNOHJcLqiY', pathname: '/shorts/5JNOHJcLqiY', payload: { videoId: '5JNOHJcLqiY', context: { client: { clientName: 'WEB' } } } },
+      { href: 'https://www.youtube.com/', pathname: '/', payload: { videoId: '00vPp9QVjhI', context: { client: { clientName: 'WEB' } }, playbackContext: { contentPlaybackContext: { currentUrl: '/shorts/00vPp9QVjhI' } } } },
+      { href: 'https://www.youtube.com/', pathname: '/', payload: { videoId: 'DC67EeHoaao', context: { client: { clientName: 'WEB', originalUrl: 'https://www.youtube.com/shorts/DC67EeHoaao' } } } }
+    ];
+    for (const tc of cases) {
+      const h = createOverrideHarness({ href: tc.href, pathname: tc.pathname });
+      await h.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(tc.payload)
+      });
+      assert.strictEqual(h.calls.length, 1);
+      assert.strictEqual(h.calls[0].headers['x-youtube-client-name'], '1');
+      assert.strictEqual(h.getMintCount(), 0);
+    }
+  });
+
+  await t.test('Tier-2 WEB_CREATOR handles logged-in get_watch, direct /watch SAPISIDHASH, and SPA player', async () => {
+    // get_watch fallback 56 -> 62 reusing live auth headers and skipping 56 on repeat
+    const gw = createOverrideHarness({
+      playerHandler: ({ url, headers }) => {
+        if (url.includes('/get_watch')) {
+          return new Response(JSON.stringify([{
+            playerResponse: {
+              responseContext: { mainAppWebResponseContext: { trackingParam: 'NFL_TP' } },
+              videoDetails: { videoId: '_TACvHnbng8' },
+              adPlacements: [{ a: 1 }]
+            }
+          }]), { status: 200 });
+        }
+        if (headers.get('x-youtube-client-name') === '56') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://creator-gw' }
+        }), { status: 200 });
+      }
+    });
+    const sendGw = () => gw.win.fetch('https://www.youtube.com/youtubei/v1/get_watch?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'X-YouTube-Client-Name': '1',
+        'X-Goog-AuthUser': '2',
+        'X-Goog-PageId': 'LIVE_PAGE_ID',
+        Authorization: 'SAPISIDHASH 123_live',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', clientVersion: '2.20261231.00.00', visitorData: 'MINTED_VD_1' }, thirdParty: { embedUrl: 'https://example.com/' } },
+        playerRequest: { videoId: '_TACvHnbng8', playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } } }
+      })
+    });
+    const res1 = await (await sendGw()).json();
+    assert.strictEqual(res1[0].playerResponse.streamingData.serverAbrStreamingUrl, 'https://creator-gw');
+    assert.strictEqual(res1[0].playerResponse.adPlacements, undefined);
+    const pCalls1 = gw.calls.filter(c => c.url.includes('/youtubei/v1/player'));
+    assert.strictEqual(pCalls1.length, 2);
+    assert.strictEqual(pCalls1[1].headers['x-youtube-client-name'], '62');
+    assert.strictEqual(pCalls1[1].headers['x-youtube-client-version'], '1.20261231.00.00');
+    assert.strictEqual(pCalls1[1].headers.authorization, 'SAPISIDHASH 123_live');
+    assert.strictEqual(pCalls1[1].headers['x-goog-authuser'], '2');
+    assert.strictEqual(pCalls1[1].headers['x-goog-pageid'], 'LIVE_PAGE_ID');
+    const cBody = JSON.parse(pCalls1[1].bodyText);
+    assert.strictEqual(cBody.context.client.clientScreen, undefined);
+    assert.strictEqual(cBody.context.thirdParty, undefined);
+    assert.strictEqual(cBody.playbackContext.contentPlaybackContext.encryptedHostFlags, undefined);
+
+    await sendGw();
+    const pCalls2 = gw.calls.filter(c => c.url.includes('/youtubei/v1/player'));
+    assert.strictEqual(pCalls2.length, 3);
+    assert.strictEqual(pCalls2[2].headers['x-youtube-client-name'], '62');
+    assert.strictEqual(gw.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.getWatchCreatorHits, 2);
+
+    // Direct /watch hard load computes SAPISIDHASH from cookie
+    const direct = createOverrideHarness({
+      cookie: 'PREF=1; __Secure-3PAPISID=TEST_SAPISID; OTHER=2',
+      playerHandler: ({ headers }) => {
+        if (headers.get('x-youtube-client-name') === '56') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://initial-creator' }
+        }), { status: 200 });
+      }
+    });
+    direct.win.ytcfg = makeYtcfg();
+    direct.win.ytcfg.set({
+      VISITOR_DATA: 'MINTED_VD_1',
+      INNERTUBE_CLIENT_VERSION: '2.20261230.01.00',
+      SESSION_INDEX: 1,
+      DELEGATED_SESSION_ID: 'PAGE_99',
+      STS: 20802
+    });
+    direct.win.ytInitialPlayerResponse = {
+      videoDetails: { videoId: '_TACvHnbng8' },
+      adPlacements: [{ a: 1 }]
+    };
+    await flushMicrotasks();
+    const cCall = direct.calls.find(c => c.headers['x-youtube-client-name'] === '62');
+    assert.ok(cCall);
+    assert.match(cCall.headers.authorization, /^SAPISIDHASH \d+_[0-9a-f]{40}$/);
+    assert.strictEqual(cCall.headers['x-origin'], 'https://www.youtube.com');
+    assert.strictEqual(cCall.headers['x-goog-authuser'], '1');
+    assert.strictEqual(cCall.headers['x-goog-pageid'], 'PAGE_99');
+
+    // SPA /youtubei/v1/player Tier-2 hit
+    const spa = createOverrideHarness({
+      cookie: 'SAPISID=SPA_SAPISID',
+      playerHandler: ({ headers }) => {
+        if (headers.get('x-youtube-client-name') === '56') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          streamingData: { serverAbrStreamingUrl: 'https://spa-creator' }
+        }), { status: 200 });
+      }
+    });
+    const spaData = await (await spa.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: '_TACvHnbng8',
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    })).json();
+    assert.strictEqual(spaData.streamingData.serverAbrStreamingUrl, 'https://spa-creator');
+    assert.strictEqual(spa.sandbox.__CHROMA_STATE_BRIDGE__.watchOverrideStats.spaCreatorHits, 1);
+  });
+
+  await t.test('Tier-3 logged-out skips WEB_CREATOR with zero calls and double-failure falls back 56 -> 62 -> 1 with stripping', async () => {
+    const loggedOut = createOverrideHarness({
+      cookie: '',
+      playerHandler: ({ url }) => {
+        if (url.includes('/get_watch')) {
+          return new Response(JSON.stringify([{
+            playerResponse: {
+              playabilityStatus: { status: 'OK' },
+              videoDetails: { videoId: '_TACvHnbng8' },
+              adPlacements: [{ a: 1 }]
+            }
+          }]), { status: 200 });
+        }
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 });
+      }
+    });
+    const loItems = await (await loggedOut.win.fetch('https://www.youtube.com/youtubei/v1/get_watch?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playerRequest: { videoId: '_TACvHnbng8', playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } } }
+      })
+    })).json();
+    assert.strictEqual(loggedOut.calls.some(c => c.headers['x-youtube-client-name'] === '62'), false);
+    assert.strictEqual(loItems[0].playerResponse.adPlacements, undefined);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(loggedOut.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '_TACvHnbng8', tier: 'web' });
+
+    const loggedInMiss = createOverrideHarness({
+      cookie: 'SAPISID=S',
+      playerHandler: ({ headers }) => {
+        if (headers.get('x-youtube-client-name') === '1') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'OK' }, adPlacements: [{ a: 1 }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 });
+      }
+    });
+    const missData = await (await loggedInMiss.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: '_TACvHnbng8',
+        context: { client: { clientName: 'WEB', visitorData: 'MINTED_VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    })).json();
+    const seq = loggedInMiss.calls.filter(c => c.url.includes('/youtubei/v1/player')).map(c => c.headers['x-youtube-client-name']).join(',');
+    assert.strictEqual(seq, '56,62,1');
+    assert.strictEqual(missData.adPlacements, undefined);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(loggedInMiss.sandbox.__CHROMA_STATE_BRIDGE__.activeStreamTier)), { videoId: '_TACvHnbng8', tier: 'web' });
+  });
+
+  await t.test('Brave SABR short-circuits while Tier 1/2 owns video and activates on Tier-3 fallback', async () => {
+    const sabrUrl = 'https://rr1.googlevideo.com/videoplayback?sabr=1&rn=1';
+    const backoffBytes = Uint8Array.from([35, 3, 32, 224, 93]);
+    const playerCalls = [];
+    const video = { readyState: 0, currentTime: 0, buffered: { length: 0 } };
+    const playerEl = {
+      querySelector: () => video,
+      classList: { contains: () => false },
+      getPlayerState: () => 3,
+      getPlayerResponse: () => ({ videoDetails: { videoId: 'sabrVid1' }, playabilityStatus: { status: 'OK' } }),
+      getVideoData: () => ({}),
+      cancelPlayback: () => playerCalls.push('cancel'),
+      loadVideoById: () => playerCalls.push('load')
+    };
+
+    // Tier-1 owned: SABR must NOT patch or reload
+    const owned = createOverrideHarness({
+      href: 'https://www.youtube.com/watch?v=sabrVid1',
+      setupDoc: doc => { doc.querySelector = sel => sel === '#movie_player' ? playerEl : null; },
+      playerHandler: ({ url }) => {
+        if (url.includes('googlevideo.com')) return new Response(backoffBytes, { headers: { 'content-type': 'application/vnd.yt-ump' } });
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'OK' }, streamingData: {} }), { status: 200 });
+      }
+    });
+    await owned.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'sabrVid1',
+        context: { client: { clientName: 'WEB', visitorData: 'VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    const ownedSabr = await owned.win.fetch(sabrUrl);
+    assert.deepStrictEqual(new Uint8Array(await ownedSabr.arrayBuffer()), backoffBytes);
+    owned.runRetry();
+    assert.deepStrictEqual(playerCalls, []);
+
+    // Tier-1/2-owned JSON.parse preserves adBreakHeartbeatParams while stripping non-player feed ads
+    const parsedOwned = owned.sandbox.JSON.parse(JSON.stringify({
+      videoDetails: { videoId: 'sabrVid1' },
+      adBreakHeartbeatParams: 'KEEP_ME',
+      playabilityStatus: { status: 'OK' }
+    }));
+    assert.strictEqual(parsedOwned.adBreakHeartbeatParams, 'KEEP_ME');
+    const parsedFeed = owned.sandbox.JSON.parse(JSON.stringify({
+      contents: [{ adSlotRenderer: {} }, { videoRenderer: { videoId: 'keep' } }]
+    }));
+    assert.strictEqual(parsedFeed.contents.length, 1);
+
+    // Tier-3 fallback: SABR patches backoff, reloads, and its retry /player bypasses Tier 1/2
+    const fbCalls = [];
+    const fbPlayer = { ...playerEl, cancelPlayback: () => fbCalls.push('cancel'), loadVideoById: () => fbCalls.push('load') };
+    const fb = createOverrideHarness({
+      href: 'https://www.youtube.com/watch?v=sabrVid1',
+      setupDoc: doc => { doc.querySelector = sel => sel === '#movie_player' ? fbPlayer : null; },
+      playerHandler: ({ url }) => {
+        if (url.includes('googlevideo.com')) return new Response(backoffBytes, { headers: { 'content-type': 'application/vnd.yt-ump' } });
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 });
+      }
+    });
+    await fb.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'sabrVid1',
+        context: { client: { clientName: 'WEB', visitorData: 'VD_1' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    const fbSabr = await fb.win.fetch(sabrUrl);
+    assert.deepStrictEqual(new Uint8Array(await fbSabr.arrayBuffer()), Uint8Array.from([35, 3, 32, 228, 0]));
+    fb.runRetry();
+    assert.deepStrictEqual(fbCalls, ['cancel', 'load']);
+    const beforeRetryPlayerCalls = fb.calls.length;
+    await fb.win.fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: 'sabrVid1',
+        context: { client: { clientName: 'WEB' } },
+        playbackContext: { contentPlaybackContext: { signatureTimestamp: 20802 } }
+      })
+    });
+    const retrySent = fb.calls.slice(beforeRetryPlayerCalls)[0];
+    assert.strictEqual(retrySent.headers['x-youtube-client-name'], '1');
+    assert.strictEqual(JSON.parse(retrySent.bodyText).playbackContext.contentPlaybackContext.isInlinePlaybackNoAd, true);
+  });
+
+  await t.test('fail-closed CONFIG handshake stays passive until enabled then claims ytInitialPlayerResponse before stripping', async () => {
+    const h = createOverrideHarness({
+      config: { enabled: false, stripping: false, acceleration: false, accelerationSpeed: 8 },
+      playerHandler: () => new Response(JSON.stringify({
+        playabilityStatus: { status: 'OK' },
+        streamingData: { serverAbrStreamingUrl: 'https://post-handshake' }
+      }), { status: 200 })
+    });
+
+    h.win.ytcfg = makeYtcfg();
+    h.win.ytcfg.set({ VISITOR_DATA: 'EARLY_VD' });
+    h.win.ytInitialPlayerResponse = {
+      responseContext: { mainAppWebResponseContext: { trackingParam: 'EARLY_TP' } },
+      videoDetails: { videoId: 'handshakeVid' },
+      adPlacements: [{ a: 1 }]
+    };
+    await h.win.fetch('https://www.youtube.com/youtubei/v1/get_watch?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB' } },
+        playerRequest: { videoId: 'handshakeVid' }
+      })
+    });
+    await flushMicrotasks();
+    assert.strictEqual(h.getMintCount(), 0);
+    assert.strictEqual(h.calls.some(c => c.headers['x-youtube-client-name'] === '56'), false);
+    assert.strictEqual(h.win.ytInitialPlayerResponse.adPlacements.length, 1);
+
+    // Deliver authenticated config
+    h.win.__CHROMA_INTERNAL__.config = { enabled: true, stripping: true, acceleration: false, accelerationSpeed: 8 };
+    h.win.__CHROMA_INTERNAL__.revision = 1;
+    h.doc.dispatchEvent({ type: '__CHROMA_CONFIG_UPDATE__' });
+    await flushMicrotasks();
+
+    assert.strictEqual(h.getMintCount(), 1);
+    let received = null;
+    h.win.yt = { player: { Application: { create(_c, cfg) { received = cfg; return {}; } } } };
+    h.win.yt.player.Application.create({}, { args: { raw_player_response: h.win.ytInitialPlayerResponse } }, {});
+    assert.strictEqual(received.args.raw_player_response.streamingData.serverAbrStreamingUrl, 'https://post-handshake');
+    assert.strictEqual(received.args.raw_player_response.adPlacements, undefined);
+    assert.strictEqual(received.args.raw_player_response.responseContext.mainAppWebResponseContext.trackingParam, 'EARLY_TP');
+  });
+
+  await t.test('excludes /embed/*, youtube-nocookie.com, and music.youtube.com from Tier 1/2 while keeping Chroma stripping', async () => {
+    for (const target of [
+      { hostname: 'www.youtube.com', pathname: '/embed/abc', href: 'https://www.youtube.com/embed/abc' },
+      { hostname: 'www.youtube-nocookie.com', pathname: '/embed/abc', href: 'https://www.youtube-nocookie.com/embed/abc' },
+      { hostname: 'music.youtube.com', pathname: '/watch', href: 'https://music.youtube.com/watch?v=abc' }
+    ]) {
+      const h = createOverrideHarness(target);
+      h.win.ytcfg = makeYtcfg();
+      h.win.ytcfg.set({ VISITOR_DATA: 'EXCLUDED_VD' });
+      await h.win.fetch(`https://${target.hostname}/youtubei/v1/player?prettyPrint=false`, {
+        method: 'POST',
+        headers: { 'X-YouTube-Client-Name': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId: 'abc', context: { client: { clientName: 'WEB' } } })
+      });
+      await flushMicrotasks();
+      assert.strictEqual(h.getMintCount(), 0, target.href);
+      assert.strictEqual(h.calls.some(c => c.headers['x-youtube-client-name'] === '56' || c.headers['x-youtube-client-name'] === '62'), false, target.href);
+      assert.strictEqual(Object.getOwnPropertyDescriptor(h.win, 'ytcfg')?.get, undefined, target.href);
+      assert.strictEqual(Object.getOwnPropertyDescriptor(h.win, 'yt')?.get, undefined, target.href);
+      // Existing Chroma stripping still works on excluded hosts.
+      const stripped = h.sandbox.JSON.parse(JSON.stringify({ adPlacements: [{ a: 1 }], videoDetails: { title: 'Keep' } }));
+      assert.strictEqual(stripped.adPlacements, undefined, target.href);
+    }
+  });
 });

@@ -33,6 +33,7 @@ const REQUIRED_RELEASE_FILES = [
   'LICENSE.md',
   'content/quiet_console.js',
   'content/twitch_handler.js',
+  'content/yt_accelerator.js',
   'rules/static_dedupe_index.json',
   ...RELEASE_DOC_FILES,
   ...GUIDE_REQUIRED_RELEASE_FILES

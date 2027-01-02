@@ -4901,6 +4901,7 @@ function loadScriptletEngine(storageState, options = {}) {
     },
     console,
     Promise,
+    URL,
     setTimeout,
     clearTimeout
   };
@@ -5362,6 +5363,133 @@ test('scriptlet engine whitelist hardening', async (t) => {
       '*://localhost/*',
       '*://*.localhost/*'
     ]);
+  });
+
+  await t.test('youtube accelerator registers dynamically in ISOLATED world only when enabled and acceleration is on', async () => {
+    const off = loadScriptletEngine({
+      subscriptionScriptletRules: [],
+      userScriptletRules: [],
+      whitelist: [],
+      fprWhitelist: [],
+      config: { enabled: true, acceleration: false }
+    });
+    await off.sandbox.initScriptletEngine();
+    assert.strictEqual(off.registeredContentScripts.some(s => s.id === 'chroma_yt_accelerator'), false);
+
+    const masterOff = loadScriptletEngine({
+      subscriptionScriptletRules: [],
+      userScriptletRules: [],
+      whitelist: [],
+      fprWhitelist: [],
+      config: { enabled: false, acceleration: true }
+    });
+    await masterOff.sandbox.initScriptletEngine();
+    assert.strictEqual(masterOff.registeredContentScripts.some(s => s.id === 'chroma_yt_accelerator'), false);
+
+    const injectedTabs = [];
+    const on = loadScriptletEngine({
+      subscriptionScriptletRules: [],
+      userScriptletRules: [],
+      whitelist: ['music.youtube.com'],
+      fprWhitelist: [],
+      config: { enabled: true, acceleration: true }
+    });
+    on.sandbox.chrome.tabs = {
+      query: async () => [
+        { id: 1, url: 'https://www.youtube.com/watch?v=abc' },
+        { id: 2, url: 'https://music.youtube.com/watch?v=def' }
+      ]
+    };
+    on.sandbox.chrome.scripting.executeScript = async details => { injectedTabs.push(plain(details)); };
+    await on.sandbox.initScriptletEngine();
+
+    const accel = on.registeredContentScripts.find(s => s.id === 'chroma_yt_accelerator');
+    assert.ok(accel);
+    assert.deepStrictEqual(plain(accel.js), ['content/yt_accelerator.js']);
+    assert.deepStrictEqual(plain(accel.matches), ['*://*.youtube.com/*']);
+    assert.strictEqual(accel.world, 'ISOLATED');
+    assert.strictEqual(accel.runAt, 'document_start');
+    assert.strictEqual(accel.allFrames, true);
+    assert.strictEqual(accel.persistAcrossSessions, true);
+    assert.deepStrictEqual(plain(accel.excludeMatches), [
+      '*://music.youtube.com/*',
+      '*://*.music.youtube.com/*'
+    ]);
+    assert.deepStrictEqual(injectedTabs, [{
+      target: { tabId: 1, allFrames: true },
+      world: 'ISOLATED',
+      files: ['content/yt_accelerator.js']
+    }]);
+
+    // Update excludeMatches on whitelist change
+    on.sandbox.chrome.storage.local.get = async keys => {
+      const source = {
+        subscriptionScriptletRules: [],
+        userScriptletRules: [],
+        userScriptletResources: {},
+        whitelist: ['youtube.com'],
+        fprWhitelist: [],
+        config: { enabled: true, acceleration: true }
+      };
+      return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, source[k]]));
+    };
+    on.getChangeListener()({ whitelist: { oldValue: ['music.youtube.com'], newValue: ['youtube.com'] } }, 'local');
+    await new Promise(resolve => setImmediate(resolve));
+    const updated = on.registeredContentScripts.find(s => s.id === 'chroma_yt_accelerator');
+    assert.deepStrictEqual(plain(updated.excludeMatches), ['*://youtube.com/*', '*://*.youtube.com/*']);
+
+    // Adding an unrelated domain to whitelist must NOT re-inject open YouTube tabs
+    const injectionsBeforeUnrelated = injectedTabs.length;
+    on.sandbox.chrome.storage.local.get = async keys => {
+      const source = {
+        subscriptionScriptletRules: [],
+        userScriptletRules: [],
+        userScriptletResources: {},
+        whitelist: ['youtube.com', 'example.com'],
+        fprWhitelist: [],
+        config: { enabled: true, acceleration: true }
+      };
+      return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, source[k]]));
+    };
+    on.getChangeListener()({ whitelist: { oldValue: ['youtube.com'], newValue: ['youtube.com', 'example.com'] } }, 'local');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.strictEqual(injectedTabs.length, injectionsBeforeUnrelated);
+
+    // Un-whitelisting youtube.com while already registered injects into open YouTube tabs
+    on.sandbox.chrome.storage.local.get = async keys => {
+      const source = {
+        subscriptionScriptletRules: [],
+        userScriptletRules: [],
+        userScriptletResources: {},
+        whitelist: [],
+        fprWhitelist: [],
+        config: { enabled: true, acceleration: true }
+      };
+      return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, source[k]]));
+    };
+    on.getChangeListener()({ whitelist: { oldValue: ['youtube.com', 'example.com'], newValue: [] } }, 'local');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.strictEqual(injectedTabs.length, injectionsBeforeUnrelated + 2);
+    assert.deepStrictEqual(injectedTabs.slice(injectionsBeforeUnrelated).map(i => i.target.tabId), [1, 2]);
+
+    // Unregister when acceleration turns off
+    on.sandbox.chrome.storage.local.get = async keys => {
+      const source = {
+        subscriptionScriptletRules: [],
+        userScriptletRules: [],
+        userScriptletResources: {},
+        whitelist: [],
+        fprWhitelist: [],
+        config: { enabled: true, acceleration: false }
+      };
+      return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, source[k]]));
+    };
+    on.getChangeListener()({
+      config: { oldValue: { enabled: true, acceleration: true }, newValue: { enabled: true, acceleration: false } }
+    }, 'local');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(on.unregisteredContentScriptIds.includes('chroma_yt_accelerator'));
+    assert.strictEqual(on.registeredContentScripts.some(s => s.id === 'chroma_yt_accelerator'), false);
   });
 
   await t.test('expands twitch.tv FPR whitelist entries to also exclude twitchcdn.net without affecting other layers or lookalike domains', async () => {

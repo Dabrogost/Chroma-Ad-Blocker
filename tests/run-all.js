@@ -30,6 +30,8 @@ const TIERS = {
     'updater-ui.test.js',
     'user-scriptlets.test.js',
     'webrtc.test.js',
+    'youtube_embed_rules.test.js',
+    'yt_accelerator.test.js',
     'yt_handler.test.js',
     'zapper.test.js'
   ],
@@ -53,6 +55,8 @@ const TIERS = {
     'updater-ui.test.js',
     'user-scriptlets.test.js',
     'webrtc.test.js',
+    'youtube_embed_rules.test.js',
+    'yt_accelerator.test.js',
     'zapper.test.js'
   ],
   policy: [

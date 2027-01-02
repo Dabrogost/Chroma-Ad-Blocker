@@ -55,12 +55,14 @@
     }
   }
 
-  // Returns true when the user explicitly enables YouTube ad acceleration.
-  // Stripping and acceleration can run together: stripping handles API payloads,
-  // while acceleration remains a fallback for ads that still reach playback.
-  function shouldAccelerate() {
-    return CONFIG.acceleration;
-  }
+  // Capture native fetch/XHR/JSON primitives before anything else in this file
+  // modifies them or installs traps, so Tier-1/2 helpers always bypass hooks.
+  const _nativeToString = Function.prototype.toString;
+  const _nativeFetch = window.fetch;
+  const _nativeXHROpen = XMLHttpRequest.prototype.open;
+  const _nativeXHRSend = XMLHttpRequest.prototype.send;
+  const _nativeJSONParse = JSON.parse;
+  const _nativeJSONStringify = JSON.stringify;
 
   // ─── AD FIELD STRIPPING (PRIMARY BLOCKER) ─────
   // Deletes ad payload fields from YouTube API responses before the player reads them.
@@ -278,21 +280,1089 @@
     cleanYoutubePayload(value);
   }
 
-  // Hook ytInitialPlayerResponse — strips ad fields from the initial player payload
-  // before YouTube's own scripts read the value.
+  // ─── 3-TIER SERVER-SIDE /WATCH OVERRIDE ─────
+  // Tier 1: WEB_EMBEDDED_PLAYER (56) with youtube-nocookie.com Referer + EHF
+  // Tier 2: WEB_CREATOR (62) for signed-in embed-disabled videos
+  // Tier 3: Original WEB (1) fallback (Chroma stripping + Brave SABR + acceleration)
+  const WATCH_MINT_URL = 'https://www.youtube.com/embed/jNQXAC9IVRw?eb=1';
+  const WATCH_PLAYER_API_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+  const WATCH_EMBED_ORIGIN = 'https://www.youtube-nocookie.com/';
+  const WATCH_YOUTUBE_ORIGIN = 'https://www.youtube.com';
+  const WATCH_EHF_TTL_MS = 20 * 60 * 1000;
+  const WATCH_DEFAULT_CLIENT_VERSION = '2.20261222.00.00';
+  const WATCH_EMBED_AD_KEYS = ['adPlacements', 'playerAds', 'adSlots'];
+
+  const YTCFG_GUARD = Symbol('chroma_ytcfg_wrapped');
+  const APP_GUARD = Symbol('chroma_app_wrapped');
+  const CREATE_GUARD = Symbol('chroma_create_wrapped');
+  const OBJ_GUARD = Symbol('chroma_obj_wrapped');
+
+  let cachedVisitorData = '';
+  let cachedClientVersion = WATCH_DEFAULT_CLIENT_VERSION;
+  let cachedSts = 20802;
+  let cachedHl = 'en';
+  let cachedGl = 'US';
+  let cachedSessionIndex = '0';
+  let cachedDelegatedSessionId = '';
+  let ehfCache = null; // { visitorData, ehf, mintedAt }
+  let inFlightMint = null; // { visitorData, promise }
+  const embedFailedVideoIds = new Set();
+  const creatorFailedVideoIds = new Set();
+  const consumedInitialVideoIds = new Set();
+  let pendingInitial = null; // { videoId, origResponse, embedResponse, source, status, navigation, promise }
+  let watchNavigation = 0;
+  let activeStreamTier = { videoId: '', tier: 'web' }; // 'pending' | 'embed' | 'creator' | 'web'
+
+  const watchOverrideStats = {
+    ehfMints: 0,
+    ehfErrors: 0,
+    spaEmbedHits: 0,
+    spaCreatorHits: 0,
+    spaFallbacks: 0,
+    spaEhfRetries: 0,
+    getWatchEmbedHits: 0,
+    getWatchCreatorHits: 0,
+    getWatchFallbacks: 0,
+    initialEmbedHits: 0,
+    initialCreatorHits: 0,
+    initialFallbacks: 0,
+    lastVideoId: '',
+    lastMode: '',
+    lastStatus: ''
+  };
+
+  function getCurrentLocationInfo() {
+    const loc = (window && window.location) || (typeof location !== 'undefined' ? location : null) || {};
+    const hostname = String(loc.hostname || '').toLowerCase().replace(/\.$/, '');
+    let href = typeof loc.href === 'string' && loc.href ? loc.href : '';
+    let pathname = typeof loc.pathname === 'string' ? loc.pathname : '';
+    if (!pathname && href) {
+      try {
+        pathname = new URL(href).pathname;
+      } catch (_) {}
+    }
+    if (!href) {
+      href = hostname ? `https://${hostname}${pathname || '/'}` : 'https://www.youtube.com/';
+    }
+    return { hostname, pathname, href };
+  }
+
+  function isWatchOverrideScope() {
+    const info = getCurrentLocationInfo();
+    return info.hostname === 'www.youtube.com' && !info.pathname.startsWith('/embed/');
+  }
+
+  function isWatchOverrideEnabled() {
+    return CONFIG.enabled === true && CONFIG.stripping === true && isWatchOverrideScope();
+  }
+
+  function setActiveStreamTier(videoId, tier) {
+    const vid = typeof videoId === 'string' ? videoId : '';
+    activeStreamTier = { videoId: vid, tier };
+    if (tier !== 'web' && sabrRecovery && (!vid || sabrRecovery.videoId === vid)) {
+      sabrRecovery = null;
+    }
+  }
+
+  function isTier12Owned(videoId) {
+    const vid = typeof videoId === 'string' ? videoId : '';
+    if (pendingInitial && pendingInitial.status !== 'fallback' && (!vid || pendingInitial.videoId === vid)) {
+      return true;
+    }
+    if (
+      activeStreamTier.videoId &&
+      (!vid || activeStreamTier.videoId === vid) &&
+      (activeStreamTier.tier === 'embed' ||
+        activeStreamTier.tier === 'creator' ||
+        activeStreamTier.tier === 'pending')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasWatchPlayerAds(resp) {
+    if (!resp || typeof resp !== 'object') return false;
+    return WATCH_EMBED_AD_KEYS.some(key => Array.isArray(resp[key]) && resp[key].length > 0);
+  }
+
+  function stripWatchPlayerAds(resp) {
+    const clean = { ...resp };
+    for (const key of WATCH_EMBED_AD_KEYS) {
+      delete clean[key];
+    }
+    return clean;
+  }
+
+  function mergeEmbedResponse(origResp, embedResp) {
+    const merged = { ...origResp };
+    if (embedResp.streamingData) {
+      merged.streamingData = embedResp.streamingData;
+    }
+    if (embedResp.playbackTracking) {
+      merged.playbackTracking = embedResp.playbackTracking;
+    }
+    if (origResp.playabilityStatus?.status !== 'OK' && embedResp.playabilityStatus) {
+      merged.playabilityStatus = embedResp.playabilityStatus;
+    }
+    if ('adBreakHeartbeatParams' in embedResp) {
+      merged.adBreakHeartbeatParams = embedResp.adBreakHeartbeatParams;
+    } else {
+      delete merged.adBreakHeartbeatParams;
+    }
+    if (origResp.playerConfig || embedResp.playerConfig?.mediaCommonConfig) {
+      const nextPlayerConfig = { ...(origResp.playerConfig || {}) };
+      delete nextPlayerConfig.daiConfig;
+      delete nextPlayerConfig.embeddedPlayerConfig;
+      if (embedResp.playerConfig?.mediaCommonConfig) {
+        nextPlayerConfig.mediaCommonConfig = embedResp.playerConfig.mediaCommonConfig;
+      }
+      merged.playerConfig = nextPlayerConfig;
+    }
+    for (const key of WATCH_EMBED_AD_KEYS) {
+      delete merged[key];
+    }
+    return merged;
+  }
+
+  function serializePayload(obj) {
+    const parts = [];
+    for (const [key, value] of Object.entries(obj)) {
+      if (value === undefined || typeof value === 'function' || typeof value === 'symbol') continue;
+      const encoded = _nativeJSONStringify(value);
+      if (encoded === undefined) continue;
+      parts.push(`${_nativeJSONStringify(key)}:${encoded}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+
+  async function parseResponseJsonNative(res) {
+    if (typeof res.text === 'function') {
+      return _nativeJSONParse(await res.text());
+    }
+    return res.json();
+  }
+
+  function buildRewrittenJsonHeaders(origHeaders, forceJsonContentType = false) {
+    if (typeof Headers === 'function') {
+      const outHeaders = new Headers(origHeaders || undefined);
+      outHeaders.delete('content-encoding');
+      outHeaders.delete('content-length');
+      if (forceJsonContentType || !outHeaders.get('content-type')) {
+        outHeaders.set('content-type', 'application/json; charset=UTF-8');
+      }
+      return outHeaders;
+    }
+    const out = {};
+    if (origHeaders && typeof origHeaders === 'object') {
+      for (const [key, value] of Object.entries(origHeaders)) {
+        const lower = key.toLowerCase();
+        if (lower === 'content-encoding' || lower === 'content-length') continue;
+        out[key] = value;
+      }
+    }
+    const hasContentType = Object.keys(out).some(k => k.toLowerCase() === 'content-type');
+    if (forceJsonContentType || !hasContentType) {
+      out['content-type'] = 'application/json; charset=UTF-8';
+    }
+    return out;
+  }
+
+  async function ensureEncryptedHostFlags(visitorData, { forceRefresh = false } = {}) {
+    if (typeof _nativeFetch !== 'function' || !isWatchOverrideEnabled()) return null;
+    const requestedVd = typeof visitorData === 'string' ? visitorData : '';
+
+    if (
+      !forceRefresh &&
+      ehfCache &&
+      (!requestedVd || ehfCache.visitorData === requestedVd) &&
+      Date.now() - ehfCache.mintedAt < WATCH_EHF_TTL_MS
+    ) {
+      return { ehf: ehfCache.ehf, visitorData: ehfCache.visitorData, fresh: false };
+    }
+
+    if (!forceRefresh && inFlightMint && inFlightMint.visitorData === requestedVd) {
+      return inFlightMint.promise;
+    }
+
+    const promise = (async () => {
+      try {
+        const headers = {};
+        if (requestedVd) {
+          headers['X-Goog-Visitor-Id'] = requestedVd;
+        }
+        const res = await _nativeFetch.call(window, WATCH_MINT_URL, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers
+        });
+        if (!res.ok) {
+          watchOverrideStats.ehfErrors++;
+          if (DEBUG) console.debug('[Chroma] EHF mint HTTP error:', res.status);
+          return null;
+        }
+        const html = await res.text();
+        const ehfMatch = html.match(/encryptedHostFlags\\?":\\?"([^"\\]+)/);
+        if (!ehfMatch) {
+          watchOverrideStats.ehfErrors++;
+          if (DEBUG) console.debug('[Chroma] EHF mint missing encryptedHostFlags');
+          return null;
+        }
+        const vdMatch = html.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/);
+        const resolvedVd = requestedVd || (vdMatch ? vdMatch[1] : '');
+        if (!cachedVisitorData && resolvedVd) {
+          cachedVisitorData = resolvedVd;
+        }
+        ehfCache = {
+          visitorData: resolvedVd,
+          ehf: ehfMatch[1],
+          mintedAt: Date.now()
+        };
+        watchOverrideStats.ehfMints++;
+        return { ehf: ehfCache.ehf, visitorData: resolvedVd, fresh: true };
+      } catch (err) {
+        watchOverrideStats.ehfErrors++;
+        if (DEBUG) console.debug('[Chroma] EHF mint failed:', err);
+        return null;
+      } finally {
+        if (inFlightMint && inFlightMint.promise === promise) {
+          inFlightMint = null;
+        }
+      }
+    })();
+
+    inFlightMint = { visitorData: requestedVd, promise };
+    return promise;
+  }
+
+  function recordConfigValues(obj) {
+    if (!obj || typeof obj !== 'object') return;
+    if (typeof obj.INNERTUBE_CLIENT_VERSION === 'string' && obj.INNERTUBE_CLIENT_VERSION) {
+      cachedClientVersion = obj.INNERTUBE_CLIENT_VERSION;
+    }
+    if (typeof obj.STS === 'number' && Number.isFinite(obj.STS)) {
+      cachedSts = obj.STS;
+    }
+    const hl =
+      (typeof obj.HL === 'string' && obj.HL) ||
+      (typeof obj.INNERTUBE_CONTEXT?.client?.hl === 'string' && obj.INNERTUBE_CONTEXT.client.hl) ||
+      '';
+    if (hl) {
+      cachedHl = hl;
+    }
+    const gl =
+      (typeof obj.GL === 'string' && obj.GL) ||
+      (typeof obj.INNERTUBE_CONTEXT?.client?.gl === 'string' && obj.INNERTUBE_CONTEXT.client.gl) ||
+      '';
+    if (gl) {
+      cachedGl = gl;
+    }
+    if (typeof obj.SESSION_INDEX === 'string' || typeof obj.SESSION_INDEX === 'number') {
+      cachedSessionIndex = String(obj.SESSION_INDEX);
+    }
+    if (typeof obj.DELEGATED_SESSION_ID === 'string' && obj.DELEGATED_SESSION_ID) {
+      cachedDelegatedSessionId = obj.DELEGATED_SESSION_ID;
+    }
+    const vd =
+      (typeof obj.VISITOR_DATA === 'string' && obj.VISITOR_DATA) ||
+      (typeof obj.INNERTUBE_CONTEXT?.client?.visitorData === 'string' && obj.INNERTUBE_CONTEXT.client.visitorData) ||
+      '';
+    if (vd && vd !== cachedVisitorData) {
+      cachedVisitorData = vd;
+      if (isWatchOverrideEnabled()) {
+        ensureEncryptedHostFlags(cachedVisitorData).catch(() => {});
+      }
+    }
+  }
+
+  function inspectYtcfgObject(obj) {
+    if (!obj || typeof obj !== 'object') return;
+    try {
+      if (obj.data_ && typeof obj.data_ === 'object') {
+        recordConfigValues(obj.data_);
+      }
+      if (typeof obj.d === 'function') {
+        const data = obj.d();
+        if (data && typeof data === 'object' && data !== obj.data_) {
+          recordConfigValues(data);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function wrapYtcfg(obj) {
+    if (!obj || typeof obj !== 'object' || obj[YTCFG_GUARD]) return obj;
+    obj[YTCFG_GUARD] = true;
+
+    const hookSet = (fn) => {
+      if (typeof fn !== 'function' || fn[YTCFG_GUARD]) return fn;
+      const wrapped = function (...args) {
+        try {
+          if (args.length > 1) {
+            const [key, val] = args;
+            if (
+              key === 'VISITOR_DATA' ||
+              key === 'INNERTUBE_CLIENT_VERSION' ||
+              key === 'STS' ||
+              key === 'HL' ||
+              key === 'GL' ||
+              key === 'SESSION_INDEX' ||
+              key === 'DELEGATED_SESSION_ID' ||
+              key === 'INNERTUBE_CONTEXT'
+            ) {
+              recordConfigValues({ [key]: val });
+            }
+          } else if (args[0] && typeof args[0] === 'object') {
+            recordConfigValues(args[0]);
+          }
+        } catch (_) {}
+        return fn.apply(this, args);
+      };
+      wrapped[YTCFG_GUARD] = true;
+      return wrapped;
+    };
+
+    if (typeof obj.set === 'function') {
+      obj.set = hookSet(obj.set);
+    }
+
+    inspectYtcfgObject(obj);
+    return obj;
+  }
+
+  if (isWatchOverrideScope()) {
+    let ytcfgRef = window.ytcfg ? wrapYtcfg(window.ytcfg) : undefined;
+    if (!ytcfgRef) {
+      try {
+        Object.defineProperty(window, 'ytcfg', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return ytcfgRef;
+          },
+          set(val) {
+            ytcfgRef = wrapYtcfg(val);
+          }
+        });
+      } catch (_) {}
+    }
+  }
+
+  function isPlayerApiUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl, getCurrentLocationInfo().href);
+      return parsed.hostname === 'www.youtube.com' && parsed.pathname === '/youtubei/v1/player';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isGetWatchApiUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl, getCurrentLocationInfo().href);
+      return parsed.hostname === 'www.youtube.com' && parsed.pathname === '/youtubei/v1/get_watch';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isShortsPlayerRequest(payload) {
+    if (getCurrentLocationInfo().pathname.startsWith('/shorts/')) return true;
+    const currentUrl = payload?.playbackContext?.contentPlaybackContext?.currentUrl;
+    if (typeof currentUrl === 'string' && currentUrl.includes('/shorts/')) return true;
+    const originalUrl = payload?.context?.client?.originalUrl;
+    if (typeof originalUrl === 'string' && originalUrl.includes('/shorts/')) return true;
+    return false;
+  }
+
+  function isRequestInstance(value) {
+    return typeof Request === 'function' && value instanceof Request;
+  }
+
+  async function readBodyAsBytes(body, requestObj) {
+    if (body == null) {
+      if (requestObj && typeof requestObj.clone === 'function') {
+        const buf = await requestObj.clone().arrayBuffer();
+        return new Uint8Array(buf);
+      }
+      return null;
+    }
+    if (typeof body?.getReader === 'function') {
+      return null;
+    }
+    if (typeof body === 'string') {
+      if (typeof TextEncoder !== 'function') return null;
+      return new TextEncoder().encode(body);
+    }
+    if (typeof ArrayBuffer === 'function' && body instanceof ArrayBuffer) {
+      return new Uint8Array(body);
+    }
+    if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView(body)) {
+      return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    }
+    if (typeof Blob === 'function' && body instanceof Blob) {
+      const buf = await body.arrayBuffer();
+      return new Uint8Array(buf);
+    }
+    return null;
+  }
+
+  async function decodeRequestPayload(body, requestObj, contentEncoding) {
+    const isGzipHeader = typeof contentEncoding === 'string' && contentEncoding.toLowerCase().includes('gzip');
+    if (typeof body === 'string' && !isGzipHeader) {
+      return _nativeJSONParse(body);
+    }
+    const bytes = await readBodyAsBytes(body, requestObj);
+    if (!bytes || bytes.byteLength === 0) return null;
+    const isGzip = isGzipHeader || (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b);
+    let text;
+    if (isGzip) {
+      if (typeof DecompressionStream !== 'function' || typeof Response !== 'function') return null;
+      const sourceStream = typeof Blob === 'function'
+        ? new Blob([bytes]).stream()
+        : new Response(bytes).body;
+      if (!sourceStream) return null;
+      const stream = sourceStream.pipeThrough(new DecompressionStream('gzip'));
+      text = await new Response(stream).text();
+    } else {
+      if (typeof TextDecoder !== 'function') return null;
+      text = new TextDecoder().decode(bytes);
+    }
+    return _nativeJSONParse(text);
+  }
+
+  function buildEmbedPlayerRequest(origInput, origInit, payload, ehfInfo) {
+    const isReq = isRequestInstance(origInput);
+    const url = isReq ? origInput.url : String(origInput);
+    const origContext = payload.context && typeof payload.context === 'object' ? payload.context : {};
+    const origClient = origContext.client && typeof origContext.client === 'object' ? origContext.client : {};
+    const origPlaybackCtx =
+      payload.playbackContext && typeof payload.playbackContext === 'object' ? payload.playbackContext : {};
+    const origContentCtx =
+      origPlaybackCtx.contentPlaybackContext && typeof origPlaybackCtx.contentPlaybackContext === 'object'
+        ? origPlaybackCtx.contentPlaybackContext
+        : {};
+
+    const usedVisitorData = ehfInfo.visitorData || origClient.visitorData || cachedVisitorData;
+    const embedPayload = {
+      ...payload,
+      context: {
+        ...origContext,
+        client: {
+          ...origClient,
+          clientName: 'WEB_EMBEDDED_PLAYER',
+          clientScreen: 'EMBED',
+          ...(usedVisitorData ? { visitorData: usedVisitorData } : {})
+        },
+        thirdParty: {
+          ...(origContext.thirdParty && typeof origContext.thirdParty === 'object' ? origContext.thirdParty : {}),
+          embedUrl: WATCH_EMBED_ORIGIN
+        }
+      },
+      playbackContext: {
+        ...origPlaybackCtx,
+        contentPlaybackContext: {
+          ...origContentCtx,
+          encryptedHostFlags: ehfInfo.ehf
+        }
+      }
+    };
+
+    const baseHeaders = origInit?.headers ?? (isReq ? origInput.headers : undefined);
+    const headers = new Headers(baseHeaders);
+    headers.set('X-YouTube-Client-Name', '56');
+    headers.delete('Content-Encoding');
+    headers.delete('x-goog-eom-visitor-id');
+    headers.set('Content-Type', 'application/json');
+    if (usedVisitorData) {
+      headers.set('X-Goog-Visitor-Id', usedVisitorData);
+    }
+
+    const init = {
+      method: 'POST',
+      headers,
+      body: serializePayload(embedPayload)
+    };
+
+    const preservedKeys = [
+      'credentials',
+      'mode',
+      'cache',
+      'redirect',
+      'referrerPolicy',
+      'integrity',
+      'keepalive',
+      'signal'
+    ];
+    for (const key of preservedKeys) {
+      const value = origInit && key in origInit ? origInit[key] : isReq ? origInput[key] : undefined;
+      if (value !== undefined) {
+        init[key] = value;
+      }
+    }
+
+    return { url, init };
+  }
+
+  function toCreatorClientVersion(webVersion) {
+    const ver = typeof webVersion === 'string' && webVersion ? webVersion : cachedClientVersion || WATCH_DEFAULT_CLIENT_VERSION;
+    if (ver.startsWith('2.')) {
+      return `1.${ver.slice(2)}`;
+    }
+    if (ver.startsWith('1.')) {
+      return ver;
+    }
+    return WATCH_DEFAULT_CLIENT_VERSION.replace(/^2\./, '1.');
+  }
+
+  function getSapisidCookie() {
+    try {
+      const cookie = (typeof document !== 'undefined' && document?.cookie) || window.document?.cookie || '';
+      const match = cookie.match(/(?:^|; )(?:__Secure-3PAPISID|SAPISID)=([^;]+)/);
+      return match ? match[1] : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function getCreatorAuthHeaders(existingHeaders = null) {
+    if (existingHeaders) {
+      const existingAuth = existingHeaders.get('Authorization');
+      if (existingAuth) {
+        return {
+          authorization: existingAuth,
+          authUser: existingHeaders.get('X-Goog-AuthUser') || cachedSessionIndex || '0',
+          pageId: existingHeaders.get('X-Goog-PageId') || cachedDelegatedSessionId || ''
+        };
+      }
+    }
+
+    const sapisid = getSapisidCookie();
+    if (!sapisid) {
+      return null;
+    }
+
+    const subtle = typeof crypto !== 'undefined' && crypto?.subtle ? crypto.subtle : window.crypto?.subtle;
+    if (!subtle || typeof subtle.digest !== 'function' || typeof TextEncoder !== 'function') {
+      return null;
+    }
+
+    try {
+      const ts = Math.floor(Date.now() / 1000);
+      const inputBytes = new TextEncoder().encode(`${ts} ${sapisid} ${WATCH_YOUTUBE_ORIGIN}`);
+      const digestBuf = await subtle.digest('SHA-1', inputBytes);
+      const hash = Array.from(new Uint8Array(digestBuf))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+      return {
+        authorization: `SAPISIDHASH ${ts}_${hash}`,
+        authUser: cachedSessionIndex || '0',
+        pageId: cachedDelegatedSessionId || ''
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function buildCreatorPlayerRequest(origInput, origInit, payload, authInfo) {
+    const isReq = isRequestInstance(origInput);
+    const url = isReq ? origInput.url : String(origInput);
+    const origContext = payload.context && typeof payload.context === 'object' ? payload.context : {};
+    const origClient = origContext.client && typeof origContext.client === 'object' ? origContext.client : {};
+    const origPlaybackCtx =
+      payload.playbackContext && typeof payload.playbackContext === 'object' ? payload.playbackContext : {};
+    const origContentCtx =
+      origPlaybackCtx.contentPlaybackContext && typeof origPlaybackCtx.contentPlaybackContext === 'object'
+        ? origPlaybackCtx.contentPlaybackContext
+        : {};
+
+    const creatorVersion = toCreatorClientVersion(origClient.clientVersion || cachedClientVersion);
+    const usedVisitorData = origClient.visitorData || cachedVisitorData;
+    const creatorClient = {
+      ...origClient,
+      clientName: 'WEB_CREATOR',
+      clientVersion: creatorVersion,
+      ...(usedVisitorData ? { visitorData: usedVisitorData } : {})
+    };
+    delete creatorClient.clientScreen;
+
+    const creatorContext = {
+      ...origContext,
+      client: creatorClient
+    };
+    delete creatorContext.thirdParty;
+
+    const creatorContentCtx = { ...origContentCtx };
+    delete creatorContentCtx.encryptedHostFlags;
+    if (typeof creatorContentCtx.signatureTimestamp !== 'number') {
+      creatorContentCtx.signatureTimestamp = cachedSts;
+    }
+
+    const creatorPayload = {
+      ...payload,
+      context: creatorContext,
+      playbackContext: {
+        ...origPlaybackCtx,
+        contentPlaybackContext: creatorContentCtx
+      }
+    };
+
+    const baseHeaders = origInit?.headers ?? (isReq ? origInput.headers : undefined);
+    const headers = new Headers(baseHeaders);
+    headers.set('X-YouTube-Client-Name', '62');
+    headers.set('X-YouTube-Client-Version', creatorVersion);
+    headers.delete('Content-Encoding');
+    headers.delete('x-goog-eom-visitor-id');
+    headers.set('Content-Type', 'application/json');
+    if (!headers.get('Authorization') && authInfo?.authorization) {
+      headers.set('Authorization', authInfo.authorization);
+    }
+    if (!headers.get('X-Origin')) {
+      headers.set('X-Origin', WATCH_YOUTUBE_ORIGIN);
+    }
+    if (!headers.get('X-Goog-AuthUser') && authInfo?.authUser) {
+      headers.set('X-Goog-AuthUser', authInfo.authUser);
+    }
+    if (!headers.get('X-Goog-PageId') && authInfo?.pageId) {
+      headers.set('X-Goog-PageId', authInfo.pageId);
+    }
+    if (usedVisitorData) {
+      headers.set('X-Goog-Visitor-Id', usedVisitorData);
+    }
+
+    const init = {
+      method: 'POST',
+      headers,
+      body: serializePayload(creatorPayload)
+    };
+
+    const preservedKeys = [
+      'credentials',
+      'mode',
+      'cache',
+      'redirect',
+      'referrerPolicy',
+      'integrity',
+      'keepalive',
+      'signal'
+    ];
+    for (const key of preservedKeys) {
+      const value = origInit && key in origInit ? origInit[key] : isReq ? origInput[key] : undefined;
+      if (value !== undefined) {
+        init[key] = value;
+      }
+    }
+    if (init.credentials === undefined) {
+      init.credentials = 'same-origin';
+    }
+
+    return { url, init };
+  }
+
+  async function fetchDirectCreatorPlayerResponse(videoId, origResp) {
+    const authInfo = await getCreatorAuthHeaders();
+    if (!authInfo) {
+      return null;
+    }
+
+    const creatorVersion = toCreatorClientVersion(cachedClientVersion);
+    const payload = {
+      videoId,
+      context: {
+        client: {
+          clientName: 'WEB_CREATOR',
+          clientVersion: creatorVersion,
+          hl: cachedHl,
+          gl: cachedGl,
+          ...(cachedVisitorData ? { visitorData: cachedVisitorData } : {})
+        }
+      },
+      playbackContext: {
+        contentPlaybackContext: {
+          signatureTimestamp: cachedSts
+        }
+      }
+    };
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: authInfo.authorization,
+      'X-Origin': WATCH_YOUTUBE_ORIGIN,
+      'X-Goog-AuthUser': authInfo.authUser,
+      'X-YouTube-Client-Name': '62',
+      'X-YouTube-Client-Version': creatorVersion
+    };
+    if (authInfo.pageId) {
+      headers['X-Goog-PageId'] = authInfo.pageId;
+    }
+    if (cachedVisitorData) {
+      headers['X-Goog-Visitor-Id'] = cachedVisitorData;
+    }
+
+    try {
+      const res = await _nativeFetch.call(window, WATCH_PLAYER_API_URL, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: serializePayload(payload)
+      });
+      if (!res.ok) {
+        creatorFailedVideoIds.add(videoId);
+        return null;
+      }
+      const data = await parseResponseJsonNative(res);
+      const status = data?.playabilityStatus?.status;
+      if (status === 'OK' && Boolean(data?.streamingData)) {
+        watchOverrideStats.lastVideoId = videoId;
+        watchOverrideStats.lastStatus = 'OK';
+        watchOverrideStats.lastMode = 'initial-creator';
+        return { response: mergeEmbedResponse(origResp, data), source: 'creator' };
+      }
+      creatorFailedVideoIds.add(videoId);
+      return null;
+    } catch (err) {
+      if (DEBUG) console.debug('[Chroma] Direct creator player fetch failed:', err);
+      return null;
+    }
+  }
+
+  async function fetchDirectEmbedPlayerResponse(videoId, origResp) {
+    if (!embedFailedVideoIds.has(videoId)) {
+      let ehfInfo = await ensureEncryptedHostFlags(cachedVisitorData);
+      if (ehfInfo) {
+        const doFetch = async (info) => {
+          const payload = {
+            videoId,
+            context: {
+              client: {
+                clientName: 'WEB_EMBEDDED_PLAYER',
+                clientVersion: cachedClientVersion,
+                clientScreen: 'EMBED',
+                hl: cachedHl,
+                gl: cachedGl,
+                ...(info.visitorData ? { visitorData: info.visitorData } : {})
+              },
+              thirdParty: { embedUrl: WATCH_EMBED_ORIGIN }
+            },
+            playbackContext: {
+              contentPlaybackContext: {
+                signatureTimestamp: cachedSts,
+                encryptedHostFlags: info.ehf
+              }
+            }
+          };
+
+          const headers = {
+            'Content-Type': 'application/json',
+            'X-YouTube-Client-Name': '56',
+            'X-YouTube-Client-Version': cachedClientVersion
+          };
+          if (info.visitorData) {
+            headers['X-Goog-Visitor-Id'] = info.visitorData;
+          }
+
+          const res = await _nativeFetch.call(window, WATCH_PLAYER_API_URL, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers,
+            body: serializePayload(payload)
+          });
+          if (!res.ok) return null;
+          return parseResponseJsonNative(res);
+        };
+
+        try {
+          let data = await doFetch(ehfInfo);
+          let status = data?.playabilityStatus?.status;
+          if (status === 'ERROR' && !ehfInfo.fresh) {
+            const refreshed = await ensureEncryptedHostFlags(cachedVisitorData, { forceRefresh: true });
+            if (refreshed) {
+              ehfInfo = refreshed;
+              data = await doFetch(refreshed);
+              status = data?.playabilityStatus?.status;
+            }
+          }
+          watchOverrideStats.lastVideoId = videoId;
+          watchOverrideStats.lastStatus = status || 'UNKNOWN';
+          if (status === 'OK') {
+            watchOverrideStats.lastMode = 'initial-embed';
+            return { response: mergeEmbedResponse(origResp, data), source: 'embed' };
+          }
+          embedFailedVideoIds.add(videoId);
+        } catch (err) {
+          if (DEBUG) console.debug('[Chroma] Direct embed player fetch failed:', err);
+        }
+      }
+    }
+
+    if (!creatorFailedVideoIds.has(videoId)) {
+      const creatorOutcome = await fetchDirectCreatorPlayerResponse(videoId, origResp);
+      if (creatorOutcome) {
+        return creatorOutcome;
+      }
+    }
+
+    watchOverrideStats.lastVideoId = videoId;
+    watchOverrideStats.lastMode = 'initial-fallback';
+    return null;
+  }
+
+  function startInitialOverride(resp) {
+    if (!isWatchOverrideEnabled()) return false;
+    if (getCurrentLocationInfo().pathname !== '/watch') return false;
+    const videoId = resp?.videoDetails?.videoId;
+    if (!videoId || typeof videoId !== 'string') return false;
+    if (!hasWatchPlayerAds(resp)) return false;
+    if (consumedInitialVideoIds.has(videoId)) return false;
+    if (embedFailedVideoIds.has(videoId) && creatorFailedVideoIds.has(videoId)) return false;
+    if (pendingInitial && pendingInitial.videoId === videoId) return true;
+
+    const entry = {
+      videoId,
+      origResponse: resp,
+      embedResponse: null,
+      source: '',
+      status: 'pending',
+      navigation: watchNavigation,
+      promise: null
+    };
+
+    entry.promise = fetchDirectEmbedPlayerResponse(videoId, resp).then((result) => {
+      if (entry.navigation !== watchNavigation) {
+        entry.status = 'stale';
+        return entry;
+      }
+      if (result && result.response && isWatchOverrideEnabled()) {
+        entry.embedResponse = result.response;
+        entry.source = result.source;
+        entry.status = 'resolved';
+        setActiveStreamTier(videoId, result.source);
+      } else {
+        entry.status = 'fallback';
+        setActiveStreamTier(videoId, 'web');
+        if (CONFIG.enabled && CONFIG.stripping) {
+          cleanInitialPayload(resp);
+        }
+      }
+      return entry;
+    });
+
+    pendingInitial = entry;
+    return true;
+  }
+
+  function wrapCreateFn(fn) {
+    if (typeof fn !== 'function' || fn[CREATE_GUARD]) return fn;
+    const wrapped = function (container, config, wpcc) {
+      const rawResp = config?.args?.raw_player_response;
+      const vid = rawResp?.videoDetails?.videoId;
+      if (typeof vid === 'string' && vid) {
+        consumedInitialVideoIds.add(vid);
+      }
+      if (
+        isWatchOverrideEnabled() &&
+        getCurrentLocationInfo().pathname === '/watch' &&
+        pendingInitial &&
+        vid === pendingInitial.videoId
+      ) {
+        const entry = pendingInitial;
+        if (entry.status === 'resolved' && entry.embedResponse) {
+          if (entry.source === 'creator') {
+            watchOverrideStats.initialCreatorHits++;
+            watchOverrideStats.lastMode = 'initial-creator';
+          } else {
+            watchOverrideStats.initialEmbedHits++;
+            watchOverrideStats.lastMode = 'initial-embed';
+          }
+          watchOverrideStats.lastVideoId = vid;
+          watchOverrideStats.lastStatus = 'OK';
+          setActiveStreamTier(vid, entry.source);
+          emitStatsEvent(YOUTUBE_PAYLOAD_MODIFIED);
+          const nextConfig = {
+            ...config,
+            args: { ...config.args, raw_player_response: entry.embedResponse }
+          };
+          return fn.call(this, container, nextConfig, wpcc);
+        }
+        if (entry.status === 'pending') {
+          setActiveStreamTier(vid, 'pending');
+          const origArgs = config.args;
+          const pausedConfig = {
+            ...config,
+            args: {
+              ...origArgs,
+              autoplay: '0',
+              raw_player_response: stripWatchPlayerAds(rawResp)
+            }
+          };
+          const player = fn.call(this, container, pausedConfig, wpcc);
+          entry.promise.then((done) => {
+            if (done.navigation !== watchNavigation) return;
+            if (done.status === 'resolved' && done.embedResponse && isWatchOverrideEnabled()) {
+              if (done.source === 'creator') {
+                watchOverrideStats.initialCreatorHits++;
+                watchOverrideStats.lastMode = 'initial-creator';
+              } else {
+                watchOverrideStats.initialEmbedHits++;
+                watchOverrideStats.lastMode = 'initial-embed';
+              }
+              watchOverrideStats.lastVideoId = vid;
+              watchOverrideStats.lastStatus = 'OK';
+              setActiveStreamTier(vid, done.source);
+              emitStatsEvent(YOUTUBE_PAYLOAD_MODIFIED);
+              if (typeof player?.loadVideoByPlayerVars === 'function') {
+                player.loadVideoByPlayerVars({ ...origArgs, raw_player_response: done.embedResponse });
+              }
+            } else {
+              watchOverrideStats.initialFallbacks++;
+              watchOverrideStats.lastVideoId = vid;
+              watchOverrideStats.lastMode = 'initial-fallback';
+              setActiveStreamTier(vid, 'web');
+              if (CONFIG.enabled && CONFIG.stripping) {
+                cleanInitialPayload(entry.origResponse);
+              }
+              if (typeof player?.loadVideoByPlayerVars === 'function') {
+                player.loadVideoByPlayerVars({ ...origArgs, raw_player_response: entry.origResponse });
+              }
+            }
+          });
+          return player;
+        }
+        watchOverrideStats.initialFallbacks++;
+        setActiveStreamTier(vid, 'web');
+        cleanInitialPayload(rawResp);
+      }
+      return fn.apply(this, arguments);
+    };
+    wrapped[CREATE_GUARD] = true;
+    return wrapped;
+  }
+
+  function wrapApplicationObject(app) {
+    if (!app || typeof app !== 'object' || app[APP_GUARD]) return app;
+    app[APP_GUARD] = true;
+
+    for (const methodName of ['create', 'createAlternate']) {
+      let current = typeof app[methodName] === 'function' ? wrapCreateFn(app[methodName]) : app[methodName];
+      try {
+        Object.defineProperty(app, methodName, {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return current;
+          },
+          set(val) {
+            current = typeof val === 'function' ? wrapCreateFn(val) : val;
+          }
+        });
+      } catch (_) {
+        if (typeof app[methodName] === 'function') {
+          app[methodName] = wrapCreateFn(app[methodName]);
+        }
+      }
+    }
+    return app;
+  }
+
+  function wrapPlayerObject(playerObj) {
+    if (!playerObj || typeof playerObj !== 'object' || playerObj[OBJ_GUARD]) return playerObj;
+    playerObj[OBJ_GUARD] = true;
+    let appRef = playerObj.Application ? wrapApplicationObject(playerObj.Application) : playerObj.Application;
+    try {
+      Object.defineProperty(playerObj, 'Application', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return appRef;
+        },
+        set(val) {
+          appRef = val ? wrapApplicationObject(val) : val;
+        }
+      });
+    } catch (_) {
+      if (playerObj.Application) {
+        wrapApplicationObject(playerObj.Application);
+      }
+    }
+    return playerObj;
+  }
+
+  function wrapYtObject(ytObj) {
+    if (!ytObj || typeof ytObj !== 'object' || ytObj[OBJ_GUARD]) return ytObj;
+    ytObj[OBJ_GUARD] = true;
+    let playerRef = ytObj.player ? wrapPlayerObject(ytObj.player) : ytObj.player;
+    try {
+      Object.defineProperty(ytObj, 'player', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return playerRef;
+        },
+        set(val) {
+          playerRef = val ? wrapPlayerObject(val) : val;
+        }
+      });
+    } catch (_) {
+      if (ytObj.player) {
+        wrapPlayerObject(ytObj.player);
+      }
+    }
+    return ytObj;
+  }
+
+  if (isWatchOverrideScope()) {
+    let ytRef = window.yt ? wrapYtObject(window.yt) : undefined;
+    try {
+      Object.defineProperty(window, 'yt', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return ytRef;
+        },
+        set(val) {
+          ytRef = val ? wrapYtObject(val) : val;
+        }
+      });
+    } catch (_) {
+      if (window.yt) {
+        wrapYtObject(window.yt);
+      }
+    }
+  }
+
+  // Hook ytInitialPlayerResponse — checks hasWatchPlayerAds BEFORE any
+  // stripping so direct /watch loads can claim Tier 1/2 instead of stripping
+  // in place. Only strips in place when Tier 1/2 is inactive, inapplicable,
+  // or falls back to Tier 3.
   let _ytInitialPlayerResponse = window.ytInitialPlayerResponse;
+  if (_ytInitialPlayerResponse && typeof _ytInitialPlayerResponse === 'object' && CONFIG.enabled && CONFIG.stripping) {
+    if (!startInitialOverride(_ytInitialPlayerResponse)) {
+      cleanInitialPayload(_ytInitialPlayerResponse);
+    }
+  }
   try {
     Object.defineProperty(window, 'ytInitialPlayerResponse', {
       configurable: true,
+      enumerable: true,
       get() {
-        cleanInitialPayload(_ytInitialPlayerResponse);
+        const isPendingOrActiveOverride = Boolean(
+          pendingInitial &&
+          pendingInitial.origResponse === _ytInitialPlayerResponse &&
+          pendingInitial.status !== 'fallback'
+        );
+        if (!isPendingOrActiveOverride) {
+          cleanInitialPayload(_ytInitialPlayerResponse);
+        }
         return _ytInitialPlayerResponse;
       },
       set(value) {
-        if (value && typeof value === 'object') {
-          cleanInitialPayload(value);
-        }
         _ytInitialPlayerResponse = value;
+        if (value && typeof value === 'object' && CONFIG.enabled && CONFIG.stripping) {
+          const claimed = startInitialOverride(value);
+          if (!claimed) {
+            cleanInitialPayload(value);
+          }
+        }
       }
     });
   } catch (_) {}
@@ -317,16 +1387,27 @@
 
   // Re-check any already-captured initial payloads once the bridge activates stripping.
   function reconcileInitialPayloads() {
-    cleanInitialPayload(_ytInitialPlayerResponse);
+    if (isWatchOverrideEnabled()) {
+      inspectYtcfgObject(window.ytcfg);
+      if (cachedVisitorData) {
+        ensureEncryptedHostFlags(cachedVisitorData).catch(() => {});
+      }
+      if (_ytInitialPlayerResponse && typeof _ytInitialPlayerResponse === 'object') {
+        const claimed = startInitialOverride(_ytInitialPlayerResponse);
+        if (!claimed) {
+          cleanInitialPayload(_ytInitialPlayerResponse);
+        }
+      }
+    } else {
+      if (!CONFIG.enabled || !CONFIG.stripping) {
+        pendingInitial = null;
+        setActiveStreamTier('', 'web');
+        sabrRecovery = null;
+      }
+      cleanInitialPayload(_ytInitialPlayerResponse);
+    }
     cleanInitialPayload(_ytInitialData);
   }
-
-  // Capture native fetch/XHR/JSON.parse before anything else in this file modifies them.
-  const _nativeToString = Function.prototype.toString;
-  const _nativeFetch = window.fetch;
-  const _nativeXHROpen = XMLHttpRequest.prototype.open;
-  const _nativeXHRSend = XMLHttpRequest.prototype.send;
-  const _nativeJSONParse = JSON.parse;
 
   // Brave's fresh-session/backoff approach, adapted to Chroma's config and
   // navigation lifecycle: https://github.com/brave/adblock-resources/pull/334
@@ -414,6 +1495,7 @@
       const page = new URL(window.location.href);
       if (!['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(page.hostname) || page.pathname !== '/watch') return null;
       const videoId = page.searchParams.get('v');
+      if (isTier12Owned(videoId)) return null;
       const player = document.querySelector('#movie_player');
       const video = player?.querySelector('video');
       const response = player?.getPlayerResponse?.();
@@ -494,10 +1576,11 @@
     const state = sabrRecovery;
     if (!state || !state.requestUntil || Date.now() > state.requestUntil ||
         !(CONFIG.enabled && CONFIG.stripping)) return null;
+    if (isTier12Owned(state.videoId)) return null;
     try {
-      const target = new URL(url, window.location.href);
+      const target = new URL(url, getCurrentLocationInfo().href);
       if (!isYouTubeHost(target.hostname) || target.pathname !== '/youtubei/v1/player' ||
-          new URL(window.location.href).searchParams.get('v') !== state.videoId) return null;
+          new URL(getCurrentLocationInfo().href).searchParams.get('v') !== state.videoId) return null;
       return state;
     } catch (_) { return null; }
   }
@@ -574,6 +1657,8 @@
       const target = new URL(url);
       if (target.protocol !== 'https:' || !target.hostname.endsWith('.googlevideo.com') ||
           target.pathname !== '/videoplayback' || target.searchParams.get('sabr') !== '1') return null;
+      const currentVid = new URL(getCurrentLocationInfo().href).searchParams.get('v');
+      if (isTier12Owned(currentVid)) return null;
       const state = getSabrStartup();
       return state && state.patches < 2 ? state : null;
     } catch (_) { return null; }
@@ -634,17 +1719,386 @@
     '/youtubei/v1/reel',
   ];
 
-  // Fetch wrapper — intercepts YouTube API responses and strips ad fields before returning.
+  async function handleGetWatchFetch(self, input, init, isReq) {
+    let payload = null;
+    let reqHeaders = null;
+    try {
+      reqHeaders = new Headers(init?.headers ?? (isReq ? input.headers : undefined));
+      payload = await decodeRequestPayload(init?.body, isReq ? input : null, reqHeaders.get('Content-Encoding'));
+    } catch (_) {
+      return _nativeFetch.call(self, input, init);
+    }
+
+    const playerReq = payload?.playerRequest;
+    const videoId = playerReq?.videoId;
+    if (!playerReq || typeof playerReq !== 'object' || typeof videoId !== 'string') {
+      return _nativeFetch.call(self, input, init);
+    }
+
+    const clientName = payload.context?.client?.clientName;
+    if (clientName && clientName !== 'WEB') {
+      return _nativeFetch.call(self, input, init);
+    }
+
+    const stripFallbackGetWatch = async (origRes) => {
+      try {
+        const items = await parseResponseJsonNative(origRes.clone());
+        if (!Array.isArray(items)) return origRes;
+        const stats = createPayloadStats();
+        let modified = false;
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          if (stripAdFields(item, stats)) modified = true;
+          if (item.playerResponse && stripAdFields(item.playerResponse, stats)) modified = true;
+          if (stripResponseAds(item, stats)) modified = true;
+        }
+        finishPayloadStats(stats);
+        if (!modified) return origRes;
+        return new Response(_nativeJSONStringify(items), {
+          status: origRes.status,
+          statusText: origRes.statusText,
+          headers: buildRewrittenJsonHeaders(origRes.headers, true)
+        });
+      } catch (_) {
+        return origRes;
+      }
+    };
+
+    if (embedFailedVideoIds.has(videoId) && creatorFailedVideoIds.has(videoId)) {
+      setActiveStreamTier(videoId, 'web');
+      watchOverrideStats.getWatchFallbacks++;
+      watchOverrideStats.lastVideoId = videoId;
+      watchOverrideStats.lastMode = 'get-watch-fallback';
+      const origRes = await _nativeFetch.call(self, input, init);
+      return CONFIG.enabled && CONFIG.stripping ? stripFallbackGetWatch(origRes) : origRes;
+    }
+
+    const payloadVd =
+      (typeof payload.context?.client?.visitorData === 'string' && payload.context.client.visitorData) ||
+      reqHeaders.get('X-Goog-Visitor-Id') ||
+      cachedVisitorData;
+    if (payloadVd && !cachedVisitorData) {
+      cachedVisitorData = payloadVd;
+    }
+    if (typeof payload.context?.client?.clientVersion === 'string' && payload.context.client.clientVersion) {
+      cachedClientVersion = payload.context.client.clientVersion;
+    }
+    const sts = playerReq.playbackContext?.contentPlaybackContext?.signatureTimestamp;
+    if (typeof sts === 'number' && Number.isFinite(sts)) {
+      cachedSts = sts;
+    }
+
+    const origWatchPromise = _nativeFetch.call(self, input, init);
+
+    const embedInitBase = { headers: reqHeaders };
+    for (const key of ['credentials', 'mode', 'cache', 'redirect', 'referrerPolicy', 'integrity', 'keepalive', 'signal']) {
+      const value = init && key in init ? init[key] : isReq ? input[key] : undefined;
+      if (value !== undefined) {
+        embedInitBase[key] = value;
+      }
+    }
+
+    const embedPromise = (async () => {
+      const playerPayload = { ...playerReq, context: payload.context };
+      let lastStatus = '';
+
+      if (!embedFailedVideoIds.has(videoId)) {
+        try {
+          let ehfInfo = await ensureEncryptedHostFlags(payloadVd);
+          if (ehfInfo) {
+            let embedReq = buildEmbedPlayerRequest(WATCH_PLAYER_API_URL, embedInitBase, playerPayload, ehfInfo);
+            let res = await _nativeFetch.call(window, embedReq.url, embedReq.init);
+            let data = null;
+            let status = '';
+            if (res.ok) {
+              data = await parseResponseJsonNative(res);
+              status = data?.playabilityStatus?.status || '';
+
+              if (status === 'ERROR' && !ehfInfo.fresh) {
+                const refreshed = await ensureEncryptedHostFlags(payloadVd, { forceRefresh: true });
+                if (refreshed) {
+                  watchOverrideStats.spaEhfRetries++;
+                  ehfInfo = refreshed;
+                  embedReq = buildEmbedPlayerRequest(WATCH_PLAYER_API_URL, embedInitBase, playerPayload, refreshed);
+                  res = await _nativeFetch.call(window, embedReq.url, embedReq.init);
+                  if (res.ok) {
+                    data = await parseResponseJsonNative(res);
+                    status = data?.playabilityStatus?.status || '';
+                  } else {
+                    data = null;
+                    status = '';
+                  }
+                }
+              }
+            }
+
+            if (status === 'OK') {
+              return { status: 'OK', source: 'embed', data };
+            }
+            embedFailedVideoIds.add(videoId);
+            lastStatus = status || (res.ok ? 'UNKNOWN' : `HTTP_${res.status}`);
+          }
+        } catch (err) {
+          if (DEBUG) console.debug('[Chroma] get_watch embed override fetch failed:', err);
+          lastStatus = lastStatus || 'ERROR';
+        }
+      }
+
+      if (!creatorFailedVideoIds.has(videoId)) {
+        try {
+          const authInfo = await getCreatorAuthHeaders(reqHeaders);
+          if (authInfo) {
+            const creatorReq = buildCreatorPlayerRequest(WATCH_PLAYER_API_URL, embedInitBase, playerPayload, authInfo);
+            const cRes = await _nativeFetch.call(window, creatorReq.url, creatorReq.init);
+            if (cRes.ok) {
+              const cData = await parseResponseJsonNative(cRes);
+              const cStatus = cData?.playabilityStatus?.status || '';
+              if (cStatus === 'OK' && Boolean(cData?.streamingData)) {
+                return { status: 'OK', source: 'creator', data: cData };
+              }
+              creatorFailedVideoIds.add(videoId);
+              lastStatus = cStatus || lastStatus || 'UNKNOWN';
+            } else {
+              creatorFailedVideoIds.add(videoId);
+              lastStatus = lastStatus || 'ERROR';
+            }
+          }
+        } catch (err) {
+          if (DEBUG) console.debug('[Chroma] get_watch creator override fetch failed:', err);
+          lastStatus = lastStatus || 'ERROR';
+        }
+      }
+
+      return { status: lastStatus || 'UNKNOWN', source: 'fallback', data: null };
+    })();
+
+    const [origRes, embedOutcome] = await Promise.all([origWatchPromise, embedPromise]);
+    if (!isWatchOverrideEnabled()) return origRes;
+    if (!embedOutcome || embedOutcome.status !== 'OK' || !embedOutcome.data) {
+      setActiveStreamTier(videoId, 'web');
+      watchOverrideStats.getWatchFallbacks++;
+      watchOverrideStats.lastVideoId = videoId;
+      watchOverrideStats.lastMode = 'get-watch-fallback';
+      watchOverrideStats.lastStatus = embedOutcome?.status || 'ERROR';
+      return CONFIG.enabled && CONFIG.stripping ? stripFallbackGetWatch(origRes) : origRes;
+    }
+
+    try {
+      const items = await parseResponseJsonNative(origRes.clone());
+      if (!Array.isArray(items)) return origRes;
+      let replaced = false;
+      const nextItems = items.map(item => {
+        if (!item || typeof item !== 'object') return item;
+        const nextItem = { ...item };
+        if (item.playerResponse && typeof item.playerResponse === 'object') {
+          replaced = true;
+          nextItem.playerResponse = mergeEmbedResponse(item.playerResponse, embedOutcome.data);
+        }
+        if (item.watchNextResponse && typeof item.watchNextResponse === 'object') {
+          stripResponseAds(nextItem.watchNextResponse);
+        }
+        return nextItem;
+      });
+      if (!replaced) return origRes;
+
+      setActiveStreamTier(videoId, embedOutcome.source);
+      emitStatsEvent(YOUTUBE_PAYLOAD_MODIFIED);
+
+      if (embedOutcome.source === 'creator') {
+        watchOverrideStats.getWatchCreatorHits++;
+        watchOverrideStats.lastMode = 'get-watch-creator';
+      } else {
+        watchOverrideStats.getWatchEmbedHits++;
+        watchOverrideStats.lastMode = 'get-watch-embed';
+      }
+      watchOverrideStats.lastVideoId = videoId;
+      watchOverrideStats.lastStatus = 'OK';
+      return new Response(_nativeJSONStringify(nextItems), {
+        status: origRes.status,
+        statusText: origRes.statusText,
+        headers: buildRewrittenJsonHeaders(origRes.headers, true)
+      });
+    } catch (_) {
+      return origRes;
+    }
+  }
+
+  async function trySpaPlayerOverride(self, input, init, isReq) {
+    let payload = null;
+    let reqHeaders = null;
+    try {
+      reqHeaders = new Headers(init?.headers ?? (isReq ? input.headers : undefined));
+      payload = await decodeRequestPayload(init?.body, isReq ? input : null, reqHeaders.get('Content-Encoding'));
+    } catch (_) {
+      return null;
+    }
+
+    if (!payload || typeof payload !== 'object' || typeof payload.videoId !== 'string') {
+      return null;
+    }
+
+    const clientName = payload.context?.client?.clientName;
+    if (clientName && clientName !== 'WEB') {
+      return null;
+    }
+
+    if (isShortsPlayerRequest(payload)) {
+      return null;
+    }
+
+    const videoId = payload.videoId;
+    if (embedFailedVideoIds.has(videoId) && creatorFailedVideoIds.has(videoId)) {
+      setActiveStreamTier(videoId, 'web');
+      watchOverrideStats.spaFallbacks++;
+      watchOverrideStats.lastVideoId = videoId;
+      watchOverrideStats.lastMode = 'web-fallback';
+      return null;
+    }
+
+    const payloadVd =
+      (typeof payload.context?.client?.visitorData === 'string' && payload.context.client.visitorData) ||
+      reqHeaders.get('X-Goog-Visitor-Id') ||
+      cachedVisitorData;
+    if (payloadVd && !cachedVisitorData) {
+      cachedVisitorData = payloadVd;
+    }
+    if (typeof payload.context?.client?.clientVersion === 'string' && payload.context.client.clientVersion) {
+      cachedClientVersion = payload.context.client.clientVersion;
+    }
+    const sts = payload.playbackContext?.contentPlaybackContext?.signatureTimestamp;
+    if (typeof sts === 'number' && Number.isFinite(sts)) {
+      cachedSts = sts;
+    }
+
+    let status = '';
+    if (!embedFailedVideoIds.has(videoId)) {
+      try {
+        let ehfInfo = await ensureEncryptedHostFlags(payloadVd);
+        if (ehfInfo) {
+          let embedReq = buildEmbedPlayerRequest(input, init, payload, ehfInfo);
+          let response = await _nativeFetch.call(self, embedReq.url, embedReq.init);
+          if (!response.ok) {
+            status = `HTTP_${response.status}`;
+            embedFailedVideoIds.add(videoId);
+          } else {
+            try {
+              const data = await parseResponseJsonNative(response.clone());
+              status = data?.playabilityStatus?.status || '';
+            } catch (_) {
+              if (!isWatchOverrideEnabled()) return null;
+              setActiveStreamTier(videoId, 'embed');
+              return response;
+            }
+
+            if (status === 'ERROR' && !ehfInfo.fresh) {
+              const refreshed = await ensureEncryptedHostFlags(payloadVd, { forceRefresh: true });
+              if (refreshed) {
+                watchOverrideStats.spaEhfRetries++;
+                ehfInfo = refreshed;
+                embedReq = buildEmbedPlayerRequest(input, init, payload, refreshed);
+                response = await _nativeFetch.call(self, embedReq.url, embedReq.init);
+                if (!response.ok) {
+                  status = `HTTP_${response.status}`;
+                } else {
+                  try {
+                    const retryData = await parseResponseJsonNative(response.clone());
+                    status = retryData?.playabilityStatus?.status || '';
+                  } catch (_) {
+                    if (!isWatchOverrideEnabled()) return null;
+                    setActiveStreamTier(videoId, 'embed');
+                    return response;
+                  }
+                }
+              }
+            }
+
+            if (status === 'OK') {
+              if (!isWatchOverrideEnabled()) return null;
+              setActiveStreamTier(videoId, 'embed');
+              emitStatsEvent(YOUTUBE_PAYLOAD_MODIFIED);
+              watchOverrideStats.lastVideoId = videoId;
+              watchOverrideStats.lastStatus = 'OK';
+              watchOverrideStats.spaEmbedHits++;
+              watchOverrideStats.lastMode = 'embed';
+              return response;
+            }
+
+            embedFailedVideoIds.add(videoId);
+          }
+        }
+      } catch (err) {
+        if (DEBUG) console.debug('[Chroma] SPA embed player fetch failed:', err);
+        status = status || 'ERROR';
+      }
+    }
+
+    if (!creatorFailedVideoIds.has(videoId)) {
+      try {
+        const authInfo = await getCreatorAuthHeaders(reqHeaders);
+        if (authInfo) {
+          const creatorReq = buildCreatorPlayerRequest(input, init, payload, authInfo);
+          const creatorRes = await _nativeFetch.call(self, creatorReq.url, creatorReq.init);
+          if (creatorRes.ok) {
+            const cData = await parseResponseJsonNative(creatorRes.clone());
+            const cStatus = cData?.playabilityStatus?.status || '';
+            if (cStatus === 'OK' && Boolean(cData?.streamingData)) {
+              if (!isWatchOverrideEnabled()) return null;
+              setActiveStreamTier(videoId, 'creator');
+              emitStatsEvent(YOUTUBE_PAYLOAD_MODIFIED);
+              watchOverrideStats.lastVideoId = videoId;
+              watchOverrideStats.lastStatus = 'OK';
+              watchOverrideStats.spaCreatorHits++;
+              watchOverrideStats.lastMode = 'creator';
+              return creatorRes;
+            }
+            creatorFailedVideoIds.add(videoId);
+            status = cStatus || status;
+          } else {
+            creatorFailedVideoIds.add(videoId);
+          }
+        }
+      } catch (err) {
+        if (DEBUG) console.debug('[Chroma] SPA creator player fetch failed:', err);
+      }
+    }
+
+    setActiveStreamTier(videoId, 'web');
+    watchOverrideStats.lastVideoId = videoId;
+    watchOverrideStats.lastStatus = status || 'UNKNOWN';
+    watchOverrideStats.spaFallbacks++;
+    watchOverrideStats.lastMode = 'web-fallback';
+    return null;
+  }
+
+  // Fetch wrapper — handles 3-tier /watch server-side ad-free playback,
+  // Brave SABR Tier-3 recovery, and strips ad fields from remaining YouTube API responses.
   window.fetch = function fetch(...args) {
     const self = this;
     return (async () => {
-      const url = requestUrl(args[0]);
+      const input = args[0];
+      const init = args[1];
+      const isReq = isRequestInstance(input);
+      const url = requestUrl(input);
+      const method = (init?.method || (isReq ? input.method : 'GET')).toUpperCase();
+      const overrideEnabled = isWatchOverrideEnabled();
+
+      if (overrideEnabled && method === 'POST' && isGetWatchApiUrl(url)) {
+        return handleGetWatchFetch(self, input, init, isReq);
+      }
+
+      if (overrideEnabled && method === 'POST' && isPlayerApiUrl(url) && !sabrPlayerRequestState(url)) {
+        const overrideRes = await trySpaPlayerOverride(self, input, init, isReq);
+        if (overrideRes) {
+          return overrideRes;
+        }
+      }
+
       if (args[1]?.body) {
         const headers = args[1].headers ?? args[0]?.headers;
         const body = await prepareSabrFetchBody(url, args[1].body, headers);
         if (body !== args[1].body) args[1] = { ...args[1], body };
       } else if (CONFIG.enabled && CONFIG.stripping && sabrRecovery?.requestUntil >= Date.now() &&
-          url.includes('/youtubei/v1/player') && typeof Request === 'function' && args[0] instanceof Request) {
+          url.includes('/youtubei/v1/player') && isRequestInstance(args[0])) {
         try {
           const headers = new Headers(args[1]?.headers ?? args[0].headers);
           const body = headers.get('content-encoding')?.toLowerCase() === 'gzip'
@@ -664,10 +2118,10 @@
           const json = await clone.json();
           const modified = cleanYoutubePayload(json);
           if (modified) {
-            return new Response(JSON.stringify(json), {
+            return new Response(_nativeJSONStringify(json), {
               status: response.status,
               statusText: response.statusText,
-              headers: response.headers,
+              headers: buildRewrittenJsonHeaders(response.headers),
             });
           }
         } catch (_) {}
@@ -817,14 +2271,43 @@
     return _nativeXHRSend.apply(this, args);
   };
 
+  function isOwnedCleanPlayerResponse(pr) {
+    const vid = pr && typeof pr === 'object' ? pr?.videoDetails?.videoId : '';
+    return typeof vid === 'string' && vid.length > 0 && isTier12Owned(vid) && !hasWatchPlayerAds(pr);
+  }
+
   // JSON.parse catch-all — strips ad fields from every parsed object regardless of
   // how the bytes arrived (worker-side processing, batched RPC, etc.).
+  // Preserves adBreakHeartbeatParams on Tier-1/2-owned player responses.
   JSON.parse = function(text, reviver) {
     const result = _nativeJSONParse.call(this, text, reviver);
     if (!(CONFIG.enabled && CONFIG.stripping)) return result;
     if (!mightContainYoutubeAdPayloadSignal(text)) return result;
     try {
       if (result && typeof result === 'object') {
+        if (Array.isArray(result)) {
+          if (result.some(item => item && typeof item === 'object' && isOwnedCleanPlayerResponse(item.playerResponse))) {
+            const stats = createPayloadStats();
+            for (const item of result) {
+              if (!item || typeof item !== 'object') continue;
+              const pr = item.playerResponse;
+              const prOwned = isOwnedCleanPlayerResponse(pr);
+              stripAdFields(item, stats);
+              if (pr && !prOwned) stripAdFields(pr, stats);
+              if (item.watchNextResponse) stripResponseAds(item.watchNextResponse, stats);
+            }
+            finishPayloadStats(stats);
+            return result;
+          }
+        } else if (isOwnedCleanPlayerResponse(result)) {
+          return result;
+        } else if (isOwnedCleanPlayerResponse(result.playerResponse)) {
+          const stats = createPayloadStats();
+          stripAdFields(result, stats);
+          if (result.watchNextResponse) stripResponseAds(result.watchNextResponse, stats);
+          finishPayloadStats(stats);
+          return result;
+        }
         cleanYoutubePayload(result);
       }
     } catch (_) {}
@@ -835,18 +2318,9 @@
   // upgrades future DOM/timer work to the pristine API cache.
   const FALLBACK_API = {
     querySelector: (s) => document.querySelector(s),
-    querySelectorAll: (s) => document.querySelectorAll(s),
-    getElementsByClassName: (s) => document.getElementsByClassName(s),
-    createElement: (t) => document.createElement(t),
     setInterval: (fn, delay) => window.setInterval(fn, delay),
     clearInterval: (id) => window.clearInterval(id),
-    requestAnimationFrame: typeof window.requestAnimationFrame === 'function'
-      ? window.requestAnimationFrame.bind(window)
-      : requestAnimationFrame,
-    addDocEventListener: (evt, cb, opts) => document.addEventListener(evt, cb, opts),
-    createCssStyleSheet: () => new CSSStyleSheet(),
-    getAdoptedStyleSheets: () => document.adoptedStyleSheets,
-    setAdoptedStyleSheets: (sheets) => { document.adoptedStyleSheets = sheets; }
+    addDocEventListener: (evt, cb, opts) => document.addEventListener(evt, cb, opts)
   };
 
   const getBridgeApi = () => window.__CHROMA_INTERNAL__ && window.__CHROMA_INTERNAL__.api;
@@ -865,8 +2339,6 @@
   });
 
   const safeQuery = (s) => API.querySelector(s);
-  const safeGetElementsByClassName = (s) => API.getElementsByClassName(s);
-  const safeCreate = (t) => API.createElement(t);
   const safeSetInterval = (f, t) => {
     const api = getBridgeApi() || FALLBACK_API;
     return { api, id: api.setInterval(f, t) };
@@ -876,118 +2348,23 @@
     const api = timer.api || getBridgeApi() || FALLBACK_API;
     api.clearInterval(Object.prototype.hasOwnProperty.call(timer, 'id') ? timer.id : timer);
   };
-  const safeRequestAnimationFrame = (f) => API.requestAnimationFrame(f);
-  const safeCreateStyleSheet = () => API.createCssStyleSheet();
-  const safeGetAdoptedStyleSheets = () => API.getAdoptedStyleSheets();
-  const safeSetAdoptedStyleSheets = (sheets) => API.setAdoptedStyleSheets(sheets);
-
-  // ─── STATE ─────
-  let targetAdVideo = null;
-  let adOverlayHost = null;
-  let adOverlayRoot = null;
-  let skipListenerAdded = false;
-
-  let chromaAdSessionActive = false;
-  let chromaAdSkipped = false;
-  let lastAdDetectTime = 0;
-  let cachedCurrentAd = 1;
-  let cachedTotalAds = 1;
-  let lastVideoDuration = 0;
-  let _chromaFastWatcher = false;
-
-  // Anti-Tamper: In-memory video state (invisible to page scripts, unlike dataset attributes)
-  const videoState = new WeakMap();
-  function getVideoState(video) {
-    let s = videoState.get(video);
-    if (!s) {
-      s = {
-        listenersAdded: false,
-        chromaMuted: false,
-        savedVolume: null,
-        savedPlaybackRate: null,
-        appliedPlaybackRate: null
-      };
-      videoState.set(video, s);
-    }
-    return s;
-  }
-
-  function applyAcceleratedPlaybackRate(video, state) {
-    if (state.appliedPlaybackRate == null) state.savedPlaybackRate = video.playbackRate;
-    if (video.playbackRate !== CONFIG.accelerationSpeed) {
-      video.playbackRate = CONFIG.accelerationSpeed;
-    }
-    state.appliedPlaybackRate = CONFIG.accelerationSpeed;
-  }
-
-  function restorePlaybackRate(video, state) {
-    if (state.appliedPlaybackRate != null && video.playbackRate === state.appliedPlaybackRate) {
-      video.playbackRate = state.savedPlaybackRate ?? 1;
-    }
-    state.savedPlaybackRate = null;
-    state.appliedPlaybackRate = null;
-  }
-
-  // Anti-Detection: Session stylesheet toggle (replaces observable body class mutations)
-  let sessionSheet = null;
-
-  function ensureSessionSheet() {
-    if (sessionSheet) return;
-    sessionSheet = safeCreateStyleSheet();
-    sessionSheet.replaceSync(`
-      .ytp-ad-player-overlay,
-      .ytp-ad-player-overlay-instream-info {
-        z-index: 2147483647 !important;
-        pointer-events: none !important;
-      }
-      .ytp-ad-skip-button-container,
-      .ytp-ad-skip-button-slot,
-      .ytp-skip-ad-button,
-      .videoAdUiSkipButton,
-      [id^="skip-button:"] {
-        z-index: 2147483647 !important;
-        border: 1.5px solid #FE0034 !important;
-        border-radius: 24px !important;
-        box-shadow: 0 0 15px rgba(254, 0, 52, 0.4),
-                    inset 0 0 6px rgba(254, 0, 52, 0.2) !important;
-        transition: border-color 0.15s linear, box-shadow 0.15s linear !important;
-        overflow: hidden !important;
-      }
-      .html5-video-player.ytp-autohide .ytp-chrome-bottom,
-      .html5-video-player .ytp-chrome-bottom {
-        opacity: 1 !important;
-        visibility: visible !important;
-      }
-      .ytp-play-progress,
-      .ytp-load-progress,
-      .ytp-ad-progress-list,
-      .ytp-hover-progress {
-        opacity: 0 !important;
-        visibility: hidden !important;
-      }
-    `);
-  }
-
-  function activateSessionSheet() {
-    ensureSessionSheet();
-    const sheets = safeGetAdoptedStyleSheets();
-    if (!sheets.includes(sessionSheet)) {
-      safeSetAdoptedStyleSheets([...sheets, sessionSheet]);
-    }
-  }
-
-  function deactivateSessionSheet() {
-    if (!sessionSheet) return;
-    const sheets = safeGetAdoptedStyleSheets();
-    if (sheets.includes(sessionSheet)) {
-      safeSetAdoptedStyleSheets(sheets.filter(s => s !== sessionSheet));
-    }
-  }
 
   // ─── ACTIVEVIEW / PTRACKING BEACON SUPPRESSION ─────
   // Suppresses activeview and ptracking beacons when no ad session is active,
-  // preventing post-session observer floods. Beacons fire normally during
-  // active ad playback.
+  // preventing post-session observer floods. When Ad Acceleration is enabled,
+  // inspects the live player DOM so beacons fire normally during active ads.
+  function isAdPlaybackActiveForBeacons() {
+    if (!CONFIG.acceleration) return false;
+    try {
+      return Boolean(
+        safeQuery('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting') ||
+        safeQuery('.video-ads video, .ytp-ad-module video')
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   (function() {
     const _origOpen = XMLHttpRequest.prototype.open;
 
@@ -996,7 +2373,7 @@
       if (CONFIG.enabled &&
           (CONFIG.stripping || CONFIG.acceleration) &&
           typeof url === 'string' &&
-          !chromaAdSessionActive &&
+          !isAdPlaybackActiveForBeacons() &&
           (url.includes('/pcs/activeview') || url.includes('/ptracking'))) {
         this._chromaSuppressed = true;
         return;
@@ -1061,435 +2438,16 @@
     }
   })();
 
-  // ─── AD ACCELERATION ─────
-  function initAdOverlay() {
-    if (adOverlayHost) return;
-    
-    adOverlayHost = safeCreate('div');
-    // SECURITY: Session Isolation (evade detector scripts)
-    adOverlayHost.id = 'chroma-host-' + Math.random().toString(36).substring(2, 9); // Random 7-char suffix to evade detector scripts
-
-    // SECURITY: Shadow DOM Lockdown (prevent host-page tampering)
-    adOverlayRoot = adOverlayHost.attachShadow({ mode: 'closed' });
-    
-    const style = safeCreate('style');
-    style.textContent = `
-      :host {
-        display: block !important;
-        position: absolute !important;
-        top: 0 !important; left: 0 !important; 
-        width: 100% !important; height: 100% !important;
-        z-index: 2147483640 !important; /* Below browser default z-index ceiling */
-        pointer-events: none !important;
-        contain: strict !important;
-        margin: 0 !important; padding: 0 !important;
-        box-sizing: border-box !important;
-        
-        /* UX: Visibility delay allows the 0.2s fade-out to complete before interaction handling is removed. */
-        visibility: hidden !important;
-        transition: visibility 0s 0.2s;
-      }
-      :host(.active) {
-        visibility: visible !important;
-        transition: none;
-      }
-      .chroma-screen {
-        position: absolute !important;
-        top: 0 !important; left: 0 !important;
-        width: 100% !important; height: 100% !important;
-        background: rgba(15, 15, 18, 0.8) !important;
-        backdrop-filter: blur(12px) !important;
-        display: flex !important;
-        flex-direction: column !important;
-        align-items: center !important;
-        justify-content: center !important;
-        color: white !important;
-        font-family: 'YouTube Noto', Roboto, Arial, sans-serif !important;
-        opacity: 0 !important;
-        transition: opacity 0.2s ease !important;
-        box-sizing: border-box !important;
-        pointer-events: none !important;
-      }
-      :host(.active) .chroma-screen {
-        opacity: 1 !important;
-        pointer-events: all !important;
-      }
-      .chroma-spinner {
-        width: 48px; height: 48px;
-        border: 4px solid rgba(255,255,255,0.1) !important;
-        border-top-color: #FE0034 !important;
-        border-radius: 50% !important;
-        animation: chroma-spin 1s linear infinite !important;
-        margin-bottom: 20px !important;
-      }
-      @keyframes chroma-spin { 100% { transform: rotate(360deg); } }
-      .chroma-checkmark {
-        width: 48px; height: 48px;
-        border: 4px solid #FE0034;
-        border-radius: 50%;
-        margin-bottom: 20px;
-        position: relative;
-      }
-      .chroma-checkmark::after {
-        content: '';
-        position: absolute;
-        top: 6px; left: 16px;
-        width: 10px; height: 20px;
-        border: solid #FE0034;
-        border-width: 0 4px 4px 0;
-        transform: rotate(45deg);
-      }
-      .chroma-title {
-        font-size: 24px; font-weight: 600; margin-bottom: 8px;
-        text-shadow: 0 2px 12px rgba(0,0,0,0.8);
-      }
-      .chroma-subtitle {
-        font-size: 15px; color: #eee;
-        text-shadow: 0 1px 4px rgba(0,0,0,0.5);
-        margin-top: 8px !important;
-        text-align: center !important;
-        max-width: 80% !important;
-      }
-      .chroma-progress-container {
-        position: absolute;
-        bottom: 0;
-        left: 0;
-        width: 100%;
-        height: 2px;
-        background: rgba(255, 255, 255, 0.1);
-        overflow: hidden;
-      }
-      .chroma-progress-bar {
-        height: 100%;
-        width: 0%;
-        background: #FE0034;
-        transition: width 0.2s linear, background 0.15s linear;
-        box-shadow: 0 0 12px rgba(254, 0, 52, 0.4);
-      }
-    `;
-    
-    const screen = safeCreate('div');
-    screen.className = 'chroma-screen';
-
-    const spinner = safeCreate('div');
-    spinner.className = 'chroma-spinner';
-    
-    const title = safeCreate('div');
-    title.className = 'chroma-title';
-    title.textContent = 'Chroma Active';
-    
-    const subtitle = safeCreate('div');
-    subtitle.className = 'chroma-subtitle';
-    subtitle.textContent = 'Accelerating Ad...';
-
-    const progressContainer = safeCreate('div');
-    progressContainer.className = 'chroma-progress-container';
-    
-    const progressBar = safeCreate('div');
-    progressBar.className = 'chroma-progress-bar';
-    progressContainer.appendChild(progressBar);
-    
-    screen.appendChild(spinner);
-    screen.appendChild(title);
-    screen.appendChild(subtitle);
-    screen.appendChild(progressContainer);
-
-    adOverlayRoot.appendChild(style);
-    adOverlayRoot.appendChild(screen);
-
-    const playerContainer = safeQuery('.html5-video-player') || safeQuery('#movie_player');
-    if (playerContainer && !playerContainer.contains(adOverlayHost)) {
-      playerContainer.appendChild(adOverlayHost);
-    }
-  }
-
-  function updateAdOverlay(video, effectiveAdShowing, rawAdShowing, adUIElement = null) {
-    if (!CONFIG.acceleration || !effectiveAdShowing) {
-      if (adOverlayHost && adOverlayHost.classList.contains('active')) {
-        adOverlayHost.classList.remove('active');
-        
-        cachedCurrentAd = 1;
-        cachedTotalAds = 1;
-        lastVideoDuration = 0;
-      }
-      return;
-    }
-    
-    if (!adOverlayHost) {
-      initAdOverlay();
-    }
-
-    const playerContainer = video.closest('.html5-video-player') || video.parentElement;
-    if (playerContainer && !playerContainer.contains(adOverlayHost)) {
-      playerContainer.appendChild(adOverlayHost);
-    }
-    
-    if (!adOverlayHost.classList.contains('active')) {
-      adOverlayHost.classList.add('active');
-    }
-    
-
-    if (rawAdShowing) {
-      if (video && video.duration > 0) {
-        if (lastVideoDuration > 0 && Math.abs(video.duration - lastVideoDuration) > 1) {
-          if (cachedCurrentAd < cachedTotalAds) {
-            cachedCurrentAd++;
-          }
-        }
-        lastVideoDuration = video.duration;
-      }
-
-      const adTextSource = adUIElement || playerContainer;
-      if (adTextSource) {
-        const playerText = adTextSource.textContent || '';
-        // Pod Detection: Extracts 'current' and 'total' ad counts from localized UI strings (e.g., 'Ad 1 of 2') to track progress through multi-ad sequences.
-        const parsedTextMatch = playerText.match(/(?:[^\d]|^)([0-9]+)\s*(?:of|de|sur|out of|von|di)\s*([0-9]+)(?:[^\d]|$)/i);
-        if (parsedTextMatch) {
-          const parsedCurrent = parseInt(parsedTextMatch[1], 10);
-          const parsedTotal = parseInt(parsedTextMatch[2], 10);
-          if (parsedTotal > 1 && parsedCurrent <= parsedTotal) {
-            cachedCurrentAd = Math.max(cachedCurrentAd, parsedCurrent);
-            cachedTotalAds = Math.max(cachedTotalAds, parsedTotal);
-          }
-        }
-      }
-    }
-
-    // Heuristic completion check: Terminal state reached if the final ad in a sequence finishes or a manual skip is detected.
-    const isOnFinalAd = (cachedCurrentAd || 1) >= (cachedTotalAds || 1);
-    const isAdMediaFinished = video && video.duration > 0 && video.currentTime >= video.duration - 0.5; // 0.5s threshold accounts for imprecise ad media boundaries
-    const isAdsDone = (isOnFinalAd && (!rawAdShowing || isAdMediaFinished)) || chromaAdSkipped;
-    
-    const spinner = adOverlayRoot.querySelector('.chroma-spinner, .chroma-checkmark');
-    const titleEl = adOverlayRoot.querySelector('.chroma-title');
-    const subtitleEl = adOverlayRoot.querySelector('.chroma-subtitle');
-    const progressBar = adOverlayRoot.querySelector('.chroma-progress-bar');
-
-    if (isAdsDone) {
-      if (spinner && spinner.className !== 'chroma-checkmark') spinner.className = 'chroma-checkmark';
-      if (titleEl) titleEl.textContent = 'Ads Cleared';
-      if (subtitleEl) subtitleEl.textContent = 'Loading Video...';
-      
-      if (progressBar) progressBar.style.width = '100%';
-    } else {
-      if (spinner && spinner.className !== 'chroma-spinner') spinner.className = 'chroma-spinner';
-      if (titleEl) titleEl.textContent = 'Chroma Active';
-      
-      if (subtitleEl) {
-        if (cachedTotalAds > 1) {
-          subtitleEl.textContent = `Accelerating Ad (${cachedCurrentAd} of ${cachedTotalAds})...`;
-        } else {
-          subtitleEl.textContent = 'Accelerating Ad...';
-        }
-      }
-
-      if (video && video.duration > 0 && rawAdShowing) {
-        let videoPercent = (video.currentTime / video.duration) * 100;
-        if (videoPercent > 100) videoPercent = 100;
-        
-        let totalPercent = videoPercent;
-        if (cachedTotalAds > 1 && cachedCurrentAd <= cachedTotalAds) {
-          const segmentSize = 100 / cachedTotalAds;
-          const basePercent = (cachedCurrentAd - 1) * segmentSize;
-          totalPercent = basePercent + (videoPercent / cachedTotalAds);
-        }
-        
-        if (progressBar) progressBar.style.width = `${totalPercent}%`;
-      }
-    }
-  }
-
-  const enforceMuteHandler = () => {
-    if (chromaAdSessionActive && targetAdVideo) {
-      // Prevents the 'sticky mute' bug where content starts but the session hasn't cleared yet.
-      const isAdDetected = safeQuery('.ad-showing, .ad-interrupting') || 
-                          safeQuery('.ytp-ad-simple-ad-badge, .ytp-ad-duration-remaining, .ytp-ad-preview-text');
-      
-      if (!isAdDetected) {
-        // If we are here, it means the event fired but we don't see an ad anymore.
-        // We should trigger a state check to potentially end the session early.
-        return;
-      }
-
-      if (!targetAdVideo.muted) {
-        targetAdVideo.muted = true;
-      }
-      if (targetAdVideo.volume > 0) {
-        targetAdVideo.volume = 0;
-      }
-    }
-  };
-
-  function cleanupVideoState() {
-    if (!targetAdVideo) return;
-
-    try {
-      targetAdVideo.removeEventListener('volumechange', enforceMuteHandler);
-      targetAdVideo.removeEventListener('play', enforceMuteHandler);
-
-      const state = videoState.get(targetAdVideo);
-      if (state) {
-        restorePlaybackRate(targetAdVideo, state);
-        if (state.chromaMuted && targetAdVideo.muted) targetAdVideo.muted = false;
-        if (state.savedVolume != null && targetAdVideo.volume === 0) {
-          targetAdVideo.volume = state.savedVolume;
-        }
-        state.listenersAdded = false;
-        state.chromaMuted = false;
-        state.savedVolume = null;
-      }
-
-      targetAdVideo = null;
-    } catch (err) {
-      if (DEBUG) console.warn('[Chroma Ad-Blocker] Error during video cleanup:', err);
-    }
-  }
-
-  function handleAdAcceleration() {
-    if (!CONFIG.enabled || !CONFIG.acceleration) return;
-
-    let currentAdVideo = safeQuery('.video-ads video, .ytp-ad-module video');
-    let hasAdUI = safeQuery(
-      '.ytp-ad-simple-ad-badge, .ytp-ad-duration-remaining, .ytp-ad-text, .ytp-ad-preview-text, .ytp-ad-visit-advertiser-button'
-    );
-
-    if (!currentAdVideo) {
-      const adPlayer = safeQuery('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting');
-      if (adPlayer) {
-        currentAdVideo = adPlayer.querySelector('video');
-      }
-    }
-
-    let rawAdShowing = !!currentAdVideo;
-
-    if (!rawAdShowing && hasAdUI) {
-      currentAdVideo = safeQuery('#movie_player video, .html5-main-video');
-      rawAdShowing = !!currentAdVideo;
-    }
-
-    const video = currentAdVideo || targetAdVideo || safeQuery('#movie_player video, .html5-main-video');
-    if (!video) {
-      if (!chromaAdSessionActive) {
-        deactivateSessionSheet();
-        if (adOverlayHost) adOverlayHost.classList.remove('active');
-      }
-      return;
-    }
-
-    if (rawAdShowing && currentAdVideo) {
-      targetAdVideo = currentAdVideo;
-    }
-
-    
-    if (rawAdShowing) {
-      if (!chromaAdSessionActive) {
-        if (DEBUG) console.log('[Chroma Ad-Blocker] Ad Session Detected');
-        chromaAdSkipped = false;
-        // Switches to rAF-synced watcher during active ads for frame-aligned acceleration and overlay updates.
-        startFastAdWatcher(); 
-      }
-      chromaAdSessionActive = true;
-      lastAdDetectTime = Date.now();
-    }
-
-    if (!rawAdShowing) {
-      const now = Date.now();
-      const timeSinceAd = lastAdDetectTime ? now - lastAdDetectTime : 0;
-      const mainVideo = safeQuery('.html5-main-video');
-      const isMainVideoReady = mainVideo && mainVideo.readyState >= 3;
-
-      // Session release logic:
-      if (isMainVideoReady || timeSinceAd > 5000) { // Normal release: main video ready; watchdog: force-release after 5000ms if video never becomes ready
-        chromaAdSessionActive = false;
-        targetAdVideo = null;
-      }
-    }
-    
-    if (chromaAdSessionActive) {
-      activateSessionSheet();
-    } else {
-      deactivateSessionSheet();
-    }
-    
-    updateAdOverlay(video, chromaAdSessionActive, rawAdShowing, hasAdUI);
-
-    const state = getVideoState(video);
-    if (!state.listenersAdded) {
-      state.listenersAdded = true;
-      video.addEventListener('volumechange', enforceMuteHandler);
-      video.addEventListener('play', enforceMuteHandler);
-    }
-
-    if (chromaAdSessionActive) {
-      if (!video.muted) {
-        video.muted = true;
-        state.chromaMuted = true;
-      }
-      if (video.volume > 0) {
-        if (state.savedVolume == null) {
-          state.savedVolume = video.volume;
-        }
-        video.volume = 0;
-      }
-
-      if (rawAdShowing) applyAcceleratedPlaybackRate(video, state);
-    } else {
-      if (video.muted && state.chromaMuted) {
-        video.muted = false;
-      }
-      const savedVol = state.savedVolume;
-      if (savedVol != null) {
-        if (savedVol > 0) {
-          video.volume = savedVol;
-        }
-        state.savedVolume = null;
-      }
-      restorePlaybackRate(video, state);
-      state.chromaMuted = false;
-    }
-  }
-
-  let pollingInterval = null;
-
-  function stopPolling() {
-    if (!pollingInterval) return;
-    safeClearInterval(pollingInterval);
-    pollingInterval = null;
-  }
-
-  function startPolling() {
-    if (!(CONFIG.enabled && shouldAccelerate())) {
-      stopPolling();
-      return;
-    }
-    stopPolling();
-    pollingInterval = safeSetInterval(handleAdAcceleration, CONFIG.checkIntervalMs);
-  }
-
   // ─── NAVIGATION & EVENT HANDLERS ─────
-  function resetAdAccelerationSession() {
-    if (adOverlayHost) adOverlayHost.classList.remove('active');
-    chromaAdSessionActive = false;
-    chromaAdSkipped = false;
-    _chromaFastWatcher = false;
-    deactivateSessionSheet();
-    cleanupVideoState();
-    lastAdDetectTime = 0;
-    lastVideoDuration = 0;
-    cachedCurrentAd = 1;
-    cachedTotalAds = 1;
-  }
-
-  function onYTNavigate() {
-    resetAdAccelerationSession();
-    startPolling();
-  }
-
-  API.addDocEventListener('yt-navigate-finish', onYTNavigate);
-  API.addDocEventListener('yt-page-data-updated', onYTNavigate);
-  API.addDocEventListener('yt-navigate-start', () => {
+  API.addDocEventListener('yt-navigate-start', (event) => {
+    watchNavigation++;
     sabrNavigation++;
     sabrRecovery = null;
+    pendingInitial = null;
+    const targetVid = event?.detail?.endpoint?.watchEndpoint?.videoId || '';
+    if (!targetVid || activeStreamTier.videoId !== targetVid) {
+      setActiveStreamTier('', 'web');
+    }
   });
   API.addDocEventListener('playing', event => {
     if (sabrRecovery && event.target === sabrRecovery.player.querySelector('video')) sabrRecovery.played = true;
@@ -1508,66 +2466,7 @@
     reconcileInitialPayloads();
 
     if (DEBUG) console.log('[Chroma] YouTube handler updated config:', CONFIG);
-
-    if (CONFIG.enabled && shouldAccelerate()) {
-      injectChromaCSS();
-      startPolling();
-      initSkipButtonListener();
-    } else {
-      stopPolling();
-      resetAdAccelerationSession();
-    }
   });
-
-  function initSkipButtonListener() {
-    if (skipListenerAdded) return;
-    skipListenerAdded = true;
-
-    API.addDocEventListener('click', (e) => {
-      if (!chromaAdSessionActive) return;
-      if (!e || !e.target || typeof e.target.closest !== 'function') return;
-
-      try {
-        const skipButton = e.target.closest([
-          '.ytp-ad-skip-button-container',
-          '.ytp-ad-skip-button-slot',
-          '.ytp-skip-ad-button',
-          '.videoAdUiSkipButton',
-          '[id^="skip-button:"]'
-        ].join(','));
-
-        if (skipButton) {
-          chromaAdSkipped = true;
-          if (targetAdVideo) {
-            const rawAdShowing = safeGetElementsByClassName('ad-showing').length > 0;
-            updateAdOverlay(targetAdVideo, true, rawAdShowing);
-          }
-        }
-      } catch (err) {
-        if (DEBUG) console.warn('[Chroma Ad-Blocker] Error in skip button listener:', err);
-      }
-    }, true);
-  }
-
-  function startFastAdWatcher() {
-    if (_chromaFastWatcher) return;
-    _chromaFastWatcher = true;
-
-    function check() {
-      if (!chromaAdSessionActive) {
-        _chromaFastWatcher = false;
-        return;
-      }
-      handleAdAcceleration();
-      safeRequestAnimationFrame(check);
-    }
-    safeRequestAnimationFrame(check);
-  }
-
-  // Convenience alias — ensures the session stylesheet object exists for later activation.
-  function injectChromaCSS() {
-    ensureSessionSheet();
-  }
 
   function init() {
     // 1. Initial check (might be ready if script is deferred or loaded slowly)
@@ -1577,14 +2476,7 @@
       applyConfig(getBridgeConfig());
       rememberBridgeRevision();
       reconcileInitialPayloads();
-    }
-
-    // If config is already available, start immediately. Otherwise, poll for handshake.
-    if (CONFIG.enabled && shouldAccelerate()) {
-      injectChromaCSS();
-      startPolling();
-      initSkipButtonListener();
-    } else if (!hasInitialConfig) {
+    } else {
       // Safety Fallback: Poll for isolated-world sentinel before activating.
       let _pollCount = 0;
       const _pollId = safeSetInterval(() => {
@@ -1596,11 +2488,6 @@
           applyConfig(config);
           rememberBridgeRevision();
           reconcileInitialPayloads();
-          if (CONFIG.enabled && shouldAccelerate()) {
-            injectChromaCSS();
-            startPolling();
-            initSkipButtonListener();
-          }
         } else if (_pollCount >= 40) {
           safeClearInterval(_pollId);
         }
@@ -1617,18 +2504,12 @@
     globalThis.stripResponseAds = stripResponseAds;
     globalThis.mightContainYoutubeAdPayloadSignal = mightContainYoutubeAdPayloadSignal;
     globalThis.patchSabrBackoff = patchSabrBackoff;
-    globalThis.shouldAccelerate = shouldAccelerate;
-    globalThis.initAdOverlay = initAdOverlay;
-    globalThis.handleAdAcceleration = handleAdAcceleration;
-    
+
     // Test hook: exposes internal state to the Node vm test harness.
     globalThis.__CHROMA_STATE_BRIDGE__ = {
-      get chromaAdSessionActive() { return chromaAdSessionActive; },
-      set chromaAdSessionActive(v) { chromaAdSessionActive = v; },
-      get chromaAdSkipped() { return chromaAdSkipped; },
-      set chromaAdSkipped(v) { chromaAdSkipped = v; },
-      get lastAdDetectTime() { return lastAdDetectTime; },
-      set lastAdDetectTime(v) { lastAdDetectTime = v; }
+      get activeStreamTier() { return { ...activeStreamTier }; },
+      get watchOverrideStats() { return { ...watchOverrideStats }; },
+      mergeEmbedResponse
     };
   }
 })();

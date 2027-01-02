@@ -67,6 +67,7 @@ test('Spotify reconciliation honors controls, deduplicates and survives worker r
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*[^;]+;/g, '').replace(/^export /gm, '');
   const boot = () => {
     const c = vm.createContext({ chrome, getSpotifyRules: context.getSpotifyRules,
+      getYoutubeEmbedRules: () => [],
       getDefaultDynamicRules: () => [], clearHealthDiagnostic: async () => {}, recordHealthDiagnostic: async () => {},
       buildSubscriptionRuleApplication: async () => ({ networkRules: [] }), prepareSubscriptionRules: r => r });
     vm.runInContext(code, c);

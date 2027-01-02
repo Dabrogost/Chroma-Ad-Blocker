@@ -14,6 +14,7 @@ const dnrStateCode = '{\n' + fs.readFileSync(
   'utf8'
 )
   .replace("import { getSpotifyRules } from './spotifyRules.js';", fs.readFileSync(path.join(__dirname, '..', 'extension', 'background', 'spotifyRules.js'), 'utf8').replace('export function', 'function'))
+  .replace("import { getYoutubeEmbedRules } from './youtubeEmbedRules.js';", () => fs.readFileSync(path.join(__dirname, '..', 'extension', 'background', 'youtubeEmbedRules.js'), 'utf8').replace(/^export\s+/gm, ''))
   .replace("import { getDefaultDynamicRules } from './defaultDynamicRules.js';", 'var getDefaultDynamicRules = () => [];')
   .replace(
     "import { clearHealthDiagnostic, recordHealthDiagnostic } from './diagnostics.js';",

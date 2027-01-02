@@ -260,6 +260,41 @@ test('DNR match/outcome E2E', async (t) => {
     assert.ok(outcome.matchedRules.some(rule => rule.ruleId === 1004), 'dynamic YouTube allow rule 1004 should match');
   });
 
+  await t.test('YouTube embed mint rule 3100 matches ?eb=1 only and player API is allowed', async () => {
+    for (const type of ['xmlhttprequest', 'other']) {
+      const mintOutcome = await testMatchOutcome(browser, {
+        url: 'https://www.youtube.com/embed/jNQXAC9IVRw?eb=1',
+        type,
+        initiator: 'https://www.youtube.com'
+      });
+      console.log(`DNR YouTube mint (${type}) match: ${ruleSummary(mintOutcome)}`);
+      assert.ok(outcomeHasRule(mintOutcome, 3100), `dynamic modifyHeaders rule 3100 should match ${type}`);
+    }
+
+    for (const url of [
+      'https://www.youtube.com/embed/jNQXAC9IVRw',
+      'https://www.youtube.com/embed/QdGBT4Rdq54?eb=1'
+    ]) {
+      const negativeOutcome = await testMatchOutcome(browser, {
+        url,
+        type: 'xmlhttprequest',
+        initiator: 'https://www.youtube.com'
+      });
+      assert.strictEqual(outcomeHasRule(negativeOutcome, 3100), false, `rule 3100 must not match ${url}`);
+    }
+
+    const playerOutcome = await testMatchOutcome(browser, {
+      url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      type: 'xmlhttprequest',
+      initiator: 'https://www.youtube.com'
+    });
+    console.log(`DNR YouTube player match: ${ruleSummary(playerOutcome)}`);
+    assert.ok(
+      playerOutcome.matchedRules.some(rule => rule.rulesetId === 'custom_static_rules' && rule.ruleId === 30015),
+      'static allow rule 30015 should match /youtubei/v1/player'
+    );
+  });
+
   await t.test('whitelist bypasses subscription blocks throughout cross-origin frame trees', async (t) => {
     // Finish install-time subscription initialization before replacing its cache.
     await waitFor(() => evaluate(browser.cdp, browser.workerSession,

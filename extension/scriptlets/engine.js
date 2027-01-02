@@ -26,6 +26,8 @@ const FPR_QUIET_FILE = 'scriptlets/fingerprintConsoleQuiet.js';
 const FPR_FILE = 'scriptlets/fingerprintRandomization.js';
 const QUIET_CONSOLE_ID = 'chroma_quiet_console';
 const QUIET_CONSOLE_FILE = 'content/quiet_console.js';
+const YT_ACCELERATOR_ID = 'chroma_yt_accelerator';
+const YT_ACCELERATOR_FILE = 'content/yt_accelerator.js';
 const LEGACY_YAHOO_RECIPE_ID = 'chroma_yahoo_recipe';
 const USER_SCRIPTLET_RULES_KEY = 'userScriptletRules';
 const USER_SCRIPTLET_RESOURCES_KEY = 'userScriptletResources';
@@ -802,6 +804,118 @@ async function _syncQuietConsoleImpl() {
   }
 }
 
+function isHostnameWhitelisted(hostname, whitelist) {
+  if (!hostname || !Array.isArray(whitelist)) return false;
+  const normalizedHost = String(hostname).toLowerCase().replace(/\.$/, '');
+  return whitelist.some((domain) => {
+    const normalized = sanitizeDomain(domain, { allowSingleLabel: true });
+    return normalized && (normalizedHost === normalized || normalizedHost.endsWith('.' + normalized));
+  });
+}
+
+async function injectYoutubeAcceleratorIntoOpenTabs(whitelist) {
+  if (typeof chrome.tabs?.query !== 'function' || typeof chrome.scripting?.executeScript !== 'function') {
+    return;
+  }
+  const tabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' }).catch(() => []);
+  for (const tab of Array.isArray(tabs) ? tabs : []) {
+    if (!Number.isInteger(tab?.id)) continue;
+    try {
+      if (tab.url && isHostnameWhitelisted(new URL(tab.url).hostname, whitelist)) continue;
+    } catch (_) {
+      continue;
+    }
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      world: 'ISOLATED',
+      files: [YT_ACCELERATOR_FILE]
+    }).catch(() => {});
+  }
+}
+
+const syncYoutubeAccelerator = createCoalescedSync(_syncYoutubeAcceleratorImpl);
+
+async function _syncYoutubeAcceleratorImpl() {
+  try {
+    if (
+      !chrome.scripting ||
+      typeof chrome.scripting.getRegisteredContentScripts !== 'function' ||
+      typeof chrome.scripting.registerContentScripts !== 'function' ||
+      typeof chrome.scripting.unregisterContentScripts !== 'function'
+    ) {
+      return;
+    }
+
+    const { config = {}, whitelist = [] } = await chrome.storage.local.get(['config', 'whitelist']);
+    const masterEnabled = config.enabled !== false;
+    const accelEnabled = masterEnabled && config.acceleration === true;
+
+    let existing = [];
+    try {
+      existing = await chrome.scripting.getRegisteredContentScripts({ ids: [YT_ACCELERATOR_ID] });
+    } catch (_) {
+      existing = [];
+    }
+    const isRegistered = existing.length > 0;
+
+    if (!accelEnabled) {
+      if (isRegistered) {
+        await chrome.scripting.unregisterContentScripts({ ids: [YT_ACCELERATOR_ID] });
+        if (DEBUG) console.log('[Chroma YT Accelerator] Unregistered.');
+      }
+      if (typeof clearHealthDiagnostic === 'function') {
+        await clearHealthDiagnostic('ytAcceleratorSync');
+      }
+      return;
+    }
+
+    const excludeMatches = whitelistToExcludeMatches(whitelist);
+    const script = {
+      id: YT_ACCELERATOR_ID,
+      js: [YT_ACCELERATOR_FILE],
+      matches: ['*://*.youtube.com/*'],
+      excludeMatches,
+      runAt: 'document_start',
+      world: 'ISOLATED',
+      allFrames: true,
+      persistAcrossSessions: true
+    };
+
+    const prevExcludes = new Set(Array.isArray(existing[0]?.excludeMatches) ? existing[0].excludeMatches : []);
+    const nextExcludes = new Set(excludeMatches);
+    const whitelistRelaxed = [...prevExcludes].some(pattern => !nextExcludes.has(pattern));
+
+    if (isRegistered && typeof chrome.scripting.updateContentScripts === 'function') {
+      await chrome.scripting.updateContentScripts([script]);
+      if (whitelistRelaxed) await injectYoutubeAcceleratorIntoOpenTabs(whitelist);
+      if (DEBUG) console.log('[Chroma YT Accelerator] Updated.');
+    } else if (isRegistered) {
+      await chrome.scripting.unregisterContentScripts({ ids: [YT_ACCELERATOR_ID] });
+      await chrome.scripting.registerContentScripts([script]);
+      if (whitelistRelaxed) await injectYoutubeAcceleratorIntoOpenTabs(whitelist);
+      if (DEBUG) console.log('[Chroma YT Accelerator] Re-registered.');
+    } else {
+      await chrome.scripting.registerContentScripts([script]);
+      await injectYoutubeAcceleratorIntoOpenTabs(whitelist);
+      if (DEBUG) console.log('[Chroma YT Accelerator] Registered.');
+    }
+    if (typeof clearHealthDiagnostic === 'function') {
+      await clearHealthDiagnostic('ytAcceleratorSync');
+    }
+  } catch (err) {
+    if (typeof recordHealthDiagnostic === 'function') {
+      await recordHealthDiagnostic('ytAcceleratorSync', {
+        area: 'scriptlets',
+        severity: 'warning',
+        message: 'YouTube ad accelerator could not be registered.',
+        action: 'Turn Ad Acceleration off and on, or reload the extension.',
+        error: err?.message || err
+      });
+    }
+    if (DEBUG) console.error('[Chroma YT Accelerator] Sync failed:', err);
+  }
+}
+
 // Remove any dangling persistent registration left by pre-1.13.2 upgrades
 // that pointed at the retired content/recipes.js script.
 async function cleanupLegacyYahooRecipe() {
@@ -841,6 +955,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const newC = changes.config.newValue || {};
     const masterChanged = oldC.enabled !== newC.enabled;
     const quietConsoleChanged = oldC.quietConsole !== newC.quietConsole;
+    const accelerationChanged = oldC.acceleration !== newC.acceleration;
     const fingerprintRandomizationChanged =
       oldC.fingerprintRandomization !== newC.fingerprintRandomization;
 
@@ -854,6 +969,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (DEBUG) console.log('[Chroma Quiet Console] Config changed, re-syncing.');
       syncQuietConsole();
     }
+    if (accelerationChanged || masterChanged) {
+      if (DEBUG) console.log('[Chroma YT Accelerator] Config changed, re-syncing.');
+      syncYoutubeAccelerator();
+    }
   }
 
   if (changes.whitelist) {
@@ -861,6 +980,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
     syncUserScripts();
     if (DEBUG) console.log('[Chroma Quiet Console] Whitelist changed, re-syncing.');
     syncQuietConsole();
+    if (DEBUG) console.log('[Chroma YT Accelerator] Whitelist changed, re-syncing.');
+    syncYoutubeAccelerator();
   }
   if (changes.whitelist || changes.fprWhitelist) {
     if (DEBUG) console.log('[Chroma FPR] Whitelist changed, re-syncing.');
@@ -874,5 +995,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
  * service worker startup.
  */
 export async function initScriptletEngine() {
-  await Promise.all([syncUserScripts(), syncFpr(), syncQuietConsole(), cleanupLegacyYahooRecipe()]);
+  await Promise.all([
+    syncUserScripts(),
+    syncFpr(),
+    syncQuietConsole(),
+    syncYoutubeAccelerator(),
+    cleanupLegacyYahooRecipe()
+  ]);
 }

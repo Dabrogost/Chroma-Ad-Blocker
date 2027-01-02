@@ -6,6 +6,7 @@
 
 import { getDefaultDynamicRules } from './defaultDynamicRules.js';
 import { getSpotifyRules } from './spotifyRules.js';
+import { getYoutubeEmbedRules } from './youtubeEmbedRules.js';
 import { clearHealthDiagnostic, recordHealthDiagnostic } from './diagnostics.js';
 import {
   buildSubscriptionRuleApplication,
@@ -415,7 +416,9 @@ async function performReconciliation(generation, reason) {
   const active = isNetworkProtectionActive(desired.config);
   let subscriptionApplication = await buildSubscriptionRuleApplication([], {});
   const spotifyRules = getSpotifyRules(desired.config, desired.whitelist);
-  let desiredRules = spotifyRules;
+  const youtubeEmbedRules = getYoutubeEmbedRules(desired.config, desired.whitelist);
+  const featureRules = [...spotifyRules, ...youtubeEmbedRules];
+  let desiredRules = featureRules;
   let defaultRules = [];
   let whitelistRules = [];
   let buildSubscriptionApplication = null;
@@ -424,7 +427,7 @@ async function performReconciliation(generation, reason) {
       desired.config,
       desired.whitelist,
       desired.dynamicRules
-    ), ...spotifyRules];
+    ), ...featureRules];
     whitelistRules = buildWhitelistRules(desired.whitelist);
     const ruleLimit = dynamicRuleLimit();
     const regexLimit = dynamicRegexRuleLimit();

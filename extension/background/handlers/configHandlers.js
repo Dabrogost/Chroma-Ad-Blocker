@@ -48,6 +48,7 @@ export function handleConfigSet(msg) {
       currentConfig.globalProxyId !== newConfig.globalProxyId ||
       currentConfig.chromeServiceProxyBypass !== newConfig.chromeServiceProxyBypass;
     const dynamicBehaviorChanged = masterStateChanged ||
+      currentConfig.stripping !== newConfig.stripping ||
       currentConfig.spotifyAdBlocking !== newConfig.spotifyAdBlocking ||
       currentConfig.acceleration !== newConfig.acceleration ||
       currentConfig.trackingUrlCleanup !== newConfig.trackingUrlCleanup;
